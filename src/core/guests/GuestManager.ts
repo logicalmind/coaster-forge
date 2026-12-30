@@ -23,15 +23,23 @@ import {
   ELEVATION_UNIT,
   GUEST_DEFAULT_SEED,
   GUEST_MAX_COUNT,
+  RIDE_BOARDING_CAPACITY,
+  RIDE_ENERGY_COST,
+  RIDE_HAPPINESS_BASE,
+  RIDE_HAPPINESS_PER_EXCITEMENT,
+  RIDE_HUNGER_DELTA,
+  RIDE_NAUSEA_PER_RATING,
+  RIDE_THIRST_DELTA,
   TILE_SIZE,
   type BuildRotation,
+  type CoasterRatings,
   type EconomyManager as EconomyManagerContract,
   type GridPos,
   type Guest,
-  type GuestManager as GuestManagerContract,
   type GuestManagerOptions,
   type GuestState,
   type ParkMap,
+  type RideGuestManager as RideGuestManagerContract,
   type StallEntity,
   type StallType,
 } from '../types.ts';
@@ -110,6 +118,11 @@ interface InternalGuest {
   heading: BuildRotation;
   needs: MutableNeeds;
   targetStallId: number | null;
+  targetRideId: number | null;
+  queuePosition: number | null;
+  boardingBatchId: number | null;
+  boardingSlot: number | null;
+  ridesCompleted: number;
 
   /** Remaining path steps (excludes the current tile). */
   path: GridPos[];
@@ -153,6 +166,28 @@ function hideInternalGuestFields(guest: InternalGuest): void {
   }
 }
 
+/** True for a positive integer id. */
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0;
+}
+
+/** True for the M4 states owned by CoasterOperations. */
+function isRideBoundState(state: GuestState): boolean {
+  return state === 'to-ride' || state === 'in-queue' || state === 'boarding' || state === 'riding';
+}
+
+/** True when a ratings argument carries finite excitement/nausea values. */
+function hasFiniteRatings(value: unknown): value is CoasterRatings {
+  if (value === null || typeof value !== 'object') return false;
+  const ratings = value as { excitement?: unknown; nausea?: unknown };
+  return (
+    typeof ratings.excitement === 'number' &&
+    Number.isFinite(ratings.excitement) &&
+    typeof ratings.nausea === 'number' &&
+    Number.isFinite(ratings.nausea)
+  );
+}
+
 /** Clamps a need value to the contractual [0, 1] range. */
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -182,7 +217,7 @@ function headingBetween(from: GridPos, to: GridPos): BuildRotation {
  * Deterministic fixed-tick guest simulation implementing the `GuestManager`
  * contract. Construct with `new GuestManager(map, economy, options?)`.
  */
-export class GuestManager implements GuestManagerContract {
+export class GuestManager implements RideGuestManagerContract {
   private readonly map: ParkMap;
   private readonly economy: EconomyManagerContract;
 
@@ -231,10 +266,209 @@ export class GuestManager implements GuestManagerContract {
 
   /** Guest with the given id, or `null` when unknown/already left. */
   getGuest(id: number): Guest | null {
+    return this.findGuest(id);
+  }
+
+  private findGuest(id: number): InternalGuest | null {
     for (const guest of this.guests) {
       if (guest.id === id) return guest;
     }
     return null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 4 — RideGuestManager commands (one-way, called by operations)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Commands a guest in `'entering'` or `'wandering'` to walk to the ride's
+   * entrance access tile. Returns true iff the guest entered `'to-ride'`.
+   */
+  sendGuestToRide(guestId: number, rideId: number, entranceAccess: GridPos): boolean {
+    if (!isPositiveInt(guestId) || !isPositiveInt(rideId)) return false;
+    const guest = this.findGuest(guestId);
+    if (guest === null) return false;
+    if (guest.state !== 'entering' && guest.state !== 'wandering') return false;
+    if (guest.targetRideId !== null) return false;
+    if (!this.isWalkableTile(entranceAccess)) return false;
+
+    const path = findPath(this.map, guest.tile, entranceAccess);
+    if (path === null) return false;
+
+    guest.targetStallId = null;
+    guest.serviceTimer = 0;
+    guest.state = 'to-ride';
+    guest.targetRideId = rideId;
+    guest.queuePosition = null;
+    guest.boardingBatchId = null;
+    guest.boardingSlot = null;
+    // Snap back to the current tile centre (the guest may have been mid-edge)
+    // before following the freshly assigned deterministic route.
+    this.placeAtTileCenter(guest, guest.tile.x, guest.tile.z);
+    this.assignPath(guest, path);
+    return true;
+  }
+
+  /**
+   * Enqueues an arrived `'to-ride'` guest at the supplied FIFO tail index.
+   */
+  enqueueRideGuest(guestId: number, rideId: number, queuePosition: number): boolean {
+    if (!isPositiveInt(guestId) || !isPositiveInt(rideId)) return false;
+    if (!Number.isInteger(queuePosition) || queuePosition < 0) return false;
+    const guest = this.findGuest(guestId);
+    if (guest === null) return false;
+    if (guest.state !== 'to-ride' || guest.targetRideId !== rideId) return false;
+    if (guest.pathIndex < guest.path.length) return false;
+
+    guest.state = 'in-queue';
+    guest.queuePosition = queuePosition;
+    guest.targetRideId = rideId;
+    guest.targetStallId = null;
+    guest.path = [];
+    guest.pathIndex = 0;
+    guest.moveProgress = 0;
+    this.placeAtTileCenter(guest, guest.tile.x, guest.tile.z);
+    return true;
+  }
+
+  /**
+   * Moves a queued guest into the current boarding batch at the given slot.
+   */
+  startBoardingGuest(guestId: number, rideId: number, batchId: number, slot: number): boolean {
+    if (!isPositiveInt(guestId) || !isPositiveInt(rideId) || !isPositiveInt(batchId)) return false;
+    if (!Number.isInteger(slot) || slot < 0 || slot >= RIDE_BOARDING_CAPACITY) return false;
+    const guest = this.findGuest(guestId);
+    if (guest === null) return false;
+    if (guest.state !== 'in-queue' || guest.targetRideId !== rideId) return false;
+
+    guest.state = 'boarding';
+    guest.queuePosition = null;
+    guest.boardingBatchId = batchId;
+    guest.boardingSlot = slot;
+    guest.targetStallId = null;
+    guest.path = [];
+    guest.pathIndex = 0;
+    guest.moveProgress = 0;
+    this.placeAtTileCenter(guest, guest.tile.x, guest.tile.z);
+    return true;
+  }
+
+  /**
+   * Boards a staging guest onto the dispatched train, preserving batch/slot.
+   */
+  boardRideGuest(guestId: number, rideId: number, batchId: number): boolean {
+    if (!isPositiveInt(guestId) || !isPositiveInt(rideId) || !isPositiveInt(batchId)) return false;
+    const guest = this.findGuest(guestId);
+    if (guest === null) return false;
+    if (
+      guest.state !== 'boarding' ||
+      guest.targetRideId !== rideId ||
+      guest.boardingBatchId !== batchId
+    ) {
+      return false;
+    }
+
+    guest.state = 'riding';
+    guest.queuePosition = null;
+    guest.path = [];
+    guest.pathIndex = 0;
+    guest.moveProgress = 0;
+    this.placeAtTileCenter(guest, guest.tile.x, guest.tile.z);
+    return true;
+  }
+
+  /**
+   * Completes a ride cycle, applies the locked post-ride needs formula, and
+   * releases the guest at `exitAccess` in the `'wandering'` state.
+   */
+  completeRideGuest(
+    guestId: number,
+    rideId: number,
+    exitAccess: GridPos,
+    ratings: CoasterRatings,
+  ): boolean {
+    if (!isPositiveInt(guestId) || !isPositiveInt(rideId)) return false;
+    if (!this.isWalkableTile(exitAccess)) return false;
+    if (!hasFiniteRatings(ratings)) return false;
+    const guest = this.findGuest(guestId);
+    if (guest === null) return false;
+    if (guest.state !== 'riding' || guest.targetRideId !== rideId) return false;
+
+    const n = guest.needs;
+    n.happiness = clamp01(
+      n.happiness +
+        RIDE_HAPPINESS_BASE +
+        (RIDE_HAPPINESS_PER_EXCITEMENT * ratings.excitement) / 10,
+    );
+    n.nausea = clamp01(n.nausea + (RIDE_NAUSEA_PER_RATING * ratings.nausea) / 10);
+    n.hunger = clamp01(n.hunger + RIDE_HUNGER_DELTA);
+    n.thirst = clamp01(n.thirst + RIDE_THIRST_DELTA);
+    n.energy = clamp01(n.energy - RIDE_ENERGY_COST);
+
+    guest.ridesCompleted += 1;
+    guest.state = 'wandering';
+    guest.targetRideId = null;
+    guest.queuePosition = null;
+    guest.boardingBatchId = null;
+    guest.boardingSlot = null;
+    guest.targetStallId = null;
+    guest.serviceTimer = 0;
+    guest.path = [];
+    guest.pathIndex = 0;
+    guest.moveProgress = 0;
+    guest.tile.x = exitAccess.x;
+    guest.tile.z = exitAccess.z;
+    this.placeAtTileCenter(guest, exitAccess.x, exitAccess.z);
+    return true;
+  }
+
+  /**
+   * Safely releases any ride-bound guest for `rideId` back to `'wandering'`
+   * without post-ride bonuses, always landing on a walkable tile.
+   */
+  releaseRideGuest(guestId: number, rideId: number, landingTile: GridPos): boolean {
+    if (!isPositiveInt(guestId) || !isPositiveInt(rideId)) return false;
+    const guest = this.findGuest(guestId);
+    if (guest === null) return false;
+    if (!isRideBoundState(guest.state) || guest.targetRideId !== rideId) return false;
+
+    let landingX: number;
+    let landingZ: number;
+    if (this.isWalkableTile(landingTile)) {
+      landingX = landingTile.x;
+      landingZ = landingTile.z;
+    } else if (this.isWalkableTile(guest.tile)) {
+      landingX = guest.tile.x;
+      landingZ = guest.tile.z;
+    } else {
+      const entrance = this.map.getEntrance();
+      landingX = entrance.x;
+      landingZ = entrance.z;
+    }
+
+    guest.state = 'wandering';
+    guest.targetRideId = null;
+    guest.queuePosition = null;
+    guest.boardingBatchId = null;
+    guest.boardingSlot = null;
+    guest.targetStallId = null;
+    guest.serviceTimer = 0;
+    guest.path = [];
+    guest.pathIndex = 0;
+    guest.moveProgress = 0;
+    guest.tile.x = landingX;
+    guest.tile.z = landingZ;
+    this.placeAtTileCenter(guest, landingX, landingZ);
+    return true;
+  }
+
+  /** True iff `pos` is a valid integer tile coordinate whose tile is walkable. */
+  private isWalkableTile(pos: unknown): pos is GridPos {
+    if (pos === null || typeof pos !== 'object') return false;
+    const p = pos as { x?: unknown; z?: unknown };
+    if (typeof p.x !== 'number' || typeof p.z !== 'number') return false;
+    if (!Number.isInteger(p.x) || !Number.isInteger(p.z)) return false;
+    return this.map.isWalkable(p.x, p.z);
   }
 
   // ---------------------------------------------------------------------------
@@ -397,6 +631,11 @@ export class GuestManager implements GuestManagerContract {
       heading: spawnPath.length >= 2 ? headingBetween(spawnPath[0], spawnPath[1]) : 180,
       needs,
       targetStallId: null,
+      targetRideId: null,
+      queuePosition: null,
+      boardingBatchId: null,
+      boardingSlot: null,
+      ridesCompleted: 0,
       path: spawnPath.slice(1),
       pathIndex: 0,
       moveProgress: 0,
@@ -441,6 +680,13 @@ export class GuestManager implements GuestManagerContract {
       return;
     }
 
+    if (guest.state === 'in-queue' || guest.state === 'boarding' || guest.state === 'riding') {
+      // Operations-owned states: stationary at the current tile centre, no
+      // autonomous movement, stall visits or leaving.
+      this.placeAtTileCenter(guest, guest.tile.x, guest.tile.z);
+      return;
+    }
+
     if (guest.pathIndex < guest.path.length) {
       this.advanceAlongPath(guest, dt);
     }
@@ -458,6 +704,9 @@ export class GuestManager implements GuestManagerContract {
           this.beginServiceForTarget(guest);
           break;
         case 'leaving':
+          break;
+        case 'to-ride':
+          // Arrived at the ride entrance access tile; wait for operations.
           break;
       }
     }

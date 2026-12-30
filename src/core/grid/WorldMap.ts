@@ -42,8 +42,10 @@ import {
   TILE_SIZE,
   WATER_LEVEL,
   type BuildRotation,
-  type CoasterMap as CoasterMapContract,
   type GridPos,
+  type RideEntranceExit,
+  type RideMap as RideMapContract,
+  type RideBooth,
   type StallEntity,
   type StallType,
   type Tile,
@@ -101,7 +103,7 @@ type CornerSeed = readonly [number, number];
  * Implements the `ParkMap` contract (which extends `WorldMap`) declared in
  * `src/core/types.ts`.
  */
-export class WorldMap implements CoasterMapContract {
+export class WorldMap implements RideMapContract {
   readonly width = GRID_SIZE;
   readonly height = GRID_SIZE;
 
@@ -126,6 +128,12 @@ export class WorldMap implements CoasterMapContract {
 
   /** Next 1-based stall entity id. */
   private nextStallId = 1;
+
+  /** Placed ride entrance/exit booth pairs in creation order (ascending id). */
+  private readonly rideEntranceExits: RideEntranceExit[] = [];
+
+  /** Next 1-based ride entrance/exit pair id. */
+  private nextRideEntranceExitId = 1;
 
   constructor() {
     this.seedTerrain();
@@ -433,6 +441,121 @@ export class WorldMap implements CoasterMapContract {
     tile.occupancy = 'empty';
     this.rev += 1;
     return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 4 — RideMap: ride entrance/exit booths
+  // ---------------------------------------------------------------------------
+
+  /** True iff both booths can be placed for `rideId` per the M4 placement rules. */
+  canPlaceRideEntranceExit(
+    rideId: number,
+    entrancePos: GridPos,
+    entranceRotation: BuildRotation,
+    exitPos: GridPos,
+    exitRotation: BuildRotation,
+  ): boolean {
+    if (!Number.isInteger(rideId) || rideId <= 0) return false;
+    if (this.findRideEntranceExit(rideId) !== null) return false;
+    if (!isGridPos(entrancePos) || !isGridPos(exitPos)) return false;
+    if (!isBuildRotation(entranceRotation) || !isBuildRotation(exitRotation)) return false;
+    if (entrancePos.x === exitPos.x && entrancePos.z === exitPos.z) return false;
+
+    const entranceTile = this.getTile(entrancePos.x, entrancePos.z);
+    const exitTile = this.getTile(exitPos.x, exitPos.z);
+    if (entranceTile === null || exitTile === null) return false;
+    if (entranceTile.occupancy !== 'empty' || exitTile.occupancy !== 'empty') return false;
+    if (entranceTile.surface === 'water' || exitTile.surface === 'water') return false;
+
+    const entranceAccess = serviceTileFor(entrancePos.x, entrancePos.z, entranceRotation);
+    const exitAccess = serviceTileFor(exitPos.x, exitPos.z, exitRotation);
+    if (entranceAccess === null || exitAccess === null) return false;
+    if (!this.isInBounds(entranceAccess.x, entranceAccess.z)) return false;
+    if (!this.isInBounds(exitAccess.x, exitAccess.z)) return false;
+    if (!this.isWalkable(entranceAccess.x, entranceAccess.z)) return false;
+    if (!this.isWalkable(exitAccess.x, exitAccess.z)) return false;
+    if (!this.isConnectedToEntrance(entranceAccess.x, entranceAccess.z)) return false;
+    if (!this.isConnectedToEntrance(exitAccess.x, exitAccess.z)) return false;
+    return true;
+  }
+
+  /**
+   * Atomically places both booths for `rideId`; returns the frozen pair or
+   * `null` with no mutation/revision bump on failure.
+   */
+  placeRideEntranceExit(
+    rideId: number,
+    entrancePos: GridPos,
+    entranceRotation: BuildRotation,
+    exitPos: GridPos,
+    exitRotation: BuildRotation,
+  ): RideEntranceExit | null {
+    if (!this.canPlaceRideEntranceExit(rideId, entrancePos, entranceRotation, exitPos, exitRotation)) {
+      return null;
+    }
+    const entranceAccess = serviceTileFor(entrancePos.x, entrancePos.z, entranceRotation)!;
+    const exitAccess = serviceTileFor(exitPos.x, exitPos.z, exitRotation)!;
+
+    this.tiles[entrancePos.z * GRID_SIZE + entrancePos.x].occupancy = 'ride-entrance';
+    this.tiles[exitPos.z * GRID_SIZE + exitPos.x].occupancy = 'ride-exit';
+
+    const entrance: RideBooth = Object.freeze({
+      kind: 'entrance',
+      pos: Object.freeze({ x: entrancePos.x, z: entrancePos.z }),
+      rotation: entranceRotation,
+      accessTile: Object.freeze({ x: entranceAccess.x, z: entranceAccess.z }),
+    });
+    const exit: RideBooth = Object.freeze({
+      kind: 'exit',
+      pos: Object.freeze({ x: exitPos.x, z: exitPos.z }),
+      rotation: exitRotation,
+      accessTile: Object.freeze({ x: exitAccess.x, z: exitAccess.z }),
+    });
+
+    const entity: RideEntranceExit = Object.freeze({
+      id: this.nextRideEntranceExitId++,
+      rideId,
+      entrance,
+      exit,
+      entranceAccess: Object.freeze({ x: entranceAccess.x, z: entranceAccess.z }),
+      exitAccess: Object.freeze({ x: exitAccess.x, z: exitAccess.z }),
+    });
+    this.rideEntranceExits.push(entity);
+    this.rev += 1;
+    return entity;
+  }
+
+  /** Clears the booth pair for `rideId` back to empty tiles (bumps revision once). */
+  clearRideEntranceExit(rideId: number): boolean {
+    if (!Number.isInteger(rideId) || rideId <= 0) return false;
+    const index = this.rideEntranceExits.findIndex((entity) => entity.rideId === rideId);
+    if (index < 0) return false;
+    const entity = this.rideEntranceExits[index];
+    const entranceTile = this.tileAt(entity.entrance.pos.x, entity.entrance.pos.z);
+    const exitTile = this.tileAt(entity.exit.pos.x, entity.exit.pos.z);
+    if (entranceTile !== undefined) entranceTile.occupancy = 'empty';
+    if (exitTile !== undefined) exitTile.occupancy = 'empty';
+    this.rideEntranceExits.splice(index, 1);
+    this.rev += 1;
+    return true;
+  }
+
+  /** Booth pair for `rideId`, or `null` when none / out of range. */
+  getRideEntranceExit(rideId: number): RideEntranceExit | null {
+    if (!Number.isInteger(rideId) || rideId <= 0) return null;
+    return this.findRideEntranceExit(rideId);
+  }
+
+  /** All booth pairs in creation order (live read-only view). */
+  getRideEntranceExits(): readonly RideEntranceExit[] {
+    return this.rideEntranceExits;
+  }
+
+  private findRideEntranceExit(rideId: number): RideEntranceExit | null {
+    for (const entity of this.rideEntranceExits) {
+      if (entity.rideId === rideId) return entity;
+    }
+    return null;
   }
 
   // ---------------------------------------------------------------------------
@@ -819,6 +942,18 @@ function clampInt(value: number, min: number, max: number): number {
   if (floored < min) return min;
   if (floored > max) return max;
   return floored;
+}
+
+/** Runtime guard for a GridPos-shaped tile coordinate pair. */
+function isGridPos(value: unknown): value is GridPos {
+  if (value === null || typeof value !== 'object') return false;
+  const pos = value as { x?: unknown; z?: unknown };
+  return (
+    typeof pos.x === 'number' &&
+    typeof pos.z === 'number' &&
+    Number.isInteger(pos.x) &&
+    Number.isInteger(pos.z)
+  );
 }
 
 /** Runtime guard for supported stall kinds. */

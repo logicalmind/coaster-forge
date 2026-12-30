@@ -27,6 +27,13 @@
            src/ui/HudOverlay.ts. -->
       <footer id="hud-bottom" class="hud hud--bottom"></footer>
 
+      <!-- Floating non-modal frosted-glass Ride Inspector (T4.3): live ride
+           lifecycle, queue/boarding/riding stats, ratings, the two-tile
+           booth-pair placement workflow and the ride controls. Built by
+           src/ui/RideInspector.ts. The wrapper keeps the pointer passthrough;
+           only the card and collapsed pill accept input. -->
+      <aside id="inspector-root" class="hud hud--inspector"></aside>
+
       <!-- Polite live region for discrete announcements (tool/speed changes,
            rejected edits). Never written every frame. -->
       <p

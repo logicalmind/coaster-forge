@@ -1,6 +1,6 @@
 /**
  * CoasterForge — Frosted-glass HUD overlay (Lane 3, T1.3; M2 build tools T2.3;
- * M3 coaster builder dock T3.3).
+ * M3 coaster builder dock T3.3; M4 ride operations T4.3).
  *
  * Builds and maintains the glass panels declared in `index.html`:
  *   • top bar  — Cash / Guests stat chips + Pause / 1× / 3× speed buttons
@@ -69,6 +69,13 @@ export interface HudCoasterState extends CoasterParkState {
   readonly placementHint: TrackPlacementHint | null;
   /** Current invalid-placement reason (hover preview or last refused click), or null. */
   readonly placementError: TrackPlacementError | null;
+  /**
+   * T4.3: true while the ride lifecycle is NOT in the 'closed' phase (open or
+   * stalled). The free M3 test run only exists while closed — operations
+   * dispatches its own trains otherwise — so the dock hides Run test and
+   * rewords the closed-circuit guidance accordingly.
+   */
+  readonly rideOpen: boolean;
 }
 
 /** User-intent callbacks routed back to the app (main.ts owns selection). */
@@ -451,7 +458,7 @@ export class HudOverlay {
     const hint = document.createElement('p');
     hint.className = 'hud-hint';
     hint.innerHTML =
-      '<kbd>W A S D</kbd> or right-drag pan &nbsp;·&nbsp; <kbd>Q</kbd>/<kbd>E</kbd> rotate camera &nbsp;·&nbsp; <kbd>R</kbd> rotate build &nbsp;·&nbsp; scroll to zoom &nbsp;·&nbsp; click terrain to use the selected tool &nbsp;·&nbsp; <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo track &nbsp;·&nbsp; <kbd>Esc</kbd> exit coaster';
+      '<kbd>W A S D</kbd> or right-drag pan &nbsp;·&nbsp; <kbd>Q</kbd>/<kbd>E</kbd> rotate camera &nbsp;·&nbsp; <kbd>R</kbd> rotate build &nbsp;·&nbsp; scroll to zoom &nbsp;·&nbsp; click terrain to use the selected tool &nbsp;·&nbsp; <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo track (coaster mode) &nbsp;·&nbsp; <kbd>Esc</kbd> exit coaster / booths';
 
     bottom.replaceChildren(bar, hint);
     return { toolButtons: buttons, rotationValue, coasterToggleButton: coasterToggle };
@@ -649,7 +656,9 @@ export class HudOverlay {
         guideText = describePlacementError(state.placementError);
         guideState = 'error';
       } else if (state.coasterClosed) {
-        guideText = 'Circuit closed — the free test train is running the circuit.';
+        guideText = state.rideOpen
+          ? 'Circuit closed — ride operations run the trains while the ride is open.'
+          : 'Circuit closed — the free test train is running the circuit.';
         guideState = 'info';
       } else if (state.placementHint !== null) {
         const hint = state.placementHint;
@@ -696,7 +705,10 @@ export class HudOverlay {
               : `Train: ${state.trainState}`;
       }
 
-      const showRunTest = state.coasterClosed && state.trainState !== 'running';
+      // T4.3: the free test run only exists while the ride phase is 'closed';
+      // while open/stalled, operations owns dispatch.
+      const showRunTest =
+        state.coasterClosed && state.trainState !== 'running' && !state.rideOpen;
       if (this.runTestButton.hidden !== !showRunTest) {
         this.runTestButton.hidden = !showRunTest;
       }

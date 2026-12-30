@@ -10,11 +10,24 @@
  *  - `heads`: skin-toned spheres.
  *
  * Per-frame animation: guests in moving states ('entering', 'wandering',
- * 'to-stall', 'leaving') bob and waddle with a deterministic per-guest phase
- * and scale jitter (derived from the guest id — no `Math.random`), while
- * 'using-stall' guests stand still at their `heading`. Guest records are
- * strictly read-only; all state lives in instance matrices updated each
- * `refresh()` call.
+ * 'to-stall', 'leaving', 'to-ride') bob and waddle with a deterministic
+ * per-guest phase and scale jitter (derived from the guest id — no
+ * `Math.random`), while 'using-stall' guests stand still at their `heading`.
+ * Guest records are strictly read-only; all state lives in instance matrices
+ * updated each `refresh()` call.
+ *
+ * Milestone 4 ride states (see `GuestState`):
+ *  - 'riding' guests are ON the train (their contract position is the entrance
+ *    access tile, which would render them standing on the path/booths), so
+ *    they are HIDDEN entirely — instance slots are compaction-packed so the
+ *    remaining guests never leave stale matrices behind;
+ *  - 'in-queue' / 'boarding' guests are contractually frozen at the entrance
+ *    access tile CENTRE — all stacked on one point — so they render stationary
+ *    with a deterministic golden-angle radial spread driven by
+ *    `queuePosition` / `boardingSlot`, reading as a small queue crowd;
+ *  - 'to-ride' guests are walking, so they animate like 'wandering'.
+ * With `reducedMotion` (prefers-reduced-motion), bob/waddle animation is
+ * suppressed and every guest renders as a static figure.
  *
  * All geometries/materials are created once and disposed once in `dispose()`;
  * `curbs`-style rebuilds never occur, so steady-state frames allocate nothing.
@@ -39,6 +52,9 @@ const SCALE_RANGE = 0.2;
 
 const SKIN_COLOR = 0xf2c193;
 
+/** Golden angle (radians) for the deterministic queue crowd spread. */
+const GOLDEN_ANGLE = 2.399963229728653;
+
 export class GuestRenderer {
   readonly group = new THREE.Group();
 
@@ -46,6 +62,9 @@ export class GuestRenderer {
   private readonly heads: THREE.InstancedMesh;
   private readonly bodyMaterial: THREE.MeshStandardMaterial;
   private readonly headMaterial: THREE.MeshStandardMaterial;
+
+  /** Suppresses bob/waddle animation (prefers-reduced-motion). */
+  private readonly reducedMotion: boolean;
 
   /** Guest id painted into each instance slot's color (-1 = never painted). */
   private readonly paintedIds: Int32Array;
@@ -57,7 +76,8 @@ export class GuestRenderer {
   private readonly dummy = new THREE.Object3D();
   private readonly scratchColor = new THREE.Color();
 
-  constructor(capacity: number = GUEST_MAX_COUNT) {
+  constructor(capacity: number = GUEST_MAX_COUNT, reducedMotion = false) {
+    this.reducedMotion = reducedMotion;
     const slots = Math.max(1, Math.floor(capacity));
 
     const bodyGeometry = new THREE.CapsuleGeometry(0.11, 0.2, 3, 8);
@@ -102,22 +122,44 @@ export class GuestRenderer {
     this.clock += Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.25) : 0;
 
     const list = guests.getGuests();
-    const count = Math.min(list.length, this.paintedIds.length);
+    const capacity = this.paintedIds.length;
+    let slot = 0;
     let repainted = false;
 
-    for (let i = 0; i < count; i++) {
+    for (let i = 0; i < list.length && slot < capacity; i++) {
       const guest = list[i];
-      const x = guest.position.x;
+      // 'riding' guests are aboard the train — never draw them standing on
+      // the path at the (frozen) entrance-access position. Skipping WITHOUT
+      // consuming an instance slot compaction-packs the visible guests.
+      if (guest.state === 'riding') continue;
+
+      // M4: queue/boarding guests are frozen at one access-tile centre; fan
+      // them into a small deterministic crowd so they read as people waiting.
+      let offsetX = 0;
+      let offsetZ = 0;
+      if (guest.state === 'in-queue' || guest.state === 'boarding') {
+        const spread = guest.queuePosition ?? guest.boardingSlot ?? 0;
+        const angle = spread * GOLDEN_ANGLE + guest.id * 0.61;
+        const radius = 0.1 + 0.02 * spread;
+        offsetX = Math.cos(angle) * radius;
+        offsetZ = Math.sin(angle) * radius;
+      }
+
+      const x = guest.position.x + offsetX;
       const y = guest.position.y;
-      const z = guest.position.z;
+      const z = guest.position.z + offsetZ;
 
       // Deterministic per-guest variation straight from the id.
       const phase = ((guest.id % 17) / 17) * Math.PI * 2;
       const scale =
         SCALE_MIN +
         SCALE_RANGE * (((guest.id * 2654435761) >>> 0) % 1000) / 1000;
-      const moving = guest.state !== 'using-stall';
-      const sway = moving ? Math.sin(this.clock * BOB_FREQUENCY + phase) : 0;
+      const moving =
+        guest.state !== 'using-stall' &&
+        guest.state !== 'in-queue' &&
+        guest.state !== 'boarding';
+      const animate = moving && !this.reducedMotion;
+      const sway = animate ? Math.sin(this.clock * BOB_FREQUENCY + phase) : 0;
       const bob = sway * BOB_AMPLITUDE;
       // Models face north at yaw 0; BuildRotation is clockwise from above.
       const yaw =
@@ -129,24 +171,25 @@ export class GuestRenderer {
 
       this.dummy.position.set(x, y + BODY_Y * scale + bob, z);
       this.dummy.updateMatrix();
-      this.bodies.setMatrixAt(i, this.dummy.matrix);
+      this.bodies.setMatrixAt(slot, this.dummy.matrix);
 
       this.dummy.position.set(x, y + HEAD_Y * scale + bob, z);
       this.dummy.updateMatrix();
-      this.heads.setMatrixAt(i, this.dummy.matrix);
+      this.heads.setMatrixAt(slot, this.dummy.matrix);
 
-      if (this.paintedIds[i] !== guest.id) {
-        this.paintedIds[i] = guest.id;
+      if (this.paintedIds[slot] !== guest.id) {
+        this.paintedIds[slot] = guest.id;
         // Golden-ratio hue spread keeps neighbours visually distinct.
         const hue = (guest.id * 0.6180339887498949) % 1;
         this.scratchColor.setHSL(hue, 0.55, 0.6);
-        this.bodies.setColorAt(i, this.scratchColor);
+        this.bodies.setColorAt(slot, this.scratchColor);
         repainted = true;
       }
+      slot += 1;
     }
 
-    this.bodies.count = count;
-    this.heads.count = count;
+    this.bodies.count = slot;
+    this.heads.count = slot;
     this.bodies.instanceMatrix.needsUpdate = true;
     this.heads.instanceMatrix.needsUpdate = true;
     if (repainted && this.bodies.instanceColor) {

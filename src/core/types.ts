@@ -1,6 +1,6 @@
 /**
  * CoasterForge — Shared Contract (Milestone 1, T1.0; extended Milestone 2, T2.0;
- * extended Milestone 3, T3.0)
+ * extended Milestone 3, T3.0; extended Milestone 4, T4.0)
  * =============================================================================
  * Single source of truth for the data shapes and method signatures shared by
  * the three worker lanes (AGENTS.md §2). Pure TypeScript: this module MUST NOT
@@ -8,6 +8,16 @@
  *
  * This file declares TYPES, INTERFACES and a handful of literal contract
  * constants only — no classes, functions or runtime behaviour.
+ *
+ * Milestone 4 additions (the final section, T4.0) are strictly additive and
+ * backward-compatible with M1–M3: the existing M3 `WorldMap`, `GuestManager`
+ * and `CoasterPhysics` implementations still compile unchanged until T4.1
+ * widens `WorldMap` to `RideMap` and `GuestManager` to `RideGuestManager`.
+ * M4 locks ride entrance/exit booths (`RideEntranceExit`), the deterministic
+ * FIFO queue (max 12) and boarding/riding batches (max 6), one ticket fare per
+ * boarded guest, post-ride needs/stats, booth placement rules, opening,
+ * closing and stalled-train recovery, and the read-only view consumed by the
+ * Ride Inspector (Lane 3) and the particle renderer (Lane 2).
  *
  * Milestone 3 additions are strictly additive and backward-compatible: the M1
  * `ToolMode`/`ParkState`/`WorldMap` and M2 `BuildToolMode`/`ParkMap`/
@@ -121,9 +131,19 @@ export type SurfaceType = 'grass' | 'dirt' | 'water' | 'sand';
  * changing the underlying `surface` or corner heights; terrain tools REFUSE
  * any edit that would change a corner of an occupied tile (see the WorldMap
  * edit rules below), so existing placements stay valid and dry. A* pathfinding
- * (M2) walks connected 'path' and 'entrance' tiles.
+ * (M2) walks connected 'path' and 'entrance' tiles. M4 adds non-walkable
+ * `'ride-entrance'` and `'ride-exit'` booth occupancies (see `RideMap`); they
+ * follow the same occupied-tile protection rules.
  */
-export type OccupancyType = 'empty' | 'path' | 'stall' | 'entrance' | 'exit' | 'track';
+export type OccupancyType =
+  | 'empty'
+  | 'path'
+  | 'stall'
+  | 'entrance'
+  | 'exit'
+  | 'track'
+  | 'ride-entrance'
+  | 'ride-exit';
 
 /**
  * One terrain cell of the world map.
@@ -682,13 +702,27 @@ export interface GuestNeeds {
  *                  (purchase is credited to the stall once when it completes);
  * - 'leaving'      returning along the path to the entrance; the guest is
  *                  removed from `getGuests()` once it reaches the entrance.
+ *
+ * Milestone 4 ride states (only entered when `CoasterOperations` commands the
+ * guest through `RideGuestManager`; a standalone `GuestManager` never enters
+ * them, preserving M2/M3 behaviour):
+ * - 'to-ride'      walking along a connected route to a ride's entrance
+ *                  access tile; stops there awaiting enqueue or release;
+ * - 'in-queue'     waiting in the ride's FIFO queue (max 12);
+ * - 'boarding'     selected from the queue into the current boarding batch
+ *                  (max 6) and waiting for the train to dispatch;
+ * - 'riding'       boarded on the running train for the ride cycle.
  */
 export type GuestState =
   | 'entering'
   | 'wandering'
   | 'to-stall'
   | 'using-stall'
-  | 'leaving';
+  | 'leaving'
+  | 'to-ride'
+  | 'in-queue'
+  | 'boarding'
+  | 'riding';
 
 /**
  * One guest in the park. All fields are exposed read-only; `GuestManager` owns
@@ -716,6 +750,22 @@ export interface Guest {
   readonly needs: GuestNeeds;
   /** Target stall id while 'to-stall'/'using-stall', otherwise `null`. */
   readonly targetStallId: number | null;
+
+  // --- Milestone 4 ride fields ---------------------------------------------
+  // These fields are OPTIONAL on the interface only so the M3 GuestManager
+  // implementation keeps compiling before T4.1. From T4.1 onward the concrete
+  // GuestManager ALWAYS populates every one of them (defaults `null` / `0`).
+
+  /** Closed-coaster id the guest is walking to, queueing for, boarding or riding; otherwise `null`. */
+  readonly targetRideId?: number | null;
+  /** 0-based FIFO position (0 = queue front) while `'in-queue'`; otherwise `null`. */
+  readonly queuePosition?: number | null;
+  /** Boarding/riding batch id while `'boarding'` or `'riding'`; otherwise `null`. */
+  readonly boardingBatchId?: number | null;
+  /** 0-based slot inside the boarding/riding batch (0..5); otherwise `null`. */
+  readonly boardingSlot?: number | null;
+  /** Number of completed ride cycles for this guest (0 until the first completed ride). */
+  readonly ridesCompleted?: number;
 }
 
 /**
@@ -1564,4 +1614,758 @@ export interface CoasterParkState extends BuildParkState {
   readonly trainState: TrainState | null;
   /** Current test-train speed in m/s (0 when idle/stalled/completed or null). */
   readonly trainSpeed: number;
+}
+
+// =============================================================================
+// Milestone 4 — Ride operations, queues, boarding & lifecycle (T4.0 contract)
+// =============================================================================
+//
+// This section is strictly additive and backward-compatible with M1–M3. Until
+// T4.1 lands, the existing concrete classes keep implementing only their M3
+// contracts (`WorldMap implements CoasterMap`, `GuestManager implements
+// GuestManager`) so every existing implementation and test compiles and runs
+// unchanged. T4.1 widens the same classes to the additive M4 contracts below:
+//   • `WorldMap` implements `RideMap` (extends `CoasterMap`);
+//   • `GuestManager` implements `RideGuestManager` (extends `GuestManager`);
+//   • `CoasterOperations` is a new controller class
+//     (src/core/coaster/CoasterOperations.ts, T4.1).
+//
+// -----------------------------------------------------------------------------
+// M4 OWNERSHIP, CONSTRUCTION ORDER & FIXED-STEP ORDER (no cyclic ownership)
+// -----------------------------------------------------------------------------
+// Construction by the Lane 3 app loop (src/main.ts):
+//
+//   const world      = new WorldMap();                    // RideMap in T4.1
+//   const economy    = new EconomyManager();
+//   const guests     = new GuestManager(world, economy, { seed: 7 }); // RideGuestManager in T4.1
+//   const builder    = new CoasterBuilder(world);
+//   const physics    = new CoasterPhysics();              // unchanged M3 class
+//   const operations = new CoasterOperations(world, economy, physics);
+//   operations.bindGuests(guests);                        // ONE-WAY reference: operations → guests
+//
+// Exclusive ownership (no object owns another object's state, and there are no
+// constructor-time mutual references):
+//   • WorldMap/RideMap owns terrain, paths, stalls, track occupancy, and the
+//     immutable `RideEntranceExit` booth entities + booth tile occupancy.
+//   • EconomyManager owns cash and the ledger; only operations credits fares
+//     (`earn(..., 'ride-ticket', ...)`), only GuestManager credits stall sales.
+//   • GuestManager owns guest records, needs, PRNG and movement. It holds NO
+//     reference to CoasterOperations. It only exposes additive command methods
+//     (`RideGuestManager`) which operations calls; standalone GuestManager
+//     behaviour (M2/M3) never changes because nothing calls those methods.
+//   • CoasterBuilder owns the track chain and closed `Coaster` snapshots.
+//   • CoasterPhysics owns the circuit/train simulation (unchanged M3 API).
+//   • CoasterOperations owns ride lifecycle phase, booth delegation, FIFO queue
+//     membership, boarding/riding batches, batch/event ids, recovery timer and
+//     ride stats. Its only cross-reference is the optional `RideGuestManager`
+//     set by `bindGuests()`, which is one-way (GuestManager never points back).
+//
+// Fixed simulation step (dt = PHYSICS_DT = 0.016 s, exactly the M3 step order
+// with operations inserted between guests and physics):
+//
+//   guests.tick(PHYSICS_DT);      // 1. move guests / update needs; 'to-ride' arrivals stop at access tile
+//   operations.tick(PHYSICS_DT);  // 2. settle train outcome, recovery, enqueue FIFO, board/dispatch, invite
+//   physics.tick(PHYSICS_DT);     // 3. advance the dispatched train (no-op when idle/completed/stalled)
+//
+// Every step is deterministic: no randomness, no wall-clock time, stable
+// iteration in guest-creation order / queue order / slot order. Invalid
+// (non-finite or non-positive) `dt` is ignored completely by `tick(dt)`.
+//
+// Standalone M3 test runs BEFORE opening are preserved:
+//   • `CoasterPhysics` keeps its M3 API and default `autoDispatch: true`; a
+//     closed circuit still auto-dispatches the free test train and
+//     `physics.tick(PHYSICS_DT)` advances it even with CoasterOperations bound.
+//   • While `operations.phase === 'closed'`, operations never dispatches,
+//     boards, credits fares, recovers or otherwise interferes with the train:
+//     the M3 free test run (auto-dispatch or explicit `physics.dispatch()`)
+//     runs/stalls/completes exactly as in M3. `open()` resets the train to
+//     'idle' at station and takes over dispatching. While open, operations is
+//     the sole dispatcher. `close()`/`reset()` reset the train to idle.
+//   • Standalone M3 tests that never construct CoasterOperations are untouched.
+
+// -----------------------------------------------------------------------------
+// M4 constants (locked)
+// -----------------------------------------------------------------------------
+
+/** Hard FIFO queue capacity per ride (12 guests). */
+export const RIDE_QUEUE_MAX = 12;
+
+/** Hard maximum number of guests boarded onto one train dispatch (6 guests). */
+export const RIDE_BOARDING_CAPACITY = 6;
+
+/** Whole-dollar ticket fare credited exactly once per boarded guest ($10). */
+export const RIDE_TICKET_PRICE = 10;
+
+/** Ledger label passed to `EconomyManager.earn` for each ride ticket credit. */
+export const RIDE_TICKET_LABEL = 'Coaster ride ticket';
+
+/** Seconds a boarding batch stages at the platform before it boards and dispatches. */
+export const RIDE_BOARDING_SECONDS = 1.0;
+
+/** Seconds an open ride stays in the 'stalled' phase before auto-recovering to 'open'. */
+export const RIDE_STALL_RECOVERY_SECONDS = 2.0;
+
+/** Maximum completed ride cycles operations invites a single guest to take (1 per visit). */
+export const RIDE_MAX_RIDES_PER_GUEST = 1;
+
+/** Post-ride needs formula constants (applied once per completed ride, clamped to [0, 1]). */
+export const RIDE_HAPPINESS_BASE = 0.08;
+export const RIDE_HAPPINESS_PER_EXCITEMENT = 0.12;
+export const RIDE_NAUSEA_PER_RATING = 0.10;
+export const RIDE_HUNGER_DELTA = 0.06;
+export const RIDE_THIRST_DELTA = 0.08;
+export const RIDE_ENERGY_COST = 0.05;
+
+// -----------------------------------------------------------------------------
+// Ride entrance/exit booths
+// -----------------------------------------------------------------------------
+
+/** Kind of a ride booth. Booth tiles are non-walkable and terrain-protected. */
+export type RideBoothKind = 'entrance' | 'exit';
+
+/**
+ * One ride booth occupying a single 1×1 tile. `rotation` uses the existing
+ * `BuildRotation` compass convention (0=N/−Z, 90=E/+X, 180=S/+Z, 270=W/−X) and
+ * points at the walkable `accessTile` exactly like a stall's `serviceTile`:
+ *   0° → (pos.x, pos.z − 1); 90° → (pos.x + 1, pos.z);
+ *   180° → (pos.x, pos.z + 1); 270° → (pos.x − 1, pos.z).
+ * `accessTile` is guaranteed in bounds and walkable (`'path'`/`'entrance'`)
+ * and connected to the park entrance at placement time; occupied booth tiles
+ * cannot be overwritten or terrain-edited, so the connection stays valid.
+ */
+export interface RideBooth {
+  readonly kind: RideBoothKind;
+  /** Occupied 1×1 booth tile. */
+  readonly pos: GridPos;
+  /** Facing rotation; determines `accessTile`. */
+  readonly rotation: BuildRotation;
+  /** Walkable tile in front of the booth (entrance queue entry / exit landing). */
+  readonly accessTile: GridPos;
+}
+
+/**
+ * Both booths belonging to one closed coaster ride, owned by `RideMap`
+ * (`WorldMap` in T4.1). Immutable read-only entity.
+ *
+ * Tile occupancy: `entrance.pos` has `occupancy === 'ride-entrance'`;
+ * `exit.pos` has `occupancy === 'ride-exit'`. Both are non-walkable, cannot be
+ * overwritten by path/stall/track placements and are protected from terrain
+ * edits by the existing occupied-tile rule (any occupancy !== 'empty'). Guests
+ * walk on the connected path to `entranceAccess`, queue there, and after the
+ * ride are released at `exitAccess`.
+ */
+export interface RideEntranceExit {
+  /** 1-based creation id, monotonic per RideMap instance (placement order). */
+  readonly id: number;
+  /** Closed `Coaster.id` these booths serve. */
+  readonly rideId: number;
+  /** Entrance booth (tile occupancy `'ride-entrance'`). */
+  readonly entrance: RideBooth;
+  /** Exit booth (tile occupancy `'ride-exit'`). */
+  readonly exit: RideBooth;
+  /** Convenience copy of `entrance.accessTile` (walkable queue-entry tile). */
+  readonly entranceAccess: GridPos;
+  /** Convenience copy of `exit.accessTile` (walkable post-ride landing tile). */
+  readonly exitAccess: GridPos;
+}
+
+/**
+ * Booth placement extension of `CoasterMap`. Implemented by the same `WorldMap`
+ * class in T4.1 (additive methods; M2/M3 behaviour unchanged). WorldMap never
+ * moves money; operations/app checks affordability (booths are free in M4) and
+ * calls these methods only from `CoasterOperations`.
+ *
+ * Placement rules for `canPlaceRideEntranceExit(rideId, entrancePos,
+ * entranceRotation, exitPos, exitRotation)` — true iff ALL hold:
+ *   1. `rideId` is a positive integer and no `RideEntranceExit` already exists
+ *      for that `rideId`;
+ *   2. both booth positions are integer in-bounds tiles, each with
+ *      `occupancy === 'empty'` and `surface !== 'water'` (dry), and the two
+ *      positions are distinct tiles;
+ *   3. each booth's access tile (see `RideBooth` rotation rule) is in bounds,
+ *      walkable (`'path'` or `'entrance'`) and connected to the park entrance
+ *      through connected 4-neighbour `'path'`/`'entrance'` tiles (the same
+ *      connectivity rule as stall `serviceTile`). Entrance and exit access
+ *      tiles may be the same path tile or different path tiles.
+ * `placeRideEntranceExit(...)` on a placeable request:
+ *   • sets `entrancePos` occupancy = `'ride-entrance'` and `exitPos` occupancy
+ *     = `'ride-exit'` ATOMICALLY (both or neither), leaving terrain/corners/
+ *     surface untouched;
+ *   • registers a frozen `RideEntranceExit` (ascending 1-based `id`, copies of
+ *     pos/access tiles, and `entranceAccess`/`exitAccess` shortcuts);
+ *   • bumps `revision` by exactly 1 and returns the entity.
+ * On failure it returns `null` with no mutation and no revision bump.
+ * `clearRideEntranceExit(rideId)` removes the pair and resets both booth tiles
+ * to `'empty'`, bumping `revision` by 1 and returning true; unknown rideId
+ * returns false with no mutation. `getRideEntranceExits()` lists entities in
+ * creation order as a live read-only view; consumers must not mutate the array
+ * or entities/coordinates.
+ */
+export interface RideMap extends CoasterMap {
+  /** True iff both booths can be placed for `rideId` per the rules above. */
+  canPlaceRideEntranceExit(
+    rideId: number,
+    entrancePos: GridPos,
+    entranceRotation: BuildRotation,
+    exitPos: GridPos,
+    exitRotation: BuildRotation,
+  ): boolean;
+
+  /** Atomically places both booths; returns the pair or `null` with no mutation/revision bump. */
+  placeRideEntranceExit(
+    rideId: number,
+    entrancePos: GridPos,
+    entranceRotation: BuildRotation,
+    exitPos: GridPos,
+    exitRotation: BuildRotation,
+  ): RideEntranceExit | null;
+
+  /** Clears the booth pair for `rideId` back to empty tiles (bumps revision once). */
+  clearRideEntranceExit(rideId: number): boolean;
+
+  /** Booth pair for `rideId`, or `null` when none / out of range. */
+  getRideEntranceExit(rideId: number): RideEntranceExit | null;
+
+  /** All booth pairs in creation order (live read-only view; consumers must not mutate). */
+  getRideEntranceExits(): readonly RideEntranceExit[];
+}
+
+// -----------------------------------------------------------------------------
+// Guest commands used by CoasterOperations (one-way binding)
+// -----------------------------------------------------------------------------
+
+/**
+ * Additive M4 guest-manager contract. `GuestManager` (T4.1) implements this
+ * extended interface; M3 consumers only need the inherited `GuestManager`
+ * read+tick surface. GuestManager NEVER holds a reference to CoasterOperations:
+ * CoasterOperations owns the one-way binding and issues these commands.
+ *
+ * Guest state behaviour in `GuestManager.tick(dt)` once M4 lands:
+ *   • needs drift continues for every state with the M2 per-second rates;
+ *   • `'entering'`, `'wandering'`, `'to-stall'`, `'using-stall'`, `'leaving'`
+ *     behave exactly as in M2 except that `'entering'`/`'wandering'` can be
+ *     commandeered into `'to-ride'` by `sendGuestToRide`;
+ *   • `'to-ride'` follows its assigned path to the ride's `entranceAccess`
+ *     tile; on arrival it stops at that tile centre and stays `'to-ride'`
+ *     awaiting `enqueueRideGuest` or `releaseRideGuest` (no autonomous action);
+ *   • `'in-queue'`, `'boarding'` and `'riding'` are stationary at their
+ *     current tile centre (`entranceAccess` until release/exit), do not move,
+ *     do not visit stalls and do not leave; only operations transitions them;
+ *   • standalone GuestManager (no operations commands) never enters M4 states,
+ *     so all M2/M3 guest behaviour and tests are preserved.
+ *
+ * M4 `Guest` fields (`targetRideId`, `queuePosition`, `boardingBatchId`,
+ * `boardingSlot`, `ridesCompleted`) are always populated by T4.1 with defaults
+ * `null`/`null`/`null`/`null`/`0`. Guest records are never removed by these
+ * commands; only the normal M2 `'leaving'` removal at the park entrance removes
+ * a guest. Positions for `'in-queue'`/`'boarding'`/`'riding'` are the
+ * `entranceAccess` tile centre; post-ride `'wandering'` position is the
+ * `exitAccess` tile centre.
+ *
+ * Determinism: all methods validate ids/args, return false with no mutation on
+ * rejected state/args, and are pure state transitions (no PRNG use, no map
+ * mutation). Each successful transition updates only the addressed guest.
+ */
+export interface RideGuestManager extends GuestManager {
+  /**
+   * Commands a guest in `'entering'` or `'wandering'` (with
+   * `targetRideId === null`) to walk to `entranceAccess` for `rideId`.
+   * On success: clears `targetStallId`, sets `state = 'to-ride'`,
+   * `targetRideId = rideId`, assigns a deterministic A* route over connected
+   * walkable tiles (when no route exists returns false and leaves the guest
+   * unchanged). If already on `entranceAccess`, the path is empty and the guest
+   * waits there in `'to-ride'`. Returns true iff the guest entered `'to-ride'`.
+   */
+  sendGuestToRide(guestId: number, rideId: number, entranceAccess: GridPos): boolean;
+
+  /**
+   * Enqueues a guest that has arrived at the ride entrance access tile.
+   * Requires the guest to be in `'to-ride'` for `rideId` with its route
+   * finished at the access tile. On success: `state = 'in-queue'`,
+   * `queuePosition = queuePosition` (0-based tail index supplied by
+   * operations), `targetRideId = rideId`, tile/position fixed at access centre.
+   */
+  enqueueRideGuest(guestId: number, rideId: number, queuePosition: number): boolean;
+
+  /**
+   * Moves a guest from the FIFO queue into the boarding batch.
+   * Requires `state === 'in-queue'` and `targetRideId === rideId`. On success:
+   * `state = 'boarding'`, `queuePosition = null`, `boardingBatchId = batchId`,
+   * `boardingSlot = slot` (0..5), position stays at access centre.
+   */
+  startBoardingGuest(
+    guestId: number,
+    rideId: number,
+    batchId: number,
+    slot: number,
+  ): boolean;
+
+  /**
+   * Boards a staging guest onto the train when the batch dispatches.
+   * Requires `state === 'boarding'`, `targetRideId === rideId` and
+   * `boardingBatchId === batchId`. On success: `state = 'riding'`, keeps batch
+   * id and slot, position fixed at access centre. Fare crediting is done by
+   * CoasterOperations exactly once per successful `boardRideGuest`.
+   */
+  boardRideGuest(guestId: number, rideId: number, batchId: number): boolean;
+
+  /**
+   * Completes a ride cycle for a `'riding'` guest and releases them at
+   * `exitAccess` (guaranteed walkable). Requires `state === 'riding'` and
+   * `targetRideId === rideId`. Applies the locked post-ride needs formula with
+   * the coaster's ratings (all results clamped to [0, 1]):
+   *   happiness ← clamp01(happiness + RIDE_HAPPINESS_BASE
+   *                        + RIDE_HAPPINESS_PER_EXCITEMENT * excitement / 10)
+   *   nausea    ← clamp01(nausea + RIDE_NAUSEA_PER_RATING * nauseaRating / 10)
+   *   hunger    ← clamp01(hunger + RIDE_HUNGER_DELTA)
+   *   thirst    ← clamp01(thirst + RIDE_THIRST_DELTA)
+   *   energy    ← clamp01(energy − RIDE_ENERGY_COST)
+   * where `excitement = ratings.excitement` and `nauseaRating = ratings.nausea`
+   * (both 0..10). Increments `ridesCompleted` by 1; sets `state = 'wandering'`,
+   * clears all ride fields (`targetRideId/queuePosition/boardingBatchId/
+   * boardingSlot = null`), `targetStallId = null`, tile/position at
+   * `exitAccess` centre, empty path. Returns true iff transitioned; false when
+   * wrong state/ride or `exitAccess` is not walkable (guest unchanged).
+   */
+  completeRideGuest(
+    guestId: number,
+    rideId: number,
+    exitAccess: GridPos,
+    ratings: CoasterRatings,
+  ): boolean;
+
+  /**
+   * Safely releases ANY ride-bound guest (`'to-ride'`, `'in-queue'`,
+   * `'boarding'` or `'riding'`) targeting `rideId` back to `'wandering'`
+   * without post-ride bonuses (used by `close()` and stalled-train recovery):
+   *   • landing tile = `landingTile` if it is in-bounds and walkable, else the
+   *     guest's current tile if walkable, else the park entrance tile (always
+   *     walkable) — so release NEVER strands or removes a guest;
+   *   • sets `state = 'wandering'`, clears all ride fields and `targetStallId`,
+   *     empty path, tile/position at landing tile centre; needs and
+   *     `ridesCompleted` unchanged; guest stays in `guestCount`/`getGuests()`.
+   * Returns true iff the guest was released; false (no mutation) when the
+   * guest is unknown or not ride-bound for `rideId`.
+   */
+  releaseRideGuest(guestId: number, rideId: number, landingTile: GridPos): boolean;
+}
+
+// -----------------------------------------------------------------------------
+// Ride operation phases, stats and read-only views
+// -----------------------------------------------------------------------------
+
+/**
+ * Ride lifecycle phase.
+ *   - 'closed':  not accepting guests or boarding; standalone M3 test runs are
+ *                allowed to run freely through CoasterPhysics; queue/boarding/
+ *                riding are empty;
+ *   - 'open':    operations invites guests, enqueues FIFO, stages/boards up to
+ *                6 per dispatch, dispatches the train when a batch completes
+ *                boarding, credits fares at dispatch and settles post-ride;
+ *   - 'stalled': an open run's train reached `state === 'stalled'`; the riding
+ *                batch was aborted/released at the exit access tile, the train
+ *                was reset to 'idle' at station, and after
+ *                `stallRecoveryRemainingSeconds` seconds the phase returns to
+ *                'open' automatically (no new open event id; queue is kept).
+ */
+export type RidePhase = 'closed' | 'open' | 'stalled';
+
+/**
+ * Aggregate post-ride/operation statistics owned by CoasterOperations. All
+ * counters start at 0 and only increase (never reset except `reset()`), whole
+ * dollars for revenue.
+ */
+export interface RideStats {
+  /** Total guests boarded onto the train; equals total ticket fares credited. */
+  readonly boardings: number;
+  /** Number of completed ride cycles (train returned to station 'completed'). */
+  readonly completedRides: number;
+  /** Total guests that completed a ride (post-ride needs applied). */
+  readonly ridersCompleted: number;
+  /** Total boarded riders released early by close()/stall recovery (no post-ride bonus). */
+  readonly abortedRiders: number;
+  /** Total whole-dollar ticket revenue credited (`boardings * RIDE_TICKET_PRICE`). */
+  readonly revenue: number;
+  /** Number of open runs that ended in `'stalled'`. */
+  readonly stalledRuns: number;
+  /** Riders on the most recently completed cycle (0 before any completion). */
+  readonly lastRideRiders: number;
+  /** `train.elapsedSeconds` of the most recently completed cycle (0 before any completion). */
+  readonly lastRideDurationSeconds: number;
+  /** `train.stats` snapshot of the most recently completed cycle, or null before any completion. */
+  readonly lastRideStats: TrainStats | null;
+}
+
+/**
+ * World-space facility positions for one `RideEntranceExit`, computed through
+ * `RideMap.tileToWorld` (tile centres at mean terrain elevation). Read-only
+ * input for Lane 2 renderer/particles (booth meshes, confetti origin) and Lane
+ * 3 inspector fades. Frozen snapshot; consumers must not mutate.
+ */
+export interface RideFacilityPosition {
+  /** Closed coaster id served by this booth pair. */
+  readonly rideId: number;
+  /** `RideEntranceExit.id`. */
+  readonly entranceExitId: number;
+  /** World-space centre of the entrance booth tile. */
+  readonly entrance: WorldPoint;
+  /** World-space centre of the exit booth tile. */
+  readonly exit: WorldPoint;
+  /** World-space centre of `entranceAccess`. */
+  readonly entranceAccess: WorldPoint;
+  /** World-space centre of `exitAccess`. */
+  readonly exitAccess: WorldPoint;
+  /** Entrance booth facing rotation. */
+  readonly entranceRotation: BuildRotation;
+  /** Exit booth facing rotation. */
+  readonly exitRotation: BuildRotation;
+}
+
+/**
+ * Narrow read-only input for Lane 2's `ParticleSystem` / renderer.
+ * `CoasterOperations` implements this (and `RideInspectorView`).
+ *
+ * Confetti contract: `openEventId` starts at 0 and increments by exactly 1 on
+ * every successful `CoasterOperations.open()` (closed → open; not on close,
+ * not on automatic stalled recovery). The renderer/particles cache the last
+ * seen id and, when it changes to a larger value, emit ONE pooled confetti
+ * burst at the facility positions whose `rideId === openedRideId` (entrance
+ * and exit booths), then remember the new id. `getFacilityPositions()` returns
+ * every placed booth pair in creation order. Callers MUST treat the returned
+ * array and items as read-only.
+ */
+export interface RideParticleView {
+  /** Monotonic open-event id: 0 initially, +1 per successful `open()`. */
+  readonly openEventId: number;
+  /** Coaster id of the most recent successful `open()`, or null before any open. */
+  readonly openedRideId: number | null;
+  /** World positions of all placed `RideEntranceExit` pairs (creation order, read-only). */
+  getFacilityPositions(): readonly RideFacilityPosition[];
+}
+
+/**
+ * Read-only operations snapshot for Lane 3's Ride Inspector card. Exposes the
+ * live ride lifecycle, queue/boarding/riding state, train/coaster refs, event
+ * id, stats and facility positions; exposes NO mutators (the app loop owns the
+ * `CoasterOperations` controller). Also aliased as `RideOperationsView`.
+ */
+export interface RideInspectorView extends RideParticleView {
+  /** Lifecycle phase. */
+  readonly phase: RidePhase;
+  /** Closed coaster id currently loaded in CoasterPhysics, or null. */
+  readonly rideId: number | null;
+  /** Booth pair for the current loaded coaster, or null when not placed. */
+  readonly entranceExit: RideEntranceExit | null;
+  /** Current closed coaster snapshot (physics.coaster), or null. */
+  readonly coaster: Coaster | null;
+  /** Current train snapshot (physics.train), or null. */
+  readonly train: CoasterTrain | null;
+  /** Fixed fare per boarded guest in whole dollars (`RIDE_TICKET_PRICE`, 10). */
+  readonly ticketPrice: number;
+  /** Queue capacity (`RIDE_QUEUE_MAX`, 12). */
+  readonly queueCapacity: number;
+  /** Current FIFO queue length (0..12). */
+  readonly queueLength: number;
+  /** Queued guest ids front-to-back (read-only; index 0 is the next to board). */
+  readonly queueGuestIds: readonly number[];
+  /** Boarding batch capacity (`RIDE_BOARDING_CAPACITY`, 6). */
+  readonly boardingCapacity: number;
+  /** Current boarding batch id, or null when no batch is staging. */
+  readonly boardingBatchId: number | null;
+  /** Current staging boarding guest count (0..6). */
+  readonly boardingCount: number;
+  /** Staging boarding guest ids in slot order (0..5). */
+  readonly boardingGuestIds: readonly number[];
+  /** Seconds left in the current boarding staging timer (0 when none). */
+  readonly boardingRemainingSeconds: number;
+  /** Batch id of the currently riding guest group, or null when train empty. */
+  readonly ridingBatchId: number | null;
+  /** Number of guests currently riding (0..6). */
+  readonly ridingCount: number;
+  /** Riding guest ids in slot order. */
+  readonly ridingGuestIds: readonly number[];
+  /** Recovery seconds remaining in the 'stalled' phase (0 when not stalled). */
+  readonly stallRecoveryRemainingSeconds: number;
+  /** Cumulative ride/post-ride stats. */
+  readonly stats: RideStats;
+}
+
+/** Alias emphasizing that `RideInspectorView` is the read-only operations view. */
+export type RideOperationsView = RideInspectorView;
+
+/**
+ * Ride operations controller contract. Concrete class (T4.1):
+ *
+ *   // src/core/coaster/CoasterOperations.ts
+ *   import type { CoasterOperations as CoasterOperationsContract } from '../types.ts';
+ *   export class CoasterOperations implements CoasterOperationsContract {
+ *     constructor(
+ *       map: RideMap,
+ *       economy: EconomyManagerContract,
+ *       physics: CoasterPhysicsContract,
+ *     ) { ... }
+ *   }
+ *
+ * It also extends `RideInspectorView` (therefore `RideParticleView`), so the
+ * same instance is the read-only input for the Inspector and particles.
+ *
+ * -----------------------------------------------------------------------------
+ * QUEUE, BOARDING & RIDING (deterministic, FIFO, max 12 / max 6)
+ * -----------------------------------------------------------------------------
+ *   • Queue: FIFO array of guest ids, front at index 0, hard max 12. Enqueue
+ *     order is arrival order; guests arriving on the same tick enqueue in
+ *     guest-creation/array order (stable). `enqueueRideGuest(..., queuePosition)`
+ *     receives the tail index (`queue.length` before push). No guest is ever
+ *     enqueued when `queue.length >= 12`; a `'to-ride'` guest arriving at a
+ *     full queue stays waiting at the access tile in `'to-ride'` (invitations
+ *     are capped so the queue cannot overflow; see below).
+ *   • Boarding staging: when open, no riding batch, no boarding batch, train not
+ *     running and queue non-empty, operations starts a new batch: increments a
+ *     1-based monotonic `batchId`, removes up to `min(6, queue.length)` guests
+ *     from the queue FRONT in FIFO order, assigns slots 0..n-1 in that order
+ *     via `startBoardingGuest`, and sets boarding timer =
+ *     `RIDE_BOARDING_SECONDS`. While staging, no other batch starts.
+ *   • Dispatch: while staging and train not running, the boarding timer
+ *     decrements by dt; at <= 0 operations calls `physics.dispatch()` first.
+ *     Only if dispatch succeeds does it, for each staging guest in slot order,
+ *     call `boardRideGuest` (state → `'riding'`); for every guest for which
+ *     `boardRideGuest` returns true, credit exactly ONE fare with
+ *     `economy.earn(RIDE_TICKET_PRICE, 'ride-ticket', RIDE_TICKET_LABEL)`,
+ *     increment `stats.boardings`/`stats.revenue`, and move the guest to the
+ *     riding group (a guest rejected by `boardRideGuest` is excluded and
+ *     released at `exitAccess` without a fare; staging then clears). If
+ *     dispatch fails (e.g. external test run still running), the batch stays
+ *     staged with timer 0 and retries next tick; no fare is credited before
+ *     successful dispatch. Thus every boarded guest is charged exactly one
+ *     fare, and unboarded/released guests pay 0.
+ *   • Riding: train is running; no boarding/staging until the train settles
+ *     (`'completed'` or `'stalled'`). When settled 'completed': for each riding
+ *     guest in slot order call `completeRideGuest(id, rideId, exitAccess,
+ *     coaster.ratings)`; increment `stats.completedRides`,
+ *     `stats.ridersCompleted += riders`, set `stats.lastRideRiders`,
+ *     `stats.lastRideDurationSeconds = train.elapsedSeconds`,
+ *     `stats.lastRideStats = train.stats`; clear riding; `physics.reset()`
+ *     returns train to idle at station. No additional fare is credited.
+ *   • Guest invitations (deterministic, no PRNG): each open tick, after enqueue
+ *     and boarding start, scan `guests.getGuests()` in creation/array order.
+ *     Pending count = number of guests `'to-ride'` for this ride + queue
+ *     length. While pending < 12, invite the first eligible guests: state
+ *     `'wandering'`, `targetRideId === null`, and
+ *     `(ridesCompleted ?? 0) < RIDE_MAX_RIDES_PER_GUEST` (one ride per guest
+ *     visit). Invitation calls `sendGuestToRide(id, rideId, entranceAccess)`;
+ *     on true pending += 1. Because pending = `'to-ride'` + queue is capped at
+ *     12 and enqueue preserves that sum, the FIFO queue never exceeds 12 and
+ *     every invited guest can eventually enqueue (no stuck/excess guests).
+ *     Guests in `'entering'`, `'to-stall'`, `'using-stall'`, `'leaving'`,
+ *     queue/boarding/riding states are not invited; after a completed ride a
+ *     guest is back in `'wandering'` at `exitAccess` with `ridesCompleted = 1`
+ *     and resumes M2 stall/leave behaviour.
+ *
+ * -----------------------------------------------------------------------------
+ * OPENING / CLOSING / STALLED RECOVERY (guest release, no lost guests)
+ * -----------------------------------------------------------------------------
+ *   • `canOpen()` is true iff `phase === 'closed'`, `physics.coaster !== null`
+ *     and `map.getRideEntranceExit(physics.coaster.id) !== null` (both booths
+ *     placed and connected).
+ *   • `open()`: returns false (no mutation) unless `canOpen()`. On success:
+ *     phase = 'open'; `openEventId += 1`; `openedRideId = coaster.id`;
+ *     clears any stale queue/boarding/riding; calls `physics.reset()` (the
+ *     train parks idle at station, stopping any pre-opening M3 test run and
+ *     taking over dispatch); recovery timer = 0; returns true.
+ *   • `close()`: returns false when already `'closed'`. Otherwise (from 'open'
+ *     or 'stalled') releases EVERY ride-bound guest for the active ride id back
+ *     to GuestManager via `releaseRideGuest` (in stable guest-creation order):
+ *       - `'to-ride'` guests → landing = their current walkable tile;
+ *       - `'in-queue'`/`'boarding'` guests → landing = `entranceAccess`
+ *         (unboarded, so no fare was ever credited; no stat change);
+ *       - `'riding'` guests → landing = `exitAccess`, `stats.abortedRiders +=
+ *         count` (fare already credited at boarding is kept; no refund, no
+ *         post-ride bonus). If `'stalled'`, no riding group exists (already
+ *         released when the stall was detected).
+ *     Clears queue, boarding, riding, batch ids and stall timer; calls
+ *     `physics.reset()` to park the train idle; phase = 'closed'; preserves
+ *     `openEventId`, `openedRideId` and `stats`. Returns true. No guest record
+ *     is removed or stranded: all released guests remain active in
+ *     `GuestManager.getGuests()`/`guestCount` (state `'wandering'` on a
+ *     walkable tile).
+ *   • `'stalled'` detection: during `operations.tick`, if a riding batch
+ *     exists and `physics.train.state === 'stalled'` (or train is unexpectedly
+ *     missing/idle after being running, treated as abort):
+ *       - release every riding guest via `releaseRideGuest(id, rideId,
+ *         exitAccess)` (aborted; no post-ride bonus);
+ *       - `stats.stalledRuns += 1` for an actual `'stalled'` train,
+ *         `stats.abortedRiders += riders`;
+ *       - clear the riding group; call `physics.reset()` (train idle at
+ *         station); phase = 'stalled';
+ *         `stallRecoveryRemainingSeconds = RIDE_STALL_RECOVERY_SECONDS`.
+ *       The FIFO queue and any `'to-ride'` guests are kept (waiting guests
+ *       stay queued; arriving guests wait in `'to-ride'`). While stalled there
+ *       is no enqueue, invitation, boarding or dispatch; all resume when
+ *       recovery switches phase back to 'open'.
+ *       Each stalled tick decrements `stallRecoveryRemainingSeconds` by dt; at
+ *       <= 0 it becomes 0 and phase returns to `'open'` automatically (no new
+ *       `openEventId`, no confetti). `close()` during stalled cancels recovery
+ *       and releases waiting guests as above.
+ *   • Coaster identity change: at the start of `tick`, if phase is not
+ *     `'closed'` and (`physics.coaster === null` or its id differs from the
+ *     active ride id), operations performs the `close()` release/reset first,
+ *     then continues as closed. (M3 app wiring calls `physics.setCoaster` on
+ *     closure/undo; booths are keyed by `Coaster.id`.)
+ *   • `placeEntranceExit(entrancePos, entranceRotation, exitPos,
+ *     exitRotation)`: requires `physics.coaster !== null`, phase `'closed'`
+ *     and delegates `map.placeRideEntranceExit(physics.coaster.id, ...)`.
+ *     `canPlaceEntranceExit(...)` has the same preconditions without mutation.
+ *     `clearEntranceExit()` requires phase `'closed'` and delegates
+ *     `map.clearRideEntranceExit(currentRideId)`. All return false/null with no
+ *     mutation on invalid preconditions. Booths are free (no economy call).
+ *   • `bindGuests(guests)`: one-way binding; accepted only while phase
+ *     `'closed'` and queue/boarding/riding are empty; stores the reference (or
+ *     clears with null) and returns true; otherwise returns false with no
+ *     mutation. Never creates a back-reference.
+ *   • `reset()`: safely releases any ride-bound guests (same landing rules),
+ *     resets train to idle when a coaster is loaded, clears queue/boarding/
+ *     riding/recovery, phase = 'closed', `openEventId = 0`,
+ *     `openedRideId = null`, next batch id = 1, and all `stats` to zero.
+ *     Map and economy are untouched (fares already credited are not refunded).
+ *     Call `operations.reset()`/`close()` before `guests.reset()` so queue ids
+ *     never reference cleared guests.
+ *
+ * -----------------------------------------------------------------------------
+ * `tick(dt)` EXACT DETERMINISTIC STEP ORDER
+ * -----------------------------------------------------------------------------
+ * Non-finite/non-positive dt → return with no state change. Otherwise:
+ *   1. Sync coaster identity (force close on null/changed coaster as above).
+ *   2. Settle an active riding group from the previous physics tick:
+ *      'completed' → post-ride completion/reset; 'stalled' → abort + reset +
+ *      enter 'stalled' recovery (increments `stalledRuns`); a missing or
+ *      unexpectedly 'idle' train with a riding group → abort + reset + enter
+ *      'stalled' recovery WITHOUT incrementing `stalledRuns`.
+ *   3. If phase === 'stalled': `stallRecoveryRemainingSeconds -= dt`; if <= 0:
+ *      set 0 and phase = 'open' (auto-recovery, no event id bump).
+ *   4. If phase === 'open':
+ *      a. If a boarding batch is staging and train is not running: decrement
+ *         `boardingRemainingSeconds` by dt; if <= 0 and `physics.dispatch()`
+ *         succeeds, board the batch in slot order (boardRideGuest, one
+ *         `'ride-ticket'` earn + stats per guest), move batch to riding, clear
+ *         staging. If dispatch fails keep staging at timer 0.
+ *      b. Enqueue arrived guests: scan `guests.getGuests()` in creation order;
+ *         for each `'to-ride'` guest for this ride that is ready, while
+ *         `queue.length < 12`, call `enqueueRideGuest(id, rideId,
+ *         queue.length)` and push returned id onto the queue tail.
+ *      c. If no boarding and no riding group, train is not running and queue
+ *         non-empty: start a boarding batch (FIFO front, up to 6, slots 0..n-1)
+ *         with timer `RIDE_BOARDING_SECONDS`.
+ *      d. Invite new guests per the deterministic invitation rule above.
+ *   5. If phase is 'closed' or 'stalled': no enqueue, invitations, new boarding
+ *      or dispatch (step 3 recovery may have just switched stalled → open, in
+ *      which case step 4 runs in this same tick).
+ * Note the app loop calls `physics.tick(PHYSICS_DT)` AFTER `operations.tick`,
+ * so a train dispatched in step 4a advances on the same fixed step.
+ *
+ * -----------------------------------------------------------------------------
+ * REACHABLE EXAMPLE (base level-3 terrain, PARK_ENTRANCE at (16,0))
+ * -----------------------------------------------------------------------------
+ *   const world   = new WorldMap();                       // RideMap in T4.1
+ *   const economy = new EconomyManager();
+ *   const guests  = new GuestManager(world, economy, { seed: 7 });
+ *   const builder = new CoasterBuilder(world);
+ *   const physics = new CoasterPhysics();                 // M3 autoDispatch test train
+ *   const ops     = new CoasterOperations(world, economy, physics);
+ *   ops.bindGuests(guests);                               // one-way; true
+ *
+ *   // 1. Connected footpath column from the park entrance (16,0) to (16,11).
+ *   for (let z = 1; z <= 11; z++) world.placePath(16, z);
+ *
+ *   // 2. Locked 6-piece 3×2 circuit from the M3 contract (station first).
+ *   const ring: Array<[number, number, TrackPieceType, BuildRotation]> = [
+ *     [11, 10, 'station', 90],
+ *     [12, 10, 'turn_right', 90],
+ *     [12, 11, 'turn_right', 180],
+ *     [11, 11, 'flat', 270],
+ *     [10, 11, 'turn_right', 270],
+ *     [10, 10, 'turn_right', 0],
+ *   ];
+ *   for (const [x, z, type, heading] of ring) builder.placePiece(x, z, type, heading);
+ *   physics.setCoaster(builder.getCoaster());             // id 1; free M3 test run may start here
+ *
+ *   // 3. Both booths on empty dry tiles beside the connected path column:
+ *   //    entrance booth (15,10) facing east  (90°)  → access (16,10) path ✓
+ *   //    exit     booth (17,11) facing west  (270°) → access (16,11) path ✓
+ *   const pair = ops.placeEntranceExit({ x: 15, z: 10 }, 90, { x: 17, z: 11 }, 270);
+ *   // pair != null: id 1, rideId 1, ride-entrance at (15,10), ride-exit at (17,11),
+ *   // entranceAccess { x: 16, z: 10 }, exitAccess { x: 16, z: 11 }
+ *
+ *   // 4. Before opening: physics still runs the standalone M3 test train (free).
+ *   //    Opening parks/reset the train idle and enables guest operations:
+ *   ops.open();                                           // true, openEventId === 1
+ *
+ *   // 5. Fixed-step loop (each 0.016 s while unpaused):
+ *   guests.tick(PHYSICS_DT);
+ *   ops.tick(PHYSICS_DT);
+ *   physics.tick(PHYSICS_DT);
+ *
+ * The example is reachable: every path tile and both access tiles connect to
+ * (16,0) via 4-neighbour 'path'/'entrance' tiles; both booth tiles are empty,
+ * dry, in bounds and distinct; the circuit is the locked valid 6-piece ring.
+ * For a closing test: `ops.close()` then every queued/boarding/riding guest is
+ * back in `guests.getGuests()` as `'wandering'` on a walkable tile, queue length
+ * is 0 and the train is idle at station. For stall recovery: a circuit whose
+ * train reaches `'stalled'` while open aborts its riders at (17,11)'s access
+ * (16,11), resets the train, enters `'stalled'` for
+ * `RIDE_STALL_RECOVERY_SECONDS` (2 s), then returns to `'open'` automatically.
+ */
+export interface CoasterOperations extends RideInspectorView {
+  /**
+   * One-way binds/unbinds the guest manager operations may command. Accepted
+   * (returns true) only while `phase === 'closed'` and queue/boarding/riding
+   * are empty; otherwise returns false with no mutation. GuestManager never
+   * holds a reference back to CoasterOperations.
+   */
+  bindGuests(guests: RideGuestManager | null): boolean;
+
+  /** True iff both booths can be placed for the currently loaded coaster (closed phase). */
+  canPlaceEntranceExit(
+    entrancePos: GridPos,
+    entranceRotation: BuildRotation,
+    exitPos: GridPos,
+    exitRotation: BuildRotation,
+  ): boolean;
+
+  /** Places both booths for the current coaster id; null with no mutation on failure. */
+  placeEntranceExit(
+    entrancePos: GridPos,
+    entranceRotation: BuildRotation,
+    exitPos: GridPos,
+    exitRotation: BuildRotation,
+  ): RideEntranceExit | null;
+
+  /** Clears the booth pair for the current coaster id while closed; false otherwise. */
+  clearEntranceExit(): boolean;
+
+  /** True iff the ride may open (closed phase, coaster loaded, both booths placed). */
+  canOpen(): boolean;
+
+  /**
+   * Opens the ride: requires `canOpen()`. Resets the train idle, increments
+   * `openEventId`, records `openedRideId` and phase 'open'. Returns true on
+   * success, false with no mutation otherwise.
+   */
+  open(): boolean;
+
+  /**
+   * Closes the ride (from 'open' or 'stalled'): releases every queue/boarding/
+   * riding/to-ride guest safely back to GuestManager, parks the train idle,
+   * clears batches/timer and sets phase 'closed'. Preserves event id/stats.
+   * Returns false when already closed.
+   */
+  close(): boolean;
+
+  /**
+   * Advances operations by `dt` seconds in the exact step order documented
+   * above. Non-finite or non-positive dt is ignored. Deterministic, no PRNG.
+   */
+  tick(dt: number): void;
+
+  /** Cold resets operations state, safely releasing ride-bound guests; map/economy untouched. */
+  reset(): void;
 }

@@ -5,6 +5,7 @@
  *   new SceneManager(container: HTMLElement, map: WorldMapContract)
  *   new SceneManager(container: HTMLElement, map: ParkMapContract, guests?: GuestView)
  *   new SceneManager(container, map, guests?, coasterView?: CoasterRenderView)
+ *   new SceneManager(container, map, guests?, coasterView?, operations?: RideParticleView)
  *   readonly canvas: HTMLCanvasElement
  *   camera: DioramaCamera
  *   update(dt: number): void   // revision sync + resize + draw
@@ -25,6 +26,14 @@
  *  - Milestone 3 coaster: an optional read-only `CoasterRenderView` (builder
  *    chain + ghost preview + test-train snapshot) drives the spline rails,
  *    ties, supports, ghost and 3-car train via `CoasterRenderer`.
+ *  - Milestone 4 ride operations: an optional read-only `RideParticleView`
+ *    (open events + facility positions) drives the pooled confetti/steam
+ *    `ParticleSystem` (open-event confetti + stall-roof vapour), the
+ *    procedural entrance/exit booth meshes via `RideBoothsMesh`, and the
+ *    TerrainMesh water shimmer. Guest rendering hides `'riding'` guests and
+ *    spreads `'in-queue'`/`'boarding'` crowds (see `GuestRenderer`).
+ *  - Accessibility: `prefers-reduced-motion: reduce` disables particle
+ *    emission, guest bob/waddle animation and the water shimmer.
  *
  * The renderer only READS WorldMap/ParkMap/GuestView state; input handling
  * lives in Lane 3.
@@ -34,15 +43,19 @@ import * as THREE from 'three';
 import type {
   GuestView,
   ParkMap as ParkMapContract,
+  RideParticleView,
   TileCoord,
   WorldMap as WorldMapContract,
 } from '../core/types.ts';
-import { GRID_SIZE } from '../core/types.ts';
+import { ELEVATION_UNIT, GRID_SIZE } from '../core/types.ts';
 import { DioramaCamera } from './camera/DioramaCamera.ts';
 import { CoasterRenderer } from './meshes/CoasterRenderer.ts';
 import type { CoasterRenderView } from './meshes/CoasterRenderer.ts';
 import { GuestRenderer } from './meshes/GuestRenderer.ts';
 import { ParkPropsMesh } from './meshes/ParkPropsMesh.ts';
+import { ParticleSystem } from './ParticleSystem.ts';
+import type { SteamEmitter } from './ParticleSystem.ts';
+import { RideBoothsMesh } from './meshes/RideBoothsMesh.ts';
 import { TerrainMesh } from './meshes/TerrainMesh.ts';
 
 /** Warm sky used for both the clear color and the exponential fog. */
@@ -62,6 +75,18 @@ function asParkMap(map: WorldMapContract): ParkMapContract | null {
     ? (map as ParkMapContract)
     : null;
 }
+
+/** OS-level "reduce motion" preference (guards non-DOM contexts). */
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches === true
+  );
+}
+
+/** World Y at the top of a stall kiosk's roof (steam emission height). */
+const STALL_ROOF_Y = 0.95;
 
 export class SceneManager {
   /** Drawing surface — already appended to the container element. */
@@ -91,6 +116,14 @@ export class SceneManager {
   /** Read-only coaster view supplied by Lane 3 (never mutated here). */
   private readonly coasterView: CoasterRenderView | null;
   private readonly coasterRenderer: CoasterRenderer | null;
+  /** Read-only ride-operations view supplied by Lane 3 (M4; never mutated). */
+  private readonly operations: RideParticleView | null;
+  private readonly rideBooths: RideBoothsMesh | null;
+  private readonly particles: ParticleSystem | null;
+  /** Cached `map.revision` used to re-seed steam emitters when stalls change. */
+  private lastPropRevision = -1;
+  /** `prefers-reduced-motion` snapshot taken at construction. */
+  private readonly reducedMotion: boolean;
   private sun: THREE.DirectionalLight | null = null;
 
   private disposed = false;
@@ -110,17 +143,28 @@ export class SceneManager {
     guests?: GuestView,
     coasterView?: CoasterRenderView,
   );
+  /** M4 surface: adds the optional read-only ride-operations particle view. */
+  constructor(
+    container: HTMLElement,
+    map: ParkMapContract,
+    guests?: GuestView,
+    coasterView?: CoasterRenderView,
+    operations?: RideParticleView,
+  );
   constructor(
     container: HTMLElement,
     map: WorldMapContract,
     guests?: GuestView,
     coasterView?: CoasterRenderView,
+    operations?: RideParticleView,
   ) {
     this.container = container;
     this.map = map;
     this.parkMap = asParkMap(map);
     this.guests = guests ?? null;
     this.coasterView = coasterView ?? null;
+    this.operations = operations ?? null;
+    this.reducedMotion = prefersReducedMotion();
 
     // REQUIRED by AGENTS.md §2 Lane 2: preserved drawing buffer for headless
     // WebGL pixel-variance tests.
@@ -150,12 +194,29 @@ export class SceneManager {
     this.props = this.parkMap ? new ParkPropsMesh(this.parkMap) : null;
     if (this.props) this.scene.add(this.props.group);
 
-    this.guestRenderer = this.guests ? new GuestRenderer() : null;
+    this.guestRenderer = this.guests
+      ? new GuestRenderer(undefined, this.reducedMotion)
+      : null;
     if (this.guestRenderer) this.scene.add(this.guestRenderer.group);
 
     // Milestone 3 coaster rails/ghost/train (optional; M1/M2 loops unaffected).
     this.coasterRenderer = this.coasterView ? new CoasterRenderer() : null;
     if (this.coasterRenderer) this.scene.add(this.coasterRenderer.group);
+
+    // Milestone 4 ride booths + pooled particles (confetti/steam). Booths
+    // need the operations view (facility positions); particles also run for
+    // M2 stall steam alone, and stay out of M1-only scenes entirely.
+    this.rideBooths = this.operations ? new RideBoothsMesh() : null;
+    if (this.rideBooths) this.scene.add(this.rideBooths.group);
+
+    this.particles =
+      this.operations || this.parkMap
+        ? new ParticleSystem({ reducedMotion: this.reducedMotion })
+        : null;
+    if (this.particles) {
+      this.scene.add(this.particles.group);
+      this.syncSteamEmitters();
+    }
 
     const { width, height } = this.size();
     this.camera = new DioramaCamera(GRID_SIZE, { aspect: width / height });
@@ -168,10 +229,10 @@ export class SceneManager {
   // ---------------------------------------------------------------------------
 
   /**
-   * Synchronize terrain/props/coaster with the latest `map.revision`, update
-   * guest instances and the spline train, keep the canvas sized to its
-   * container, damp the camera, then draw one frame. The app layer calls this
-   * once per animation frame.
+   * Synchronize terrain/props/booths/coaster with the latest `map.revision`,
+   * poll open-event confetti, advance particles/guests/water-shimmer and the
+   * camera, then draw one frame. The app layer calls this once per animation
+   * frame.
    */
   update(dt: number): void {
     if (this.disposed) return;
@@ -183,10 +244,22 @@ export class SceneManager {
     }
     this.terrain.refresh(this.map);
     if (this.props && this.parkMap) this.props.refresh(this.parkMap);
+    // Stall roster follows map revisions (placements bump `revision`).
+    if (this.particles && this.parkMap && this.map.revision !== this.lastPropRevision) {
+      this.lastPropRevision = this.map.revision;
+      this.syncSteamEmitters();
+    }
+    if (this.operations) {
+      // Read-only M4 views: confetti open-event poll + booth composition.
+      if (this.particles) this.particles.pollOpenEvents(this.operations);
+      if (this.rideBooths) this.rideBooths.refresh(this.operations);
+    }
     if (this.guestRenderer && this.guests) this.guestRenderer.refresh(this.guests, dt);
     if (this.coasterRenderer && this.coasterView) {
       this.coasterRenderer.refresh(this.coasterView, this.map, dt);
     }
+    if (this.particles) this.particles.step(dt);
+    this.terrain.animate(dt, this.reducedMotion);
     this.camera.update(dt);
     this.renderer.render(this.scene, this.camera.perspective);
   }
@@ -228,6 +301,8 @@ export class SceneManager {
     if (this.props) this.props.dispose();
     if (this.guestRenderer) this.guestRenderer.dispose();
     if (this.coasterRenderer) this.coasterRenderer.dispose();
+    if (this.rideBooths) this.rideBooths.dispose();
+    if (this.particles) this.particles.dispose();
     // Release the sun's 2048² shadow render target explicitly (Claude review
     // note): scene.clear() drops the light but not its GPU-side shadow map.
     if (this.sun) {
@@ -252,6 +327,25 @@ export class SceneManager {
     const height =
       this.container.clientHeight || this.canvas.clientHeight || 512;
     return { width, height };
+  }
+
+  /**
+   * Rebuild the stall-roof steam emitter roster from the read-only ParkMap
+   * stall list (called at construction and whenever `map.revision` changes).
+   */
+  private syncSteamEmitters(): void {
+    if (!this.particles || !this.parkMap) return;
+    const emitters: SteamEmitter[] = [];
+    for (const stall of this.parkMap.getStalls()) {
+      const y =
+        (this.parkMap.getTileElevation(stall.pos.x, stall.pos.z) ?? 0) *
+          ELEVATION_UNIT + STALL_ROOF_Y;
+      emitters.push({
+        origin: { x: stall.pos.x + 0.5, y, z: stall.pos.z + 0.5 },
+        kind: stall.type,
+      });
+    }
+    this.particles.setSteamEmitters(emitters);
   }
 
   /** Warm sunlight + hemisphere fill + shadow rig covering the whole map. */

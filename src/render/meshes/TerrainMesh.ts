@@ -13,6 +13,13 @@
  * `map.revision` changed, disposing the old BufferGeometries first. The three
  * Mesh instances are stable across rebuilds (raycast references stay valid).
  * Read-only with respect to the WorldMap contract.
+ *
+ * Milestone 4: `animate(dt, reducedMotion)` adds a gentle per-frame water
+ * SHIMMER (emissive pulse + hairline swell + opacity breathing around the
+ * spec'd 0.85) purely on the shared water material/mesh transform — no
+ * geometry churn — and skips everything under reduced-motion preferences.
+ * `'ride-entrance'` / `'ride-exit'` booth tiles get distinct pale pad colors
+ * so booth footprints read clearly beneath the procedural booth meshes.
  */
 
 import * as THREE from 'three';
@@ -34,6 +41,17 @@ const COLOR_LAKEBED = new THREE.Color(0xb59a6b);
 const COLOR_PATH = new THREE.Color(0xe2e8f0);
 const COLOR_WATER = new THREE.Color(0x38bdf8);
 const COLOR_EARTH = new THREE.Color(0x4a3728);
+/** Pale service pads under ride entrance/exit booths (M4). */
+const COLOR_RIDE_ENTRANCE_PAD = new THREE.Color(0xbfdbfe);
+const COLOR_RIDE_EXIT_PAD = new THREE.Color(0x99f6e4);
+
+/** Water shimmer tuning (M4): breathing amplitude around the spec baseline. */
+const WATER_BASE_OPACITY = 0.85;
+const WATER_OPACITY_SWING = 0.035;
+const WATER_EMISSIVE_BASE = 0.06;
+const WATER_EMISSIVE_SWING = 0.1;
+/** Vertical swell of the water plane (world units; plane verts stay flat). */
+const WATER_SWELL_Y = 0.012;
 
 /** Slightly darken a scratch color by `amount` (0..1) toward the earth tone. */
 function shade(out: THREE.Color, base: THREE.Color, amount: number): THREE.Color {
@@ -59,6 +77,9 @@ export class TerrainMesh {
   /** Last revision rendered; -1 forces the first build. */
   private revision = -1;
 
+  /** Shimmer clock (sim seconds) for the animated water surface. */
+  private shimmerClock = 0;
+
   private readonly scratchColor = new THREE.Color();
 
   constructor(map: WorldMapContract) {
@@ -71,10 +92,13 @@ export class TerrainMesh {
     this.waterMaterial = new THREE.MeshStandardMaterial({
       color: COLOR_WATER,
       transparent: true,
-      opacity: 0.85,
+      opacity: WATER_BASE_OPACITY,
       roughness: 0.35,
       metalness: 0.1,
       depthWrite: false,
+      // Emissive tint driven per-frame by animate() for the M4 shimmer.
+      emissive: COLOR_WATER.clone(),
+      emissiveIntensity: WATER_EMISSIVE_BASE,
     });
     this.baseMaterial = new THREE.MeshStandardMaterial({
       color: COLOR_EARTH,
@@ -108,6 +132,24 @@ export class TerrainMesh {
     if (map.revision === this.revision) return false;
     this.rebuild(map);
     return true;
+  }
+
+  /**
+   * Animate the water shimmer. Call once per rendered frame with the clamped
+   * frame `dt`. No-ops under reduced motion (the surface renders exactly at
+   * the static spec baseline: opacity 0.85, faint constant emissive).
+   */
+  animate(dt: number, reducedMotion = false): void {
+    if (reducedMotion) return;
+    this.shimmerClock += Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.1) : 0;
+    const t = this.shimmerClock;
+    this.waterMaterial.opacity =
+      WATER_BASE_OPACITY + WATER_OPACITY_SWING * Math.sin(t * 1.15);
+    this.waterMaterial.emissiveIntensity =
+      WATER_EMISSIVE_BASE +
+      WATER_EMISSIVE_SWING * (0.5 + 0.5 * Math.sin(t * 0.8 + 1.7));
+    // Hairline vertical swell (mesh transform only — geometry stays flat).
+    this.water.position.y = WATER_SWELL_Y * Math.sin(t * 0.9);
   }
 
   dispose(): void {
@@ -191,6 +233,8 @@ export class TerrainMesh {
     occupancy: string,
   ): THREE.Color {
     if (occupancy === 'path') return COLOR_PATH;
+    if (occupancy === 'ride-entrance') return COLOR_RIDE_ENTRANCE_PAD;
+    if (occupancy === 'ride-exit') return COLOR_RIDE_EXIT_PAD;
     switch (surface) {
       case 'dirt':
         return COLOR_DIRT;
