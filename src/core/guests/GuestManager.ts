@@ -23,7 +23,13 @@ import {
   ELEVATION_UNIT,
   FLAT_RIDE_CAPACITIES,
   GUEST_DEFAULT_SEED,
+  GUEST_LITTER_CHANCE_PER_SECOND,
   GUEST_MAX_COUNT,
+  GUEST_THOUGHT_LOG_MAX,
+  GUEST_THOUGHT_TOP_DEFAULT,
+  GUEST_VOMIT_CHANCE_PER_SECOND,
+  GUEST_VOMIT_NAUSEA_THRESHOLD,
+  LITTER_MAX_COUNT,
   RIDE_BOARDING_CAPACITY,
   RIDE_ENERGY_COST,
   RIDE_HAPPINESS_BASE,
@@ -38,16 +44,21 @@ import {
   type BuildRotation,
   type CoasterRatings,
   type EconomyManager as EconomyManagerContract,
-  type FlatRideGuestManager as FlatRideGuestManagerContract,
   type FlatRideRatings,
   type GridPos,
   type Guest,
   type GuestManagerOptions,
   type GuestState,
+  type GuestThought,
+  type GuestThoughtSentiment,
+  type GuestThoughtSource,
+  type LitterItem,
+  type LitterType,
   type ParkMap,
   type RideAffinity,
   type SceneryEntity,
   type SceneryView,
+  type StaffGuestManager as StaffGuestManagerContract,
   type StallEntity,
   type StallType,
 } from '../types.ts';
@@ -154,6 +165,7 @@ interface InternalGuest {
   benchCooldown: number;
   elapsedInPark: number;
   maxVisitSeconds: number;
+  nauseaHighActive: boolean;
 }
 
 interface StallCandidate {
@@ -173,6 +185,7 @@ const INTERNAL_GUEST_FIELDS = [
   'benchCooldown',
   'elapsedInPark',
   'maxVisitSeconds',
+  'nauseaHighActive',
 ] as const;
 
 /**
@@ -230,6 +243,19 @@ function affinityForId(id: number): RideAffinity {
   return 'any';
 }
 
+/** Deterministically derives an independent PRNG sub-stream seed from `seed`. */
+function deriveStreamSeed(seed: number, salt: number): number {
+  let x = (seed ^ salt) >>> 0;
+  x = Math.imul(x ^ (x >>> 16), 0x7feb352d) >>> 0;
+  x = Math.imul(x ^ (x >>> 15), 0x846ca68b) >>> 0;
+  return (x ^ (x >>> 16)) >>> 0;
+}
+
+/** Salt for the guest litter (trash) sub-stream. */
+const TRASH_SEED_SALT = 0x9e3779b9;
+/** Salt for the guest vomit sub-stream. */
+const VOMIT_SEED_SALT = 0x85ebca6b;
+
 /** Clamps a need value to the contractual [0, 1] range. */
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -259,7 +285,7 @@ function headingBetween(from: GridPos, to: GridPos): BuildRotation {
  * Deterministic fixed-tick guest simulation implementing the `GuestManager`
  * contract. Construct with `new GuestManager(map, economy, options?)`.
  */
-export class GuestManager implements FlatRideGuestManagerContract {
+export class GuestManager implements StaffGuestManagerContract {
   private readonly map: ParkMap;
   private readonly economy: EconomyManagerContract;
   /** Optional scenery view when the map implements ParkExpansionMap (T5.1). */
@@ -269,6 +295,20 @@ export class GuestManager implements FlatRideGuestManagerContract {
   private configuredSeed = GUEST_DEFAULT_SEED;
   /** Current PRNG state (uint32). */
   private rngState = GUEST_DEFAULT_SEED;
+  /** Independent M6 litter/vomit sub-stream states (uint32). */
+  private trashRngState = GUEST_DEFAULT_SEED;
+  private vomitRngState = GUEST_DEFAULT_SEED;
+
+  /** M6 simulated clock (seconds accumulated from positive tick(dt) calls). */
+  private simClock = 0;
+
+  /** M6 bounded litter log in creation order (ascending id). */
+  private readonly litter: LitterItem[] = [];
+  private nextLitterId = 1;
+
+  /** M6 bounded guest-thought log in chronological order (oldest first). */
+  private readonly thoughts: GuestThought[] = [];
+  private nextThoughtId = 1;
 
   /** Next 1-based guest creation id. */
   private nextGuestId = 1;
@@ -296,6 +336,8 @@ export class GuestManager implements FlatRideGuestManagerContract {
         : null;
     this.configuredSeed = normalizeSeed(options?.seed, GUEST_DEFAULT_SEED);
     this.rngState = this.configuredSeed;
+    this.trashRngState = deriveStreamSeed(this.configuredSeed, TRASH_SEED_SALT);
+    this.vomitRngState = deriveStreamSeed(this.configuredSeed, VOMIT_SEED_SALT);
   }
 
   // ---------------------------------------------------------------------------
@@ -325,6 +367,70 @@ export class GuestManager implements FlatRideGuestManagerContract {
       if (guest.id === id) return guest;
     }
     return null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 6 — LitterView & GuestThoughtView reads / removeLitter
+  // ---------------------------------------------------------------------------
+
+  get litterCount(): number {
+    return this.litter.length;
+  }
+
+  getLitter(): readonly LitterItem[] {
+    return this.litter;
+  }
+
+  getLitterAt(x: number, z: number): LitterItem | null {
+    if (!Number.isInteger(x) || !Number.isInteger(z)) return null;
+    for (const item of this.litter) {
+      if (item.x === x && item.z === z) return item;
+    }
+    return null;
+  }
+
+  getLitterById(id: number): LitterItem | null {
+    if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) return null;
+    for (const item of this.litter) {
+      if (item.id === id) return item;
+    }
+    return null;
+  }
+
+  /** Removes litter by id; true iff removed, false (no mutation) otherwise. */
+  removeLitter(id: number): boolean {
+    if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) return false;
+    for (let i = 0; i < this.litter.length; i++) {
+      if (this.litter[i].id === id) {
+        this.litter.splice(i, 1);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  get thoughtCount(): number {
+    return this.thoughts.length;
+  }
+
+  getGuestThoughts(): readonly GuestThought[] {
+    return this.thoughts;
+  }
+
+  getTopGuestThoughts(limit?: number): readonly GuestThought[] {
+    let count = GUEST_THOUGHT_TOP_DEFAULT;
+    if (limit !== undefined) {
+      if (typeof limit !== 'number' || Number.isNaN(limit) || limit <= 0) return [];
+      count = Math.floor(limit);
+      if (count <= 0) return [];
+    }
+    const result: GuestThought[] = [];
+    const total = this.thoughts.length;
+    const take = Math.min(count, total);
+    for (let i = 0; i < take; i++) {
+      result.push(this.thoughts[total - 1 - i]);
+    }
+    return result;
   }
 
   // ---------------------------------------------------------------------------
@@ -380,6 +486,7 @@ export class GuestManager implements FlatRideGuestManagerContract {
     guest.pathIndex = 0;
     guest.moveProgress = 0;
     this.placeAtTileCenter(guest, guest.tile.x, guest.tile.z);
+    this.appendThought(guest.id, 'Waiting in line for the coaster.', 'neutral', 'queue');
     return true;
   }
 
@@ -473,6 +580,7 @@ export class GuestManager implements FlatRideGuestManagerContract {
     guest.tile.x = exitAccess.x;
     guest.tile.z = exitAccess.z;
     this.placeAtTileCenter(guest, exitAccess.x, exitAccess.z);
+    this.appendThought(guest.id, 'That coaster was incredible!', 'positive', 'ride');
     return true;
   }
 
@@ -568,6 +676,7 @@ export class GuestManager implements FlatRideGuestManagerContract {
     guest.pathIndex = 0;
     guest.moveProgress = 0;
     this.placeAtTileCenter(guest, guest.tile.x, guest.tile.z);
+    this.appendThought(guest.id, 'Waiting in line for the ride.', 'neutral', 'queue');
     return true;
   }
 
@@ -661,6 +770,7 @@ export class GuestManager implements FlatRideGuestManagerContract {
     guest.tile.x = exitAccess.x;
     guest.tile.z = exitAccess.z;
     this.placeAtTileCenter(guest, exitAccess.x, exitAccess.z);
+    this.appendThought(guest.id, 'That ride was so much fun!', 'positive', 'ride');
     return true;
   }
 
@@ -725,6 +835,7 @@ export class GuestManager implements FlatRideGuestManagerContract {
   tick(dt: number): void {
     if (typeof dt !== 'number' || !Number.isFinite(dt) || dt <= 0) return;
 
+    this.simClock += dt;
     this.refreshReachability();
     const entrance = this.map.getEntrance();
 
@@ -744,6 +855,9 @@ export class GuestManager implements FlatRideGuestManagerContract {
     }
     this.guests.length = write;
 
+    // M6: deterministic guest littering / vomiting / high-nausea thoughts.
+    this.updateLitterAndVomit(dt);
+
     // Spawn arrivals after existing guests move so newcomers start cleanly at
     // the entrance on their arrival tick.
     this.updateSpawns(dt);
@@ -758,9 +872,16 @@ export class GuestManager implements FlatRideGuestManagerContract {
       this.configuredSeed = normalizeSeed(options.seed, this.configuredSeed);
     }
     this.rngState = this.configuredSeed;
+    this.trashRngState = deriveStreamSeed(this.configuredSeed, TRASH_SEED_SALT);
+    this.vomitRngState = deriveStreamSeed(this.configuredSeed, VOMIT_SEED_SALT);
+    this.simClock = 0;
     this.nextGuestId = 1;
     this.spawnTimer = 0;
     this.guests.length = 0;
+    this.litter.length = 0;
+    this.nextLitterId = 1;
+    this.thoughts.length = 0;
+    this.nextThoughtId = 1;
     this.reachabilityRevision = -1;
     this.reachableIndices = new Set<number>();
     this.reachableTiles = [];
@@ -775,6 +896,24 @@ export class GuestManager implements FlatRideGuestManagerContract {
   private nextRandom(): number {
     this.rngState = (this.rngState + 0x6d2b79f5) >>> 0;
     let t = this.rngState;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+
+  /** Deterministic litter sub-stream step → float in [0, 1). */
+  private nextTrashRandom(): number {
+    this.trashRngState = (this.trashRngState + 0x6d2b79f5) >>> 0;
+    let t = this.trashRngState;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+
+  /** Deterministic vomit sub-stream step → float in [0, 1). */
+  private nextVomitRandom(): number {
+    this.vomitRngState = (this.vomitRngState + 0x6d2b79f5) >>> 0;
+    let t = this.vomitRngState;
     t = Math.imul(t ^ (t >>> 15), t | 1);
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
@@ -891,6 +1030,7 @@ export class GuestManager implements FlatRideGuestManagerContract {
       benchCooldown: 0,
       elapsedInPark: 0,
       maxVisitSeconds,
+      nauseaHighActive: false,
     };
     hideInternalGuestFields(guest);
     this.placeAtTileCenter(guest, entrance.x, entrance.z);
@@ -1317,6 +1457,13 @@ export class GuestManager implements FlatRideGuestManagerContract {
         'stall-sale',
         STALL_SALE_LABELS[stall.type],
       );
+      if (stall.type === 'burger') {
+        this.appendThought(guest.id, 'That burger hit the spot!', 'positive', 'stall');
+      } else if (stall.type === 'drinks') {
+        this.appendThought(guest.id, 'That drink was refreshing!', 'positive', 'stall');
+      } else {
+        this.appendThought(guest.id, 'Much better now.', 'positive', 'stall');
+      }
     }
 
     guest.state = 'wandering';
@@ -1352,6 +1499,7 @@ export class GuestManager implements FlatRideGuestManagerContract {
     guest.state = 'leaving';
     guest.targetStallId = null;
     guest.serviceTimer = 0;
+    this.appendThought(guest.id, 'Time to head home for now.', 'neutral', 'leaving');
     const entrance = this.map.getEntrance();
     const path = findPath(this.map, guest.tile, entrance);
     if (path === null) {
@@ -1361,5 +1509,86 @@ export class GuestManager implements FlatRideGuestManagerContract {
       return;
     }
     this.assignPath(guest, path);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 6 — litter / vomit rolls, thoughts and bounded logs
+  // ---------------------------------------------------------------------------
+
+  /** Appends a frozen thought to the bounded log (no PRNG, no guest mutation). */
+  private appendThought(
+    guestId: number,
+    text: string,
+    sentiment: GuestThoughtSentiment,
+    source: GuestThoughtSource,
+  ): void {
+    const thought: GuestThought = Object.freeze({
+      id: this.nextThoughtId++,
+      guestId,
+      text,
+      sentiment,
+      source,
+      atSeconds: this.simClock,
+    });
+    if (this.thoughts.length >= GUEST_THOUGHT_LOG_MAX) this.thoughts.shift();
+    this.thoughts.push(thought);
+  }
+
+  /** Appends a frozen litter item on a free walkable tile (bounded FIFO). */
+  private appendLitter(x: number, z: number, type: LitterType): void {
+    if (this.getLitterAt(x, z) !== null) return;
+    if (this.litter.length >= LITTER_MAX_COUNT) this.litter.shift();
+    const item: LitterItem = Object.freeze({
+      id: this.nextLitterId++,
+      x,
+      z,
+      type,
+    });
+    this.litter.push(item);
+  }
+
+  /** True when the guest's current tile is walkable and holds no litter. */
+  private canDropLitterOn(guest: InternalGuest): boolean {
+    if (!this.map.isWalkable(guest.tile.x, guest.tile.z)) return false;
+    if (this.getLitterAt(guest.tile.x, guest.tile.z) !== null) return false;
+    return true;
+  }
+
+  /**
+   * Deterministic per-tick littering / vomiting / high-nausea thought pass.
+   * Consumes only the independent M6 sub-streams, never the M2-M5 main PRNG.
+   */
+  private updateLitterAndVomit(dt: number): void {
+    const trashThreshold = GUEST_LITTER_CHANCE_PER_SECOND * dt;
+    const vomitThreshold = GUEST_VOMIT_CHANCE_PER_SECOND * dt;
+
+    // Littering: one draw per guest whose current tile is walkable and free.
+    for (const guest of this.guests) {
+      if (!this.canDropLitterOn(guest)) continue;
+      const draw = this.nextTrashRandom();
+      if (draw < trashThreshold) {
+        this.appendLitter(guest.tile.x, guest.tile.z, 'trash');
+        this.appendThought(guest.id, 'I dropped some trash.', 'negative', 'litter');
+      }
+    }
+
+    // High-nausea thoughts (threshold crossing) and vomiting rolls.
+    for (const guest of this.guests) {
+      const nauseous = guest.needs.nausea >= GUEST_VOMIT_NAUSEA_THRESHOLD;
+      if (nauseous && !guest.nauseaHighActive) {
+        guest.nauseaHighActive = true;
+        this.appendThought(guest.id, 'I feel really queasy...', 'negative', 'nausea');
+      } else if (!nauseous && guest.nauseaHighActive) {
+        guest.nauseaHighActive = false;
+      }
+
+      if (!nauseous) continue;
+      if (!this.canDropLitterOn(guest)) continue;
+      const draw = this.nextVomitRandom();
+      if (draw < vomitThreshold) {
+        this.appendLitter(guest.tile.x, guest.tile.z, 'vomit');
+        this.appendThought(guest.id, 'I made a mess on the path.', 'negative', 'litter');
+      }
+    }
   }
 }

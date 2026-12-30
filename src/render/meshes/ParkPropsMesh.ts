@@ -16,18 +16,30 @@
  *    90° → east, 180° → south, 270° → west).
  *
  * Resource strategy: ALL geometries and materials are created once in the
- * constructor and reused across rebuilds (curbs are an InstancedMesh with a
- * fixed maximum capacity, so no geometry is ever regenerated on revision
- * changes). `dispose()` releases every GPU resource exactly once.
+ * constructor and reused across rebuilds (curbs and litter decals are
+ * InstancedMeshes with fixed maximum capacities, so no geometry is ever
+ * regenerated on revision changes). `dispose()` releases every GPU resource
+ * exactly once.
  *
  * Rebuilds are revision-driven: `refresh(map)` only re-reads the map and
  * rewrites instance matrices / re-parents kiosk meshes when `map.revision`
  * changed. Strictly read-only with respect to the ParkMap contract.
+ *
+ * Milestone 6 (T6.2) adds SUBTLE litter decals on walkable tiles from the
+ * read-only `LitterView` contract (never from the map): tiny tilted matte
+ * `trash` crumbs and flat sickly-green `vomit` splats hugging the tile
+ * surface. `refreshLitter(map, litter)` rewrites the decal instances only
+ * when a cheap numeric signature (count + id sum) of the bounded litter log
+ * changes, so per-frame polling stays allocation- and rebuild-free.
  */
 
 import * as THREE from 'three';
-import type { ParkMap as ParkMapContract, StallType } from '../../core/types.ts';
-import { ELEVATION_UNIT, GRID_SIZE } from '../../core/types.ts';
+import type {
+  LitterView,
+  ParkMap as ParkMapContract,
+  StallType,
+} from '../../core/types.ts';
+import { ELEVATION_UNIT, GRID_SIZE, LITTER_MAX_COUNT } from '../../core/types.ts';
 
 // Palette (AGENTS.md §3) -------------------------------------------------------
 const COLOR_CURB = 0xcbd5e1;
@@ -36,6 +48,9 @@ const COLOR_ACCENT = 0x38bdf8;
 const COLOR_SIGN = 0xf8fafc;
 const COLOR_STALL_BODY = 0xf8fafc;
 const COLOR_STALL_COUNTER = 0x8c6d53;
+// M6 litter decals (subtle: desaturated crumbs + a muted sickly splat).
+const COLOR_LITTER_TRASH = 0xa9a08f;
+const COLOR_LITTER_VOMIT = 0x9cae4e;
 
 /** Per-stall-kind distinct trim (body band) and roof colors. */
 const STALL_COLORS: Readonly<
@@ -55,6 +70,13 @@ const CURB_THICKNESS = 0.1;
 const CURB_SPAN = 0.98;
 /** Worst-case instance count: every tile walkable, 4 kerbed edges each. */
 const CURB_CAPACITY = GRID_SIZE * GRID_SIZE * 4;
+/** M6: the litter log is contractually bounded (at most one item per tile). */
+const LITTER_CAPACITY = LITTER_MAX_COUNT;
+
+/** Deterministic [0,1) hash of a litter id (golden ratio; no PRNG draws). */
+function idHash(id: number): number {
+  return (((id * 2654435761) >>> 0) % 10000) / 10000;
+}
 
 // Entrance arch dimensions -------------------------------------------------------
 const ARCH_PILLAR_HEIGHT = 1.05;
@@ -84,6 +106,12 @@ export class ParkPropsMesh {
 
   /** Kiosk meshes; rebuilt (meshes only — geometry/materials persist). */
   private readonly stallGroup = new THREE.Group();
+
+  /** M6 subtle litter decals on walkable tiles (bounded InstancedMeshes). */
+  private readonly litterTrash: THREE.InstancedMesh;
+  private readonly litterVomit: THREE.InstancedMesh;
+  /** Numeric signature of the last-rendered litter log (NaN forces first). */
+  private litterSignature = Number.NaN;
 
   /** Last revision rendered; -1 forces the first build. */
   private revision = -1;
@@ -133,10 +161,15 @@ export class ParkPropsMesh {
     const restroomRoof = new THREE.ConeGeometry(0.46, 0.42, 4);
     this.stallRoofGeometry = { burger: burgerRoof, drinks: drinksRoof, restroom: restroomRoof };
     this.stallRoofHeight = { burger: 0.1, drinks: 0.34, restroom: 0.42 };
+    // M6 litter decals: a small crumpled crumb + a flat splat disc.
+    const trashCrumb = new THREE.BoxGeometry(0.14, 0.05, 0.1);
+    const vomitSplat = new THREE.CircleGeometry(0.17, 9);
+    vomitSplat.rotateX(-Math.PI / 2);
     this.geometries = [
       curbBox, pillar, lintel, sign,
       stallBody, stallTrim, stallCounter,
       burgerRoof, drinksRoof, restroomRoof,
+      trashCrumb, vomitSplat,
     ];
 
     // --- Materials (Matte toy-box standard, AGENTS.md §3) --------------------
@@ -160,11 +193,14 @@ export class ParkPropsMesh {
     };
     this.stallTrimMaterial = trimMat;
     this.stallRoofMaterial = roofMat;
+    const trashMaterial = standard(COLOR_LITTER_TRASH);
+    const vomitMaterial = standard(COLOR_LITTER_VOMIT);
     this.materials = [
       curbMaterial, pillarMaterial, lintelMaterial, signMaterial,
       bodyMaterial, counterMaterial,
       trimMat.burger, trimMat.drinks, trimMat.restroom,
       roofMat.burger, roofMat.drinks, roofMat.restroom,
+      trashMaterial, vomitMaterial,
     ];
 
     // --- Curbs (fixed-capacity InstancedMesh) ---------------------------------
@@ -174,6 +210,25 @@ export class ParkPropsMesh {
     this.curbs.receiveShadow = true;
     this.curbs.count = 0;
     this.curbs.name = 'parkProps.curbs';
+
+    // --- M6 litter decals (fixed LITTER_MAX_COUNT capacity) -------------------
+    const makeLitterMesh = (
+      geometry: THREE.BufferGeometry,
+      material: THREE.Material,
+      name: string,
+    ): THREE.InstancedMesh => {
+      const mesh = new THREE.InstancedMesh(geometry, material, LITTER_CAPACITY);
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      // Decals sit flat on tiles this small; shadows would break the subtlety.
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      mesh.count = 0;
+      mesh.visible = false;
+      mesh.name = name;
+      return mesh;
+    };
+    this.litterTrash = makeLitterMesh(trashCrumb, trashMaterial, 'parkProps.litterTrash');
+    this.litterVomit = makeLitterMesh(vomitSplat, vomitMaterial, 'parkProps.litterVomit');
 
     // --- Entrance arch ---------------------------------------------------------
     this.archPillarWest = new THREE.Mesh(pillar, pillarMaterial);
@@ -196,7 +251,10 @@ export class ParkPropsMesh {
     this.stallBodyMaterial = bodyMaterial;
     this.stallCounterMaterial = counterMaterial;
 
-    this.group.add(this.curbs, this.arch, this.stallGroup);
+    this.group.add(
+      this.curbs, this.arch, this.stallGroup,
+      this.litterTrash, this.litterVomit,
+    );
     this.rebuild(map);
   }
 
@@ -214,11 +272,67 @@ export class ParkPropsMesh {
     return true;
   }
 
+  /**
+   * Re-sync the subtle litter decals iff the (bounded, read-only) litter log
+   * changed since the last pass. Poll once per rendered frame when a
+   * `ParkManagementView` is wired; the signature check keeps steady-state
+   * frames free of matrix rewrites.
+   * @returns true when the decal instances were rewritten.
+   */
+  refreshLitter(map: ParkMapContract, litter: LitterView): boolean {
+    // Cheap O(n≤64) numeric signature: count + id sum + id product-mix.
+    // Litter ids are monotonic and never reused, so any add/remove changes
+    // the signature even at the LITTER_MAX_COUNT eviction steady state.
+    const items = litter.getLitter();
+    let signature = items.length;
+    for (const item of items) signature += item.id * 131 + (item.type === 'vomit' ? 7919 : 104729);
+    if (signature === this.litterSignature) return false;
+    this.litterSignature = signature;
+
+    let trash = 0;
+    let vomit = 0;
+    for (const item of items) {
+      const groundY =
+        (map.getTileElevation(item.x, item.z) ?? 0) * ELEVATION_UNIT;
+      const cx = item.x + 0.35 + idHash(item.id) * 0.3;
+      const cz = item.z + 0.35 + idHash(item.id + 11) * 0.3;
+      if (item.type === 'trash') {
+        // Crumpled crumb: id-derived yaw + a small sideways tilt.
+        this.dummy.position.set(cx, groundY + 0.028, cz);
+        this.dummy.rotation.set(
+          (idHash(item.id + 3) - 0.5) * 0.5,
+          idHash(item.id + 5) * Math.PI * 2,
+          (idHash(item.id + 7) - 0.5) * 0.5,
+        );
+        this.dummy.scale.setScalar(0.8 + idHash(item.id + 17) * 0.5);
+        this.dummy.updateMatrix();
+        if (trash < LITTER_CAPACITY) this.litterTrash.setMatrixAt(trash++, this.dummy.matrix);
+      } else {
+        // Flat splat hugging the tile: id-derived yaw and gentle size jitter.
+        this.dummy.position.set(cx, groundY + 0.012, cz);
+        this.dummy.rotation.set(0, idHash(item.id + 5) * Math.PI * 2, 0);
+        this.dummy.scale.setScalar(0.75 + idHash(item.id + 23) * 0.55);
+        this.dummy.updateMatrix();
+        if (vomit < LITTER_CAPACITY) this.litterVomit.setMatrixAt(vomit++, this.dummy.matrix);
+      }
+    }
+
+    this.litterTrash.count = trash;
+    this.litterTrash.visible = trash > 0;
+    this.litterVomit.count = vomit;
+    this.litterVomit.visible = vomit > 0;
+    if (trash > 0) this.litterTrash.instanceMatrix.needsUpdate = true;
+    if (vomit > 0) this.litterVomit.instanceMatrix.needsUpdate = true;
+    return true;
+  }
+
   dispose(): void {
     this.stallGroup.clear();
     this.arch.clear();
     this.group.clear();
     this.curbs.dispose();
+    this.litterTrash.dispose();
+    this.litterVomit.dispose();
     for (const geometry of this.geometries) geometry.dispose();
     for (const material of this.materials) material.dispose();
   }

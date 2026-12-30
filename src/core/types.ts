@@ -19,7 +19,16 @@
  * closing and stalled-train recovery, and the read-only view consumed by the
  * Ride Inspector (Lane 3) and the particle renderer (Lane 2).
  *
- * Milestone 5 additions (the final section, T5.0) are strictly additive and
+ * Milestone 6 additions (the final section, T6.0) are strictly additive and
+ * backward-compatible with M1–M5: staff (handymen/mechanics) with deterministic
+ * fixed-step monthly wages, litter + guest-thought logs (both bounded), seeded
+ * ride breakdown state/events covering both coasters and flat rides, the live
+ * 0..999 park rating, and the shared read-only `ParkManagementView` consumed by
+ * the UI and renderer lanes. The base `ParkState` gains an OPTIONAL `parkRating`
+ * field during the M6 lock so existing M1–M5 HUD aggregates keep compiling until
+ * T6.3 always populates it.
+ *
+ * Milestone 5 additions (T5.0) are strictly additive and
  * backward-compatible with M1–M4: the legacy M3/M4 `TrackPieceType` and
  * `TRACK_PIECE_TYPES` remain the closed 7-piece palette used by existing
  * exhaustive tables, while the extended track surface introduces the closed
@@ -344,6 +353,13 @@ export interface ParkState {
   elapsedSeconds: number;
   /** Currently selected HUD tool. */
   toolMode: ToolMode;
+  /**
+   * Milestone 6: live park rating in [0, 999] (integer), sourced from
+   * `ParkRating` via `StaffManager.parkRating`. OPTIONAL during the M6 lock so
+   * existing M1–M5 aggregates (`main.ts` / `HudOverlay`) keep compiling; from
+   * T6.3 onward the app loop always populates it.
+   */
+  parkRating?: number;
 }
 
 /**
@@ -3542,3 +3558,986 @@ export interface ExpansionParkState extends CoasterParkState {
 // pieces with heading/height delta 0 and can be substituted directly for a
 // `flat` piece in any valid ring (e.g. replace the `flat` at (11,11) heading
 // 270 in the locked M4 6-piece ring with `brakes` to test 3.0 m/s braking).
+
+// =============================================================================
+// Milestone 6 — Staff AI, park rating & ride breakdowns (T6.0 contract)
+// =============================================================================
+//
+// This section is strictly additive and backward-compatible with M1–M5.
+// Concrete behaviour lands in T6.1 (`src/core/staff/StaffManager.ts`,
+// `src/core/sim/ParkRating.ts`, `src/core/coaster/CoasterOperations.ts`,
+// `src/core/rides/FlatRideManager.ts`, `src/core/guests/GuestManager.ts` and
+// `tests/staffAndRating.test.ts`), T6.2 (renderer staff/litter/breakdown
+// effects) and T6.3 (HUD rating badge, staff & thoughts drawer, inspector
+// breakdown banner). No M1–M5 union is widened (`RidePhase`, `FlatRidePhase`,
+// `TransactionKind`, `GuestState`, `TrackPieceKind`, etc. keep their exact
+// M5 members so every existing exhaustive table keeps compiling); all M6
+// additions below are new types, constants and additive interfaces.
+//
+// -----------------------------------------------------------------------------
+// M6 OWNERSHIP, WIRING & FIXED-STEP ORDER (deterministic, no cyclic ownership)
+// -----------------------------------------------------------------------------
+// Construction (Lane 3 app loop, T6.3):
+//
+//   const world     = new WorldMap();
+//   const economy   = new EconomyManager();
+//   const guests    = new GuestManager(world, economy, { seed: 7 }); // StaffGuestManager in T6.1
+//   const builder   = new CoasterBuilder(world);
+//   const physics   = new CoasterPhysics();
+//   const operations = new CoasterOperations(world, economy, physics); // BreakdownCoasterOperations in T6.1
+//   const flatRides = new FlatRideManager(world, economy);            // BreakdownFlatRideManager in T6.1
+//   const staff     = new StaffManager(world, economy, { seed: 11 }); // T6.1
+//   operations.bindGuests(guests);   // one-way: operations → guests
+//   flatRides.bindGuests(guests);    // one-way: flatRides → guests
+//   staff.bindGuests(guests);        // one-way: staff → guests (litter/thoughts)
+//   staff.bindRides(operations, flatRides); // one-way: staff → ride managers
+//
+// Ownership:
+//   • GuestManager owns guests, the bounded litter log and the bounded guest
+//     thought log (both written only by guests; handymen remove litter through
+//     `StaffGuestManager.removeLitter(id)`).
+//   • CoasterOperations owns coaster ride lifecycle plus a `brokenDown` flag
+//     for its single loaded coaster; FlatRideManager owns flat-ride lifecycle
+//     plus one `broken` flag per flat ride. Breakdown *metadata* (kind, timers,
+//     assigned mechanic, events) is owned by `StaffManager`.
+//   • StaffManager owns staff entities, wages, breakdown RNG/statuses/events,
+//     mechanic dispatch + handyman cleaning, and the cached park rating. It
+//     holds one-way references to guests/ride managers via `bindGuests` and
+//     `bindRides`; none of the other managers references StaffManager.
+//   • EconomyManager owns cash/ledger. Only StaffManager charges wages
+//     (`spend(wage, 'build', STAFF_WAGE_LABELS[type])`; the existing
+//     `TransactionKind` union stays closed for M5 compatibility); ride fares
+//     remain owned by the ride managers and stall sales by GuestManager.
+//
+// Fixed simulation step while unpaused (dt = PHYSICS_DT = 0.016 s):
+//
+//   guests.tick(PHYSICS_DT);      // 1. move guests/needs, littering/vomiting, thoughts, stall sales
+//   flatRides.tick(PHYSICS_DT);   // 2. flat-ride queues/cycles/invites (broken rides skipped)
+//   operations.tick(PHYSICS_DT);  // 3. coaster queues/boarding/cycles/invites (closed while broken)
+//   staff.tick(PHYSICS_DT);       // 4. wages, breakdown rolls/dispatch/repair, handyman patrol/clean, parkRating
+//   physics.tick(PHYSICS_DT);     // 5. advance the dispatched coaster train (no-op while broken/closed)
+//
+// M5 wiring (guests → flatRides → operations → physics) remains valid when no
+// StaffManager is constructed: no breakdowns occur and no wages are charged.
+// T6.3 main.ts inserts `staff.tick(PHYSICS_DT)` between `operations.tick` and
+// `physics.tick` exactly as above. Because breakdowns are triggered in step 4,
+// a broken ride is already closed/idle before the next fixed step begins; the
+// repair safe-resume happens in step 4 and normal ride operations resume on the
+// following tick. All managers ignore non-finite/non-positive `dt` completely.
+//
+// Determinism & replay:
+//   • Guest litter/vomit rolls use an INDEPENDENT deterministic sub-stream
+//     derived from `GuestManagerOptions.seed`, so M2–M5 guest movement/needs
+//     and the existing PRNG draw sequence are bit-for-bit unchanged. Guest
+//     thoughts consume no PRNG.
+//   • Breakdown probability/kind rolls use a dedicated deterministic PRNG
+//     stream seeded from `StaffManagerOptions.seed` (same mulberry32 step as
+//     GuestManager). `autoBreakdowns: false` disables rolls and consumes no
+//     draws; `forcedBreakdown` / `forceBreakdown()` bypass them with no draw.
+//   • Iteration order is always: staff ascending id, coaster before flat rides,
+//     flat rides ascending id, litter ascending id, thoughts chronological.
+//     Same initial map/economy/seed/options + ordered dt sequence → identical
+//     staff, guests, events, ledger and parkRating.
+
+// -----------------------------------------------------------------------------
+// M6 STAFF CONSTANTS, ENTITY & VIEWS (locked)
+// -----------------------------------------------------------------------------
+
+/** Staff kinds hireable in Milestone 6. */
+export type StaffType = 'handyman' | 'mechanic';
+
+/** Canonical HUD/test order of staff kinds. */
+export const STAFF_TYPES: readonly StaffType[] = ['handyman', 'mechanic'];
+
+/** Staff behavioural state (M6). */
+export type StaffState =
+  | 'idle'
+  | 'patrolling'
+  | 'to-litter'
+  | 'cleaning'
+  | 'to-repair'
+  | 'repairing';
+
+/** Canonical order of staff states (debug/tests). */
+export const STAFF_STATES: readonly StaffState[] = [
+  'idle',
+  'patrolling',
+  'to-litter',
+  'cleaning',
+  'to-repair',
+  'repairing',
+];
+
+/** Whole-dollar monthly wage per staff kind ($50 handyman / $80 mechanic). */
+export const STAFF_WAGES: Readonly<Record<StaffType, number>> = {
+  handyman: 50,
+  mechanic: 80,
+};
+
+/** Ledger labels passed to `EconomyManager.spend` for monthly wages. */
+export const STAFF_WAGE_LABELS: Readonly<Record<StaffType, string>> = {
+  handyman: 'Handyman wages',
+  mechanic: 'Mechanic wages',
+};
+
+/**
+ * Simulated seconds in one wage month (60 s). Wages are deterministic:
+ * `StaffManager` accumulates positive dt while at least one staff member is
+ * employed; each time the accumulator reaches this period it subtracts one
+ * full period and attempts `economy.spend(STAFF_WAGES[type], 'build',
+ * STAFF_WAGE_LABELS[type])` once per staff member in ascending id order. If
+ * `spend` returns false (unaffordable) the staff member is simply unpaid that
+ * month (no negative balance, no ledger entry, staff remain employed).
+ */
+export const STAFF_WAGE_PERIOD_SECONDS = 60;
+
+/** Hard cap on simultaneously employed staff (32). */
+export const STAFF_MAX_COUNT = 32;
+
+/** Staff walking speed in tiles per simulated second (matches guest speed). */
+export const STAFF_WALK_SPEED = 2.5;
+
+/** Seconds a handyman sweeps one litter item once standing on its tile (1.0 s). */
+export const STAFF_SWEEP_SECONDS = 1.0;
+
+/** Seconds a mechanic repairs one broken ride once at its repair tile (6.0 s). */
+export const MECHANIC_REPAIR_SECONDS = 6.0;
+
+/**
+ * Hard failsafe: maximum simulated seconds a ride may remain in any breakdown
+ * state (`broken_down` or `repairing`) before StaffManager force-restores it
+ * to `operational` (emitting `auto_recovered`, freeing any assigned mechanic).
+ * Guarantees no active ride can stay stuck broken forever even with no
+ * mechanic hired or no reachable path.
+ */
+export const BREAKDOWN_AUTO_RECOVER_SECONDS = 30.0;
+
+/**
+ * One employed staff member, exposed as a LIVE read-only snapshot owned by
+ * `StaffManager` (like `FlatRideEntity`). Consumers must not mutate it.
+ * `tile` is the integer tile the staff member currently occupies; `position`
+ * is the continuous world-space render/economy position using the same tile
+ * interpolation convention as guests (centres at `(x + 0.5, elevation *
+ * ELEVATION_UNIT, z + 0.5)`, linear interpolation between adjacent tile
+ * centres/terrain heights while walking).
+ *
+ * State meanings:
+ *   - `'idle'`       not walking (newly hired, or waiting for a new task);
+ *   - `'patrolling'` handyman walking a deterministic patrol route (`targetTile`);
+ *   - `'to-litter'`  handyman walking to `targetLitterId`'s tile;
+ *   - `'cleaning'`   handyman stationary on the litter tile sweeping
+ *                    (`sweepRemainingSeconds` counts down to 0);
+ *   - `'to-repair'`  mechanic walking to the broken ride's repair tile
+ *                    (`targetRideKind`/`targetRideId`, `targetTile`);
+ *   - `'repairing'`  mechanic stationary at the repair tile repairing
+ *                    (`repairRemainingSeconds` counts down to 0).
+ *
+ * Handymen never have `targetRideKind`/`targetRideId`; mechanics never have
+ * `targetLitterId`. Both timers are 0 outside `'cleaning'` / `'repairing'`.
+ */
+export interface StaffEntity {
+  /** 1-based creation id, monotonic per StaffManager instance (never reused). */
+  readonly id: number;
+  /** Staff kind. */
+  readonly type: StaffType;
+  /** Current behavioural state. */
+  readonly state: StaffState;
+  /** Integer tile currently occupied (walkable path/entrance tile). */
+  readonly tile: GridPos;
+  /** Continuous world-space position (diorama units; interpolated while walking). */
+  readonly position: WorldPoint;
+  /** Facing/direction of travel (0=N, 90=E, 180=S, 270=W). */
+  readonly heading: BuildRotation;
+  /** Current movement goal tile while walking, else null. */
+  readonly targetTile: GridPos | null;
+  /** Litter id being walked to or swept by a handyman, else null. */
+  readonly targetLitterId: number | null;
+  /** Ride kind being walked to or repaired by a mechanic, else null. */
+  readonly targetRideKind: RideKind | null;
+  /** Ride id being walked to or repaired by a mechanic, else null. */
+  readonly targetRideId: number | null;
+  /** Remaining sweep seconds while `'cleaning'` (0 otherwise). */
+  readonly sweepRemainingSeconds: number;
+  /** Remaining repair seconds while `'repairing'` (0 otherwise). */
+  readonly repairRemainingSeconds: number;
+  /** Monthly wage (`STAFF_WAGES[type]`, whole dollars). */
+  readonly wagePerMonth: number;
+}
+
+/** Aggregate staff/operations statistics owned by StaffManager (monotonic until reset). */
+export interface StaffStats {
+  /** Total staff hired since construction/reset. */
+  readonly hired: number;
+  /** Total staff fired/removed since construction/reset. */
+  readonly fired: number;
+  /** Whole dollars successfully charged as wages. */
+  readonly wagesPaid: number;
+  /** Total litter items removed by handymen. */
+  readonly litterCleaned: number;
+  /** Total breakdowns triggered (random, forced option and `forceBreakdown`). */
+  readonly breakdownsTriggered: number;
+  /** Total `mechanic_dispatched` events emitted. */
+  readonly breakdownsDispatched: number;
+  /** Total repairs completed by mechanics (`repair_completed`). */
+  readonly repairsCompleted: number;
+  /** Total breakdown failsafe auto-recoveries (`auto_recovered`). */
+  readonly autoRecoveries: number;
+}
+
+/** Read-only staff view for Lane 2 renderer and Lane 3 HUD. No mutators. */
+export interface StaffView {
+  /** Number of currently employed staff (0..STAFF_MAX_COUNT). */
+  readonly staffCount: number;
+  /** Cumulative staff stats snapshot. */
+  readonly stats: StaffStats;
+  /** All employed staff in creation order (ascending id), live read-only view. */
+  getStaff(): readonly StaffEntity[];
+  /** Staff member with the given id, or null. */
+  getStaffMember(id: number): StaffEntity | null;
+}
+
+// -----------------------------------------------------------------------------
+// M6 LITTER & GUEST THOUGHTS (locked)
+// -----------------------------------------------------------------------------
+
+/** Ground litter kind spawned by guests. */
+export type LitterType = 'trash' | 'vomit';
+
+/** Canonical order of litter kinds. */
+export const LITTER_TYPES: readonly LitterType[] = ['trash', 'vomit'];
+
+/** Hard cap on the active litter log (64); oldest item is evicted FIFO. */
+export const LITTER_MAX_COUNT = 64;
+
+/**
+ * One piece of litter on a walkable `'path'`/`'entrance'` tile, owned by
+ * GuestManager and exposed through `LitterView`. Immutable live snapshot.
+ * At most one litter item exists per tile; at most `LITTER_MAX_COUNT` items
+ * are retained (when full, the oldest/lowest-id item is removed before the new
+ * one is appended). `id` is 1-based and monotonic per GuestManager instance;
+ * removing an item never reuses its id.
+ */
+export interface LitterItem {
+  /** 1-based creation id, monotonic per GuestManager instance. */
+  readonly id: number;
+  /** Integer tile x in [0, GRID_SIZE - 1]. */
+  readonly x: number;
+  /** Integer tile z in [0, GRID_SIZE - 1]. */
+  readonly z: number;
+  /** Litter kind. */
+  readonly type: LitterType;
+}
+
+/** Read-only litter view consumed by renderer/HUD/staff. No mutators. */
+export interface LitterView {
+  /** Current bounded litter count (0..LITTER_MAX_COUNT). */
+  readonly litterCount: number;
+  /** All active litter in creation order (ascending id), live read-only view. */
+  getLitter(): readonly LitterItem[];
+  /** Litter item on tile (x, z), or null. */
+  getLitterAt(x: number, z: number): LitterItem | null;
+  /** Litter item with the given id, or null. */
+  getLitterById(id: number): LitterItem | null;
+}
+
+/** Sentiment tag of one guest thought. */
+export type GuestThoughtSentiment = 'positive' | 'neutral' | 'negative';
+
+/** Canonical order of guest-thought sentiments. */
+export const GUEST_THOUGHT_SENTIMENTS: readonly GuestThoughtSentiment[] = [
+  'positive',
+  'neutral',
+  'negative',
+];
+
+/** Origin category of one guest thought. */
+export type GuestThoughtSource =
+  | 'ride'
+  | 'stall'
+  | 'queue'
+  | 'nausea'
+  | 'litter'
+  | 'leaving';
+
+/** Canonical order of guest-thought sources. */
+export const GUEST_THOUGHT_SOURCES: readonly GuestThoughtSource[] = [
+  'ride',
+  'stall',
+  'queue',
+  'nausea',
+  'litter',
+  'leaving',
+];
+
+/**
+ * One recent guest thought, owned by GuestManager and exposed through
+ * `GuestThoughtView`. The bounded log keeps the most recent
+ * `GUEST_THOUGHT_LOG_MAX` entries (oldest evicted FIFO); ids are 1-based and
+ * monotonic per GuestManager instance and never reused. `text` is a short
+ * non-empty human-readable string; `atSeconds` is the GuestManager's internal
+ * simulated clock (seconds accumulated from positive `tick(dt)` calls since
+ * construction/reset). Thoughts are generated deterministically from guest
+ * events (ride completion, stall purchase, rides/queues, high nausea, littering
+ * and leaving); they consume NO PRNG draws and never alter guest state.
+ */
+export interface GuestThought {
+  /** 1-based creation id, monotonic per GuestManager instance. */
+  readonly id: number;
+  /** Id of the guest that had the thought. */
+  readonly guestId: number;
+  /** Short non-empty human-readable text. */
+  readonly text: string;
+  /** Thought sentiment. */
+  readonly sentiment: GuestThoughtSentiment;
+  /** Event category that produced the thought. */
+  readonly source: GuestThoughtSource;
+  /** Simulated seconds (GuestManager clock) when the thought was recorded. */
+  readonly atSeconds: number;
+}
+
+/** Hard cap on the retained guest-thought log (64); oldest entry is evicted FIFO. */
+export const GUEST_THOUGHT_LOG_MAX = 64;
+
+/** Default `limit` for `getTopGuestThoughts()` when omitted. */
+export const GUEST_THOUGHT_TOP_DEFAULT = 5;
+
+/** Per-guest per-second chance (while walking on a path tile) to drop trash litter (0.02). */
+export const GUEST_LITTER_CHANCE_PER_SECOND = 0.02;
+
+/** Nausea threshold at/above which a guest may vomit litter (0.75). */
+export const GUEST_VOMIT_NAUSEA_THRESHOLD = 0.75;
+
+/** Per-guest per-second chance to vomit while nausea >= GUEST_VOMIT_NAUSEA_THRESHOLD (0.03). */
+export const GUEST_VOMIT_CHANCE_PER_SECOND = 0.03;
+
+/** Read-only guest-thought view consumed by HUD/staff. No mutators. */
+export interface GuestThoughtView {
+  /** Number of retained thoughts (0..GUEST_THOUGHT_LOG_MAX). */
+  readonly thoughtCount: number;
+  /**
+   * Retained thoughts in chronological order (oldest first, newest last), live
+   * read-only view, bounded by GUEST_THOUGHT_LOG_MAX.
+   */
+  getGuestThoughts(): readonly GuestThought[];
+  /**
+   * Up to `limit` most recent thoughts, newest first. `limit` defaults to
+   * GUEST_THOUGHT_TOP_DEFAULT (5); non-positive/NaN limits return an empty
+   * array; fractional limits are floored.
+   */
+  getTopGuestThoughts(limit?: number): readonly GuestThought[];
+}
+
+/**
+ * Additive M6 guest-manager contract implemented by the concrete `GuestManager`
+ * from T6.1 onward (`GuestManager implements StaffGuestManager`; construction
+ * and `reset(options?)` keep their exact M2/M5 signatures).
+ *
+ * M6 behaviour added to `GuestManager.tick(dt)` (using an independent PRNG
+ * sub-stream derived from `GuestManagerOptions.seed` so M2–M5 guest movement /
+ * needs / draw sequences are unchanged):
+ *   • Littering: for each active guest in creation order whose current tile is
+ *     walkable (`'path'`/`'entrance'`) and free of litter, one uniform draw
+ *     from the litter sub-stream; when `draw < GUEST_LITTER_CHANCE_PER_SECOND *
+ *     dt`, append a `'trash'` LitterItem on that tile (`id` monotonic, bounded
+ *     by LITTER_MAX_COUNT with oldest eviction). A tile that already holds
+ *     litter is left untouched (at most one item per tile).
+ *   • Vomiting: for guests with `needs.nausea >= GUEST_VOMIT_NAUSEA_THRESHOLD`
+ *     whose current tile is walkable and litter-free, a second sub-stream draw;
+ *     when `draw < GUEST_VOMIT_CHANCE_PER_SECOND * dt`, append a `'vomit'`
+ *     LitterItem on that tile (same bounded/unique-per-tile rules). Vomiting
+ *     does not modify needs or guest state.
+ *   • Thoughts: deterministic entries appended to the bounded log on guest
+ *     events (completed coaster/flat rides, completed stall purchase, entering
+ *     a queue, high nausea, littering/vomiting, leaving); `atSeconds` uses the
+ *     GuestManager's simulated clock. Thoughts never affect guest behaviour.
+ *
+ * `removeLitter(id)` removes the matching litter item immediately and returns
+ * true iff it existed; unknown/invalid ids return false with no mutation. It
+ * is the only mutator StaffManager uses from its one-way guest reference.
+ * `GuestManager.reset(options?)` also clears litter and thoughts and resets
+ * their ids/sub-streams while preserving the configured guest seed semantics.
+ */
+export interface StaffGuestManager extends FlatRideGuestManager, LitterView, GuestThoughtView {
+  /** Removes litter by id; true iff removed, false (no mutation) otherwise. */
+  removeLitter(id: number): boolean;
+}
+
+// -----------------------------------------------------------------------------
+// M6 RIDE BREAKDOWNS (states, events, ride-manager extensions)
+// -----------------------------------------------------------------------------
+
+/** Ride families covered by the unified breakdown API. */
+export type RideKind = 'coaster' | 'flat';
+
+/** Canonical breakdown iteration/order key: coaster first, then flat rides by id. */
+export const RIDE_KINDS: readonly RideKind[] = ['coaster', 'flat'];
+
+/** Failure categories a ride can break down with. */
+export type BreakdownKind = 'safety_cutout' | 'restraints_stuck';
+
+/** Canonical breakdown kind order (also the 50/50 roll mapping: <0.5 first). */
+export const BREAKDOWN_KINDS: readonly BreakdownKind[] = [
+  'safety_cutout',
+  'restraints_stuck',
+];
+
+/**
+ * Breakdown lifecycle state for one ride.
+ *   - `'operational'`: normal operation (no active breakdown status exists);
+ *   - `'broken_down'`: ride is stopped/closed to guests, awaiting (or with a
+ *     dispatched mechanic walking toward) its repair tile; failsafe timer runs;
+ *   - `'repairing'`: a mechanic reached the repair tile and is repairing;
+ *     `repairRemainingSeconds` counts down to completion.
+ * Active breakdown statuses returned by `BreakdownView.getBreakdownStatuses()`
+ * never have state `'operational'`; `getBreakdownState()` maps absence to
+ * `'operational'`. `RidePhase` and `FlatRidePhase` are intentionally NOT
+ * widened (broken rides report their existing `'closed'` coaster phase / flat
+ * `'idle'` phase so M4/M5 UI exhaustive tables stay valid).
+ */
+export type BreakdownState = 'operational' | 'broken_down' | 'repairing';
+
+/** Canonical order of breakdown lifecycle states. */
+export const BREAKDOWN_STATES: readonly BreakdownState[] = [
+  'operational',
+  'broken_down',
+  'repairing',
+];
+
+/** Breakdown event categories emitted by StaffManager. */
+export type BreakdownEventType =
+  | 'breakdown'
+  | 'mechanic_dispatched'
+  | 'repair_started'
+  | 'repair_completed'
+  | 'auto_recovered';
+
+/** Canonical order of breakdown event types. */
+export const BREAKDOWN_EVENT_TYPES: readonly BreakdownEventType[] = [
+  'breakdown',
+  'mechanic_dispatched',
+  'repair_started',
+  'repair_completed',
+  'auto_recovered',
+];
+
+/** Hard cap on the retained breakdown event log (64); oldest event evicted FIFO. */
+export const BREAKDOWN_EVENT_LOG_MAX = 64;
+
+/**
+ * One immutable breakdown lifecycle event (bounded log owned by StaffManager).
+ * `id` is 1-based and monotonic per StaffManager instance (reset restores it to
+ * 1); `atSeconds` is the StaffManager clock accumulated from positive dt since
+ * construction/reset; `mechanicId` is the mechanic involved for dispatch /
+ * repair / auto-recovery events, null when none was assigned; `kind` is the
+ * failure category for breakdown events and the repaired ride's category for
+ * repair/auto-recovery events.
+ */
+export interface BreakdownEvent {
+  readonly id: number;
+  readonly type: BreakdownEventType;
+  readonly rideKind: RideKind;
+  readonly rideId: number;
+  readonly kind: BreakdownKind | null;
+  readonly mechanicId: number | null;
+  readonly atSeconds: number;
+}
+
+/**
+ * Live read-only breakdown snapshot for one active broken ride, owned by
+ * StaffManager. Immutable record (a new/frozen view is exposed on change).
+ * Only rides in `'broken_down'` or `'repairing'` have a status.
+ */
+export interface BreakdownStatus {
+  /** Ride family. */
+  readonly rideKind: RideKind;
+  /** Coaster id or flat-ride id. */
+  readonly rideId: number;
+  /** `'broken_down'` or `'repairing'` (never `'operational'`). */
+  readonly state: BreakdownState;
+  /** Failure category that caused the breakdown. */
+  readonly kind: BreakdownKind;
+  /** Reachable walkable facility access tile where a mechanic repairs the ride. */
+  readonly repairTile: GridPos;
+  /** World-space smoke/spark burst origin: flat-ride footprint centre or coaster entrance booth tile centre. */
+  readonly position: WorldPoint;
+  /** StaffManager clock (seconds) when the breakdown triggered. */
+  readonly brokenAtSeconds: number;
+  /** Remaining repair seconds while `'repairing'`; 0 otherwise. */
+  readonly repairRemainingSeconds: number;
+  /** Seconds left before the failsafe auto-recovery restores the ride (> 0 while active). */
+  readonly autoRecoverRemainingSeconds: number;
+  /** Mechanic id walking to / repairing this ride, or null when none dispatched. */
+  readonly mechanicId: number | null;
+}
+
+/**
+ * Read-only breakdown view consumed by Lane 2 particles/renderer and Lane 3
+ * Ride Inspector / HUD. No mutators. Exposed through `ParkManagementView`.
+ */
+export interface BreakdownView {
+  /** Number of retained breakdown events (0..BREAKDOWN_EVENT_LOG_MAX). */
+  readonly breakdownEventCount: number;
+  /** Id of the most recently emitted breakdown event, or 0 before any event. */
+  readonly lastBreakdownEventId: number;
+  /** Active breakdown status for the ride, or null when operational/unknown. */
+  getBreakdownStatus(rideKind: RideKind, rideId: number): BreakdownStatus | null;
+  /** Lifecycle state for the ride; `'operational'` when no active breakdown exists. */
+  getBreakdownState(rideKind: RideKind, rideId: number): BreakdownState;
+  /**
+   * All active breakdown statuses in deterministic order: coaster (if any)
+   * first, then flat rides in ascending id order. Live read-only view.
+   */
+  getBreakdownStatuses(): readonly BreakdownStatus[];
+  /** Retained events in chronological order (oldest first), bounded live read-only view. */
+  getBreakdownEvents(): readonly BreakdownEvent[];
+}
+
+/**
+ * Additive M6 breakdown-control contract implemented by `CoasterOperations`
+ * from T6.1 onward. Construction stays `new CoasterOperations(map, economy,
+ * physics)`. `CoasterOperations` remains a `CoasterOperations` (all M4
+ * behaviour/fields unchanged while `brokenDown === false`).
+ *
+ * `setBroken(true)` (requires a loaded coaster `rideId !== null`; returns false
+ * with no mutation when no coaster is loaded or already broken):
+ *   • records whether the ride was active (`resumeOpen = phase === 'open' ||
+ *     phase === 'stalled'`);
+ *   • safely releases EVERY ride-bound guest targeting the current `rideId`
+ *     using the locked `close()` landing rules (`'to-ride'` → current walkable
+ *     tile; `'in-queue'`/`'boarding'` → `entranceAccess`; `'riding'` →
+ *     `exitAccess` with `stats.abortedRiders += riders`; no guest removed or
+ *     stranded, no fare refund/extra fare);
+ *   • clears queue, boarding, riding, batch ids and stall recovery timer;
+ *     parks the train idle via `physics.reset()`; sets `phase = 'closed'`;
+ *   • sets `brokenDown = true` and returns true.
+ * While `brokenDown === true`: `canOpen()` and `open()` return false,
+ * `placeEntranceExit()`/`canPlaceEntranceExit()` and `clearEntranceExit()`
+ * return false/null, `close()` returns false (already closed), and `tick(dt)`
+ * performs no enqueue/invite/boarding/dispatch (it still detects a coaster
+ * identity change: if `physics.coaster` becomes null or a different id, the
+ * broken/resume flags clear and the ride goes to `'closed'`).
+ *
+ * `setBroken(false)` (returns false with no mutation when not broken): clears
+ * `brokenDown`; if `resumeOpen` was recorded, immediately restores
+ * `phase = 'open'` (train stays idle; NO `openEventId` bump and no confetti)
+ * so normal invitations/enqueue resume on the next `operations.tick`; otherwise
+ * phase stays `'closed'`. `reset()` clears broken/resume flags as part of its
+ * cold reset. The coaster's own stats/event id/queue capacity/ticket price are
+ * unchanged by breakdown except `stats.abortedRiders` for released riders.
+ */
+export interface BreakdownCoasterOperations extends CoasterOperations {
+  /** True while the loaded coaster is disabled by a breakdown. */
+  readonly brokenDown: boolean;
+  /**
+   * Enters (`true`) or leaves (`false`) breakdown mode with the exact safe
+   * guest-release / auto-resume semantics documented above. Returns true iff
+   * the flag actually changed.
+   */
+  setBroken(broken: boolean): boolean;
+}
+
+/**
+ * Additive M6 breakdown-control contract implemented by `FlatRideManager` from
+ * T6.1 onward. Construction stays `new FlatRideManager(map, economy)` and the
+ * M5 API/fields are unchanged while no ride is broken.
+ *
+ * `setBroken(rideId, true)` (unknown id or already broken → false, no
+ * mutation): marks the flat ride broken and safely releases EVERY
+ * flat-ride-bound guest for that ride exactly like M5 `removeFlatRide`
+ * (`'to-ride'` → current walkable tile else `entranceAccess`; `'in-queue'` /
+ * `'boarding'` → `entranceAccess`; `'riding'` → `exitAccess`, with
+ * `stats.abortedRiders += riders`, no post-ride bonus/refund), clears the
+ * queue, boarding/riding guest ids and batch ids, sets `phase = 'idle'` and
+ * timers to 0 while preserving ticket price, ratings, scenery boost,
+ * cumulative stats and the ride entity itself. Returns true.
+ * While broken, `tick(dt)` skips ALL per-ride steps (phase advance, enqueue,
+ * boarding, cycling, invitations) for that ride; other flat rides are
+ * unaffected. The broken ride stays in `getFlatRides()`/`getFlatRideAt()` with
+ * `phase === 'idle'`. `removeFlatRide`/`reset()` still work and clear the
+ * broken flag. `setBroken(rideId, false)` (returns false when not broken)
+ * clears the flag; normal idle/queue/invite behaviour resumes on the next
+ * tick. `isBroken(rideId)` is false for unknown ids.
+ */
+export interface BreakdownFlatRideManager extends FlatRideManager {
+  /** True iff the flat ride id exists and is currently marked broken. */
+  isBroken(rideId: number): boolean;
+  /** Sets/clears the broken flag with the exact semantics documented above. */
+  setBroken(rideId: number, broken: boolean): boolean;
+}
+
+// -----------------------------------------------------------------------------
+// M6 PARK RATING (pure 0..999 formula)
+// -----------------------------------------------------------------------------
+
+/** Lowest possible park rating. */
+export const PARK_RATING_MIN = 0;
+
+/** Highest possible park rating. */
+export const PARK_RATING_MAX = 999;
+
+/** Neutral base rating (empty park with no thoughts/litter/broken rides/staff). */
+export const PARK_RATING_BASE = 500;
+
+/** Neutral average-happiness factor used when there are no guests (or invalid value). */
+export const PARK_RATING_NEUTRAL_HAPPINESS = 0.5;
+
+/** Full-span multiplier applied to `(averageHappiness - 0.5)` rounded (gives -200..+200). */
+export const PARK_RATING_HAPPINESS_SPAN = 400;
+
+/** Rating points per net positive thought (thought balance is clamped to ±20). */
+export const PARK_RATING_THOUGHT_WEIGHT = 10;
+
+/** Clamp on `(positiveThoughtCount - negativeThoughtCount)` before weighting. */
+export const PARK_RATING_THOUGHT_BALANCE_MAX = 20;
+
+/** Rating penalty per litter item (count capped at 50). */
+export const PARK_RATING_LITTER_PENALTY = 4;
+
+/** Maximum litter items counted for the penalty. */
+export const PARK_RATING_LITTER_CAP = 50;
+
+/** Rating penalty per ride currently in an active breakdown (`repairing` included). */
+export const PARK_RATING_BREAKDOWN_PENALTY = 35;
+
+/** Maximum broken rides counted for the penalty. */
+export const PARK_RATING_BREAKDOWN_CAP = 10;
+
+/** Rating bonus per employed staff member (count capped at 10). */
+export const PARK_RATING_STAFF_BONUS = 5;
+
+/** Maximum staff counted for the bonus. */
+export const PARK_RATING_STAFF_CAP = 10;
+
+/**
+ * Snapshot of the inputs to the live park-rating formula. StaffManager builds
+ * these from its bound views at the end of every tick: guestCount/average
+ * Happiness from `guests.getGuests()`, thought counts from the current bounded
+ * `guests.getGuestThoughts()` log (positive/negative only), litterCount from
+ * `guests.litterCount`, brokenRideCount from active breakdown statuses
+ * (`broken_down` + `repairing`), staffCount from employed staff. With no bound
+ * guests, guestCount=0 and averageHappiness=PARK_RATING_NEUTRAL_HAPPINESS.
+ */
+export interface ParkRatingFactors {
+  /** Active guest count (>= 0). */
+  readonly guestCount: number;
+  /** Mean guest happiness in [0, 1], or 0.5 when no guests. */
+  readonly averageHappiness: number;
+  /** Count of retained positive guest thoughts. */
+  readonly positiveThoughtCount: number;
+  /** Count of retained negative guest thoughts. */
+  readonly negativeThoughtCount: number;
+  /** Active litter count. */
+  readonly litterCount: number;
+  /** Number of rides currently in an active breakdown. */
+  readonly brokenRideCount: number;
+  /** Number of employed staff. */
+  readonly staffCount: number;
+}
+
+/** Detailed result of one park-rating computation (consumed by HUD/debug/tests). */
+export interface ParkRatingBreakdown {
+  /** Final clamped integer rating in [0, 999]. */
+  readonly rating: number;
+  /** Base constant (500). */
+  readonly base: number;
+  /** Rounded happiness adjustment in [-200, 200]. */
+  readonly happinessComponent: number;
+  /** Net thought adjustment in [-200, 200] (20 × 10). */
+  readonly thoughtsComponent: number;
+  /** Positive litter penalty (0..200). */
+  readonly litterPenalty: number;
+  /** Positive breakdown penalty (0..350). */
+  readonly breakdownPenalty: number;
+  /** Positive staff bonus (0..50). */
+  readonly staffComponent: number;
+}
+
+/**
+ * Deterministic pure park-rating calculator: concrete class `ParkRating` in
+ * `src/core/sim/ParkRating.ts` (T6.1):
+ *
+ *   import type { ParkRating as ParkRatingContract } from '../types.ts';
+ *   export class ParkRating implements ParkRatingContract {
+ *     constructor() { ... } // `new ParkRating()` takes no arguments
+ *   }
+ *
+ * Locked formula (non-finite/negative counts are sanitised to 0 by flooring /
+ * clamping; non-finite averageHappiness → 0.5):
+ *
+ *   happinessComponent = Math.round((clamp01(averageHappiness) - 0.5) * 400)
+ *   thoughtBalance     = clamp(positiveThoughtCount - negativeThoughtCount, -20, 20)
+ *   thoughtsComponent  = thoughtBalance * 10
+ *   litterPenalty      = min(max(floor(litterCount), 0), 50) * 4
+ *   breakdownPenalty   = min(max(floor(brokenRideCount), 0), 10) * 35
+ *   staffComponent     = min(max(floor(staffCount), 0), 10) * 5
+ *   rating = clamp(Math.round(500 + happinessComponent + thoughtsComponent
+ *                             - litterPenalty - breakdownPenalty + staffComponent),
+ *                  0, 999)
+ *
+ * The initial/reset state is the neutral empty-park breakdown: rating 500 and
+ * every component 0. `compute(factors)` updates `rating` + `breakdown` and
+ * returns the new integer rating; it is pure/deterministic and uses no PRNG.
+ */
+export interface ParkRating {
+  /** Most recently computed integer rating in [0, 999] (500 initially/after reset). */
+  readonly rating: number;
+  /** Most recently computed factor breakdown (neutral breakdown initially/after reset). */
+  readonly breakdown: ParkRatingBreakdown;
+  /** Computes, stores and returns the rating for `factors`. */
+  compute(factors: ParkRatingFactors): number;
+  /** Restores the neutral initial state (rating 500, zero components). */
+  reset(): void;
+}
+
+// -----------------------------------------------------------------------------
+// M6 SHARED READ-ONLY VIEW (UI + renderer; implemented by StaffManager)
+// -----------------------------------------------------------------------------
+
+/**
+ * Single shared read-only management view handed to Lane 2 (StaffRenderer,
+ * ParkPropsMesh litter decals, ParticleSystem breakdown bursts) and Lane 3
+ * (HudOverlay rating badge, StaffPanel, RideInspector banner). The concrete
+ * `StaffManager` (T6.1) implements this interface directly: it owns staff and
+ * breakdown data and proxies litter/thought reads from its bound guest manager
+ * (returning empty views when no guests manager is bound). Exposes NO mutators.
+ */
+export interface ParkManagementView
+  extends StaffView,
+    LitterView,
+    GuestThoughtView,
+    BreakdownView {
+  /**
+   * Live integer park rating in [0, 999] (see the locked `ParkRating` formula).
+   * Always reflects current state after any mutating call (`tick`, `hireStaff`,
+   * `fireStaff`, `forceBreakdown`, `reset`, `bindGuests`, `bindRides`).
+   */
+  readonly parkRating: number;
+  /** Full breakdown of the current rating components (same source as `parkRating`). */
+  getParkRatingBreakdown(): ParkRatingBreakdown;
+}
+
+// -----------------------------------------------------------------------------
+// M6 STAFF MANAGER CONTRACT (constructor, options, exact tick order)
+// -----------------------------------------------------------------------------
+
+/** Pending one-shot forced breakdown request for deterministic tests. */
+export interface ForcedBreakdown {
+  readonly rideKind: RideKind;
+  readonly rideId: number;
+  /** Failure category; defaults to `'safety_cutout'` when omitted. */
+  readonly kind?: BreakdownKind;
+}
+
+/** Construction/reset options for StaffManager. */
+export interface StaffManagerOptions {
+  /** Deterministic breakdown PRNG seed; defaults to `STAFF_DEFAULT_SEED`. */
+  readonly seed?: number;
+  /**
+   * Enables random breakdown rolls (default true). When false, NO random
+   * breakdown rolls occur and NO breakdown RNG draws are consumed; tests may
+   * still use `forcedBreakdown` or `forceBreakdown()`.
+   */
+  readonly autoBreakdowns?: boolean;
+  /**
+   * Per-active-ride breakdown chance per simulated second (default
+   * `STAFF_BREAKDOWN_CHANCE_PER_SECOND`); finite non-negative values are
+   * clamped to [0, 1] by the manager, invalid values fall back to the default.
+   */
+  readonly breakdownChancePerSecond?: number;
+  /**
+   * Test forcing option: one-shot request that triggers a breakdown on the
+   * first tick where the target ride exists with a repair tile and is
+   * operational (not already broken), bypassing the probability roll and
+   * consuming NO RNG draw. Consumed once it fires; null/omitted = none.
+   */
+  readonly forcedBreakdown?: ForcedBreakdown | null;
+}
+
+/** Default deterministic seed for the StaffManager breakdown PRNG stream. */
+export const STAFF_DEFAULT_SEED = 1;
+
+/** Default per-active-ride breakdown chance per simulated second (1/60). */
+export const STAFF_BREAKDOWN_CHANCE_PER_SECOND = 1 / 60;
+
+/**
+ * Staff AI + breakdown + park-rating manager contract. Concrete class (T6.1)
+ * in `src/core/staff/StaffManager.ts`:
+ *
+ *   import type { StaffManager as StaffManagerContract } from '../types.ts';
+ *   export class StaffManager implements StaffManagerContract {
+ *     constructor(
+ *       map: ParkMap,
+ *       economy: EconomyManagerContract,
+ *       options?: StaffManagerOptions,
+ *     ) { ... }
+ *   }
+ *
+ * Construction + wiring order (T6.3): `new StaffManager(world, economy, {
+ * seed, autoBreakdowns, breakdownChancePerSecond, forcedBreakdown })`, then
+ * `staff.bindGuests(guests)` and `staff.bindRides(operations, flatRides)` before
+ * the first tick. Both bind methods are one-way (no back-references).
+ * `bindGuests(guests | null)` returns true and stores the reference only while
+ * no staff is in `'to-litter'`/`'cleaning'`; otherwise false with no mutation.
+ * `bindRides(coaster | null, flatRides | null)` returns true and stores both
+ * references only while no breakdown status is active and no staff is in
+ * `'to-repair'`/`'repairing'`; otherwise false with no mutation. Passing null
+ * clears the respective binding(s).
+ *
+ * `hireStaff(type, tile?)`: validates `type ∈ STAFF_TYPES`, `staffCount <
+ * STAFF_MAX_COUNT`, and `tile` (default `map.getEntrance()` = PARK_ENTRANCE)
+ * is an integer in-bounds walkable tile (else null with no mutation). New id
+ * = next 1-based monotonic id (never reused); starts `'idle'` at the tile
+ * centre, heading 0, all targets/timers null/0. Hiring never moves money
+ * (wages are charged monthly). Returns the live StaffEntity view.
+ *
+ * `fireStaff(id)`: unknown id → false. Removes the staff member, increments
+ * `stats.fired`, and cleanly clears any assignment: a fired mechanic releases
+ * its breakdown status back to `'broken_down'` with `mechanicId = null`,
+ * `repairRemainingSeconds = 0` (failsafe continues; another mechanic may be
+ * dispatched next tick); a fired handyman's target litter becomes unclaimed.
+ * Returns true. Firing all staff resets the wage accumulator to 0.
+ *
+ * `forceBreakdown(rideKind, rideId, kind = 'safety_cutout')`: immediate
+ * test/debug forcing outside tick order. Resolves the ride: coaster requires
+ * bound operations with `rideId === rideId`, non-null `entranceExit`, and
+ * `!brokenDown`; flat ride requires bound flatRides with that existing ride
+ * and `!isBroken(rideId)`. On success performs the breakdown action exactly
+ * as in tick step 2 (calls `setBroken(true)`, creates `'broken_down'` status
+ * with the ride's repair tile, emits `'breakdown'`, increments
+ * `stats.breakdownsTriggered`) and returns true; invalid/already-broken rides
+ * return false with no mutation. It consumes no RNG draw. Mechanic dispatch
+ * happens on the next `tick` (step 4).
+ *
+ * -------------------------------------------------------------------------
+ * `tick(dt)` EXACT DETERMINISTIC STEP ORDER (non-finite/non-positive dt →
+ * return with NO state change, no RNG draw, no event):
+ *   1. Clock & wages: `elapsedSeconds += dt`; if staff exist, `wageTimer += dt`
+ *      and while `wageTimer >= STAFF_WAGE_PERIOD_SECONDS` subtract one period
+ *      and charge every staff member once in ascending id order via
+ *      `economy.spend(STAFF_WAGES[type], 'build', STAFF_WAGE_LABELS[type])`
+ *      (`stats.wagesPaid +=` only on success). With zero staff, `wageTimer = 0`.
+ *   2. Breakdown triggers (in this order):
+ *      a. Pending `forcedBreakdown` option: if target exists with repair tile
+ *         and is operational, trigger it (default kind `'safety_cutout'`) and
+ *         clear the pending request; otherwise leave it pending. No draw.
+ *      b. If `autoBreakdowns`: iterate eligible rides — coaster first (if bound,
+ *         `rideId !== null`, `entranceExit !== null`, `phase === 'open'`,
+ *         `!brokenDown`), then flat rides ascending id that are `!isBroken`,
+ *         have a valid `entranceAccess`, and have `phase !== 'idle' ||
+ *         queue.length > 0`. For EACH eligible ride draw one uniform `u` from
+ *         the breakdown PRNG; if `u < min(1, chancePerSecond * dt)` draw a
+ *         second uniform `v` and use kind `v < 0.5 ? 'safety_cutout' :
+ *         'restraints_stuck'`, then trigger that ride's breakdown.
+ *         Triggering calls `setBroken(true)` immediately (safe rider release /
+ *         park train / close), creates a `'broken_down'` status with
+ *         `repairTile`, `position`, `brokenAtSeconds = elapsedSeconds`,
+ *         `autoRecoverRemainingSeconds = BREAKDOWN_AUTO_RECOVER_SECONDS`,
+ *         `repairRemainingSeconds = 0`, `mechanicId = null`, increments
+ *         `stats.breakdownsTriggered`, and emits `'breakdown'`.
+ *   3. Reconcile existing statuses (coaster first, then flat ascending id):
+ *      if the ride no longer exists (coaster id changed/null/no booths, flat
+ *      ride removed) or its manager reports it operational (`!brokenDown` /
+ *      `!isBroken`), free any assigned mechanic back to `'idle'` (clear
+ *      target/path, keep position) and drop the status with no event; if a
+ *      mechanic was fired/missing while `'repairing'`, downgrade the status to
+ *      `'broken_down'`, `mechanicId = null`, `repairRemainingSeconds = 0`.
+ *   4. Mechanic dispatch (statuses in deterministic order: coaster then flat
+ *      ascending id): for each `'broken_down'` status with `mechanicId ===
+ *      null`, find the lowest-id staff member with `type === 'mechanic'` and
+ *      `state === 'idle'` that has a valid A* route over connected walkable
+ *      tiles from its current tile to `status.repairTile` (no route → skip
+ *      that mechanic and try the next). Assign it: `state = 'to-repair'`,
+ *      `targetRideKind/targetRideId`, `targetTile = repairTile`, clear
+ *      `targetLitterId`, set path; set `status.mechanicId`; increment
+ *      `stats.breakdownsDispatched`; emit `'mechanic_dispatched'` (mechanicId).
+ *   5. Staff turns in ascending staff id order (one action per staff):
+ *      - `'patrolling'`/`'to-litter'`/`'to-repair'`: advance along the assigned
+ *        path at STAFF_WALK_SPEED tiles/s with the same linear tile-centre /
+ *        terrain-height interpolation and heading rule as guests; on arriving
+ *        at the final tile: `'to-litter'` (if the target litter still exists)
+ *        → `'cleaning'` with `sweepRemainingSeconds = STAFF_SWEEP_SECONDS` and
+ *        snap to tile centre (if litter vanished → `'idle'`, clear targets);
+ *        `'to-repair'` (if the status is `'broken_down'` and ride still broken)
+ *        → `'repairing'` with `repairRemainingSeconds = MECHANIC_REPAIR_SECONDS`,
+ *        status `'repairing'` + `repairRemainingSeconds` synced, snap to tile
+ *        centre, emit `'repair_started'` (mechanicId); otherwise → `'idle'`
+ *        and clear targets; `'patrolling'` arrival → `'idle'`, snap to centre.
+ *      - `'cleaning'`: `sweepRemainingSeconds -= dt`; when <= 0 set 0, attempt
+ *        `guests.removeLitter(targetLitterId)` (increment `stats.litterCleaned`
+ *        only iff it returns true), then `'idle'` and clear targets/timer.
+ *      - `'repairing'`: if the status vanished/ride no longer broken → `'idle'`
+ *        (clear targets, timer 0); else `repairRemainingSeconds -= dt` (sync
+ *        status); when <= 0 set 0, call the ride's `setBroken(false)`, drop
+ *        the status, emit `'repair_completed'` (mechanicId, kind), increment
+ *        `stats.repairsCompleted`, become `'idle'` and clear targets.
+ *      - `'idle'`: no turn action in this step.
+ *   6. Handyman task selection (ascending staff id): for each handyman in
+ *      `'idle'` or `'patrolling'` state, compute claimed litter ids from all
+ *      handymen currently in `'to-litter'`/`'cleaning'`, then find the nearest
+ *      UNCLAIMED reachable litter item (A* over connected walkable tiles from
+ *      the handyman's current tile; fewest path tiles wins, tie lowest litter
+ *      id). If one exists, retarget: `state = 'to-litter'`, `targetLitterId`,
+ *      `targetTile = {x,z}` from the litter, path recomputed from current tile,
+ *      progress reset (snap to current tile centre). If none exists and the
+ *      handyman is `'idle'`, pick a deterministic patrol target: among
+ *      reachable walkable tiles at shortest-path distance > 0 choose the one
+ *      with the MAXIMUM path length, tie lowest row-major tile index; if one
+ *      exists set `state = 'patrolling'`, `targetTile`, assign path; otherwise
+ *      stay `'idle'`. A handyman already `'patrolling'` with no litter keeps
+ *      its current patrol target/path.
+ *   7. Breakdown failsafe (statuses still active, coaster then flat ascending
+ *      id): `autoRecoverRemainingSeconds -= dt`; when <= 0 force the ride's
+ *      `setBroken(false)`, free any assigned mechanic back to `'idle'` (clear
+ *      targets/path, keep position), emit `'auto_recovered'` (mechanicId if
+ *      assigned else null, kind), increment `stats.autoRecoveries`, drop the
+ *      status. Guarantees no active ride remains broken > 30 simulated seconds.
+ *   8. Refresh `parkRating` / rating breakdown from the locked `ParkRating`
+ *      formula on the current factors snapshot.
+ *
+ * `reset(options?)`: if options are supplied any provided field replaces the
+ * configured option (omitted fields keep prior values); then sets every bound
+ * ride that is broken back to operational via `setBroken(false)` (so no ride is
+ * left broken without a tracker), clears staff, statuses, events, stats,
+ * pending forced request, timers and wage accumulator, restores next-staff-id
+ * = 1, next-event-id = 1, breakdown PRNG = configured seed, rating = neutral
+ * 500, elapsedSeconds = 0. Leaves guests (including litter/thoughts), map and
+ * economy untouched (wages already charged are not refunded).
+ *
+ * All read methods expose live read-only views; callers MUST NOT mutate them.
+ */
+export interface StaffManager extends ParkManagementView {
+  /** One-way binds/unbinds the guest source for litter/thoughts/rating. */
+  bindGuests(guests: StaffGuestManager | null): boolean;
+  /** One-way binds/unbinds the ride managers for breakdowns/repairs. */
+  bindRides(
+    coaster: BreakdownCoasterOperations | null,
+    flatRides: BreakdownFlatRideManager | null,
+  ): boolean;
+  /** Hires a staff member at `tile` (default park entrance); null on failure. */
+  hireStaff(type: StaffType, tile?: GridPos): StaffEntity | null;
+  /** Fires/removes the staff member; false when id unknown. */
+  fireStaff(id: number): boolean;
+  /** Test/debug forcing: immediately breaks an operational ride; true iff broken. */
+  forceBreakdown(rideKind: RideKind, rideId: number, kind?: BreakdownKind): boolean;
+  /** Advances wages, breakdowns, staff actions and rating by dt (exact order above). */
+  tick(dt: number): void;
+  /** Cold resets staff/breakdown/rating state; guests/map/economy untouched. */
+  reset(options?: StaffManagerOptions): void;
+}
+
+// -----------------------------------------------------------------------------
+// M6 reachable test layout reminder (uses the M4/M5 layouts above)
+// -----------------------------------------------------------------------------
+//
+// With the M5 layout (path column at (16, 1..12), flat rides at x=14 rows 2/6/10
+// facing east) and the M4 coaster 6-piece ring at (10..12, 10..11) with booths
+// at (15,10)/(17,11), every access tile (16,z) is walkable and connected to
+// PARK_ENTRANCE (16,0), so:
+//   - `staff.hireStaff('handyman')` spawns at (16,0) and can reach every path
+//     tile where guests drop litter;
+//   - `staff.hireStaff('mechanic')` can reach the coaster repair tile (16,10)
+//     and flat-ride repair tiles (16,2)/(16,6)/(16,10) via A*;
+//   - breakdowns on the open coaster or an active flat ride are repairable by
+//     a mechanic walking to the corresponding access tile; without a reachable
+//     mechanic the 30 s failsafe auto-recovers the ride.
+

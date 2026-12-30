@@ -30,9 +30,9 @@ import {
   RIDE_STALL_RECOVERY_SECONDS,
   RIDE_TICKET_LABEL,
   RIDE_TICKET_PRICE,
+  type BreakdownCoasterOperations,
   type BuildRotation,
   type Coaster,
-  type CoasterOperations as CoasterOperationsContract,
   type CoasterPhysics as CoasterPhysicsContract,
   type CoasterTrain,
   type EconomyManager as EconomyManagerContract,
@@ -66,7 +66,7 @@ function snapshotTrainStats(stats: TrainStats): TrainStats {
  * entrance/exit booth pair. Construct with
  * `new CoasterOperations(map, economy, physics)`.
  */
-export class CoasterOperations implements CoasterOperationsContract {
+export class CoasterOperations implements BreakdownCoasterOperations {
   private readonly map: RideMapContract;
   private readonly economy: EconomyManagerContract;
   private readonly physics: CoasterPhysicsContract;
@@ -94,6 +94,11 @@ export class CoasterOperations implements CoasterOperationsContract {
   private nextBatchId = 1;
 
   private stallRecoverySeconds = 0;
+
+  // Milestone 6 breakdown state (owned by this controller; metadata by StaffManager).
+  private brokenDownValue = false;
+  private resumeOpenValue = false;
+  private brokenRideIdValue: number | null = null;
 
   // Cumulative statistics (only increase until reset()).
   private statBoardings = 0;
@@ -163,6 +168,11 @@ export class CoasterOperations implements CoasterOperationsContract {
 
   get phase(): RidePhase {
     return this.phaseValue;
+  }
+
+  /** True while the loaded coaster is disabled by a breakdown. */
+  get brokenDown(): boolean {
+    return this.brokenDownValue;
   }
 
   get rideId(): number | null {
@@ -292,6 +302,7 @@ export class CoasterOperations implements CoasterOperationsContract {
     exitPos: GridPos,
     exitRotation: BuildRotation,
   ): boolean {
+    if (this.brokenDownValue) return false;
     if (this.phaseValue !== 'closed') return false;
     const coaster = this.physics.coaster;
     if (coaster === null) return false;
@@ -310,6 +321,7 @@ export class CoasterOperations implements CoasterOperationsContract {
     exitPos: GridPos,
     exitRotation: BuildRotation,
   ): RideEntranceExit | null {
+    if (this.brokenDownValue) return null;
     if (this.phaseValue !== 'closed') return null;
     const coaster = this.physics.coaster;
     if (coaster === null) return null;
@@ -323,6 +335,7 @@ export class CoasterOperations implements CoasterOperationsContract {
   }
 
   clearEntranceExit(): boolean {
+    if (this.brokenDownValue) return false;
     if (this.phaseValue !== 'closed') return false;
     const coaster = this.physics.coaster;
     if (coaster === null) return false;
@@ -330,6 +343,7 @@ export class CoasterOperations implements CoasterOperationsContract {
   }
 
   canOpen(): boolean {
+    if (this.brokenDownValue) return false;
     if (this.phaseValue !== 'closed') return false;
     const coaster = this.physics.coaster;
     if (coaster === null) return false;
@@ -349,6 +363,7 @@ export class CoasterOperations implements CoasterOperationsContract {
   }
 
   close(): boolean {
+    if (this.brokenDownValue) return false;
     if (this.phaseValue === 'closed') return false;
     const activeRideId = this.openedRideIdValue ?? this.physics.coaster?.id ?? null;
     if (activeRideId !== null) {
@@ -358,6 +373,42 @@ export class CoasterOperations implements CoasterOperationsContract {
     this.stallRecoverySeconds = 0;
     this.physics.reset();
     this.phaseValue = 'closed';
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 6 — breakdown mode (safe release / auto-resume)
+  // ---------------------------------------------------------------------------
+
+  setBroken(broken: boolean): boolean {
+    if (typeof broken !== 'boolean') return false;
+    if (broken) {
+      if (this.brokenDownValue) return false;
+      const coaster = this.physics.coaster;
+      if (coaster === null) return false;
+      const rideId = coaster.id;
+      this.resumeOpenValue = this.phaseValue === 'open' || this.phaseValue === 'stalled';
+      this.releaseBoundGuestsForRide(rideId, true);
+      this.clearQueueAndBatches();
+      this.stallRecoverySeconds = 0;
+      this.physics.reset();
+      this.phaseValue = 'closed';
+      this.brokenDownValue = true;
+      this.brokenRideIdValue = rideId;
+      return true;
+    }
+
+    if (!this.brokenDownValue) return false;
+    const shouldResume = this.resumeOpenValue;
+    this.brokenDownValue = false;
+    this.resumeOpenValue = false;
+    this.brokenRideIdValue = null;
+    if (shouldResume) {
+      // Train stays idle at station; no openEventId bump / confetti.
+      this.phaseValue = 'open';
+    } else {
+      this.phaseValue = 'closed';
+    }
     return true;
   }
 
@@ -379,6 +430,9 @@ export class CoasterOperations implements CoasterOperationsContract {
     this.statLastRideRiders = 0;
     this.statLastRideDurationSeconds = 0;
     this.statLastRideStats = null;
+    this.brokenDownValue = false;
+    this.resumeOpenValue = false;
+    this.brokenRideIdValue = null;
   }
 
   // ---------------------------------------------------------------------------
@@ -387,6 +441,19 @@ export class CoasterOperations implements CoasterOperationsContract {
 
   tick(dt: number): void {
     if (typeof dt !== 'number' || !Number.isFinite(dt) || dt <= 0) return;
+
+    // Milestone 6: while broken, perform no operations; clear flags on
+    // coaster identity change/null.
+    if (this.brokenDownValue) {
+      const coaster = this.physics.coaster;
+      if (coaster === null || coaster.id !== this.brokenRideIdValue) {
+        this.brokenDownValue = false;
+        this.resumeOpenValue = false;
+        this.brokenRideIdValue = null;
+        this.phaseValue = 'closed';
+      }
+      return;
+    }
 
     // 1. Sync coaster identity: a null or changed coaster forces a close.
     if (this.phaseValue !== 'closed') {

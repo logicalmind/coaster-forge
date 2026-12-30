@@ -13,8 +13,10 @@
   </head>
   <body>
     <div id="app">
-      <!-- Frosted top bar: Cash / Guests stats + Pause / 1× / 3× speed buttons.
-           Populated by src/ui/HudOverlay.ts. -->
+      <!-- Frosted top bar: Cash / Guests / Park Rating (0–999, plain text,
+           never a live region) stats + Pause / 1× / 3× speed buttons + the M6
+           Staff & Guest Thoughts disclosure toggle (aria-controls
+           "staff-drawer"). Populated by src/ui/HudOverlay.ts. -->
       <header id="hud-top" class="hud hud--top"></header>
 
       <!-- WebGL diorama canvas is mounted here by SceneManager (src/render/). -->
@@ -39,6 +41,14 @@
            src/ui/RideInspector.ts. The wrapper keeps the pointer passthrough;
            only the card and collapsed pill accept input. -->
       <aside id="inspector-root" class="hud hud--inspector"></aside>
+
+      <!-- M6 T6.3: Staff & Guest Thoughts drawer — a non-modal frosted-glass
+           disclosure panel opened by the top-bar #staff-toggle button. Hire /
+           fire staff, the live roster with behavioural states, aggregate
+           staff stats and the newest-first guest-thought summary. Built by
+           src/ui/StaffPanel.ts; the wrapper keeps the pointer passthrough,
+           only the drawer panel accepts input. -->
+      <div id="staff-root" class="hud hud--staff"></div>
 
       <!-- Polite live region for discrete announcements (tool/speed changes,
            rejected edits). Never written every frame. -->

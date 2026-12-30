@@ -1,10 +1,13 @@
 /**
  * CoasterForge — Frosted-glass HUD overlay (Lane 3, T1.3; M2 build tools T2.3;
  * M3 coaster builder dock T3.3; M4 ride operations T4.3; M5 park expansion
- * T5.3).
+ * T5.3; M6 park rating badge & staff drawer toggle T6.3).
  *
  * Builds and maintains the glass panels declared in `index.html`:
- *   • top bar  — Cash / Guests stat chips + Pause / 1× / 3× speed buttons
+ *   • top bar  — Cash / Guests / Park Rating (0–999) stat chips + Pause / 1× /
+ *                3× speed buttons + the Staff & Guest Thoughts drawer toggle
+ *                (native disclosure button with `aria-expanded` / `aria-controls`;
+ *                the drawer itself is owned by `src/ui/StaffPanel.ts`)
  *   • dock     — categorized build tools over the closed M5 tool union:
  *                Terrain (Inspect / Raise / Lower), Park builds (Path $15 +
  *                Burger / Drinks / Restroom $300), Flat rides (ferris wheel /
@@ -101,6 +104,14 @@ export interface HudCoasterState
    * rewords the closed-circuit guidance accordingly.
    */
   readonly rideOpen: boolean;
+  /**
+   * M6 T6.3: live park rating in [0, 999] (integer), sourced from
+   * `StaffManager.parkRating` (the app loop always populates it from T6.3 on).
+   * Rendered as a change-cached stat chip; never announced per frame.
+   */
+  readonly parkRating: number;
+  /** M6 T6.3: true while the Staff & Guest Thoughts drawer is open. */
+  readonly staffPanelOpen: boolean;
 }
 
 /** User-intent callbacks routed back to the app (main.ts owns selection). */
@@ -113,6 +124,8 @@ export interface HudHandlers {
   onCoasterModeToggled(active: boolean): void;
   /** M3/M5: select a track piece kind in the closed-union palette. */
   onPieceSelected(piece: TrackPieceKind): void;
+  /** M6 T6.3: toggle the Staff & Guest Thoughts drawer. */
+  onStaffPanelToggled(open: boolean): void;
   /** M3: undo the most recently placed track piece. */
   onUndoRequested(): void;
   /** M3: clear the whole coaster chain. */
@@ -261,6 +274,10 @@ const ICONS = {
   coin: '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v10M15 9.5c-.7-1-1.8-1.5-3-1.5-1.7 0-3 .9-3 2.25S10.3 12.5 12 12.5s3 .9 3 2.25-1.3 2.25-3 2.25c-1.2 0-2.3-.5-3-1.5"/></svg>',
   guests:
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M3.5 19c.8-3 3-4.5 5.5-4.5s4.7 1.5 5.5 4.5"/><circle cx="17" cy="9" r="2.5"/><path d="M15.5 14.6c2 .3 3.6 1.6 4.3 4.4"/></svg>',
+  star:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 2.7 5.6 6.1.8-4.5 4.3 1.1 6.1-5.4-2.9-5.4 2.9 1.1-6.1L3.2 9.4l6.1-.8z"/></svg>',
+  staff:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="7.5" r="3.5"/><path d="M2.5 20c.8-3.4 3.3-5 6.5-5 1.6 0 3 .4 4.2 1.2"/><path d="M17.5 13.5v-2M15.9 14.4l-1.4-1.4M19.1 14.4l1.4-1.4"/><circle cx="17.5" cy="17" r="3.5"/><path d="m20 19.5 1.6 1.6"/></svg>',
   inspect:
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/></svg>',
   raise:
@@ -338,6 +355,10 @@ export class HudOverlay {
 
   private readonly cashValue: HTMLElement;
   private readonly guestsValue: HTMLElement;
+  /** M6 T6.3: park rating chip value node (change-cached by `update()`). */
+  private readonly ratingValue: HTMLElement;
+  /** M6 T6.3: Staff & Guest Thoughts disclosure toggle (drawer in StaffPanel). */
+  private readonly staffToggleButton: HTMLButtonElement;
   private readonly rotationValue: HTMLElement;
   private readonly speedButtons: ReadonlyMap<SimSpeed, HTMLButtonElement>;
   private readonly toolButtons: ReadonlyMap<
@@ -363,6 +384,12 @@ export class HudOverlay {
   /** Rendered-value cache: DOM writes happen only on change. */
   private lastCash: number | null = null;
   private lastGuests: number | null = null;
+  /** M6 T6.3: cached park rating (integer 0–999). */
+  private lastRating: number | null = null;
+  /** M6 T6.3: cached staff drawer open state (for discrete announcements). */
+  private lastStaffPanelOpen: boolean | null = null;
+  /** M6 T6.3: mirror of the current drawer open state (toggle click source). */
+  private staffPanelOpen = false;
   private lastTool: ExpansionBuildToolMode | null = null;
   private lastSpeed: SimSpeed | null = null;
   private lastRotation: BuildRotation | null = null;
@@ -382,6 +409,8 @@ export class HudOverlay {
     const top = this.buildTopBar(mount.top);
     this.cashValue = top.cashValue;
     this.guestsValue = top.guestsValue;
+    this.ratingValue = top.ratingValue;
+    this.staffToggleButton = top.staffToggleButton;
     this.speedButtons = top.speedButtons;
 
     const dock = this.buildToolDock(mount.bottom);
@@ -408,6 +437,8 @@ export class HudOverlay {
   ): {
     cashValue: HTMLElement;
     guestsValue: HTMLElement;
+    ratingValue: HTMLElement;
+    staffToggleButton: HTMLButtonElement;
     speedButtons: Map<SimSpeed, HTMLButtonElement>;
   } {
     const bar = document.createElement('div');
@@ -428,6 +459,15 @@ export class HudOverlay {
       'Guests',
       '0',
       'hud-guests-label',
+    );
+    // M6 T6.3: park rating badge — plain visible text (0–999), change-cached
+    // by `update()`; never a live region.
+    const ratingValue = this.makeStatChip(
+      bar,
+      ICONS.star,
+      'Rating',
+      '—',
+      'hud-rating-label',
     );
 
     const group = document.createElement('div');
@@ -455,8 +495,30 @@ export class HudOverlay {
     }
 
     bar.append(this.makeSeparator(), group);
+
+    // M6 T6.3: Staff & Guest Thoughts disclosure toggle. The drawer panel
+    // itself is mounted at #staff-root by `StaffPanel`; this native button
+    // exposes `aria-expanded` + `aria-controls` and is synced from
+    // `HudCoasterState.staffPanelOpen` in `update()`.
+    const staffToggle = document.createElement('button');
+    staffToggle.type = 'button';
+    staffToggle.id = 'staff-toggle';
+    staffToggle.className = 'hud-staff-toggle';
+    staffToggle.setAttribute('aria-expanded', 'false');
+    staffToggle.setAttribute('aria-controls', 'staff-drawer');
+    staffToggle.title =
+      'Staff & guest thoughts — hire/fire staff and read recent guest thoughts';
+    staffToggle.innerHTML =
+      ICONS.staff + '<span class="btn-label">Staff &amp; thoughts</span>';
+    staffToggle.addEventListener(
+      'click',
+      () => this.handlers.onStaffPanelToggled(!this.staffPanelOpen),
+      listenerOptions,
+    );
+    bar.append(this.makeSeparator(), staffToggle);
+
     top.replaceChildren(bar);
-    return { cashValue, guestsValue, speedButtons: buttons };
+    return { cashValue, guestsValue, ratingValue, staffToggleButton: staffToggle, speedButtons: buttons };
   }
 
   /** Appends one icon + label + value stat chip to `bar` and returns the value node. */
@@ -792,6 +854,10 @@ export class HudOverlay {
       this.lastGuests = state.guests;
       this.guestsValue.textContent = String(state.guests);
     }
+    if (state.parkRating !== this.lastRating) {
+      this.lastRating = state.parkRating;
+      this.ratingValue.textContent = String(state.parkRating);
+    }
     for (const [speed, button] of this.speedButtons) {
       const pressed = state.simSpeed === speed;
       const current = button.getAttribute('aria-pressed');
@@ -892,6 +958,24 @@ export class HudOverlay {
       }
     }
 
+    // M6 T6.3: staff drawer disclosure state + one discrete announcement per
+    // open/close transition (never per-frame).
+    if (state.staffPanelOpen !== this.lastStaffPanelOpen) {
+      this.staffPanelOpen = state.staffPanelOpen;
+      this.staffToggleButton.setAttribute(
+        'aria-expanded',
+        String(state.staffPanelOpen),
+      );
+      if (this.primed && this.lastStaffPanelOpen !== null) {
+        this.announce(
+          state.staffPanelOpen
+            ? 'Staff & guest thoughts panel open.'
+            : 'Staff & guest thoughts panel closed.',
+        );
+      }
+    }
+    this.lastStaffPanelOpen = state.staffPanelOpen;
+
     // --- Discrete announcements (at most one per frame; tool wins over the
     //     coaster-mode side effect of selecting another tool) ---------------
     if (this.primed) {
@@ -930,6 +1014,12 @@ export class HudOverlay {
   /** Push a discrete message to the polite live region (never per-frame). */
   announce(message: string): void {
     this.mount.status.textContent = message;
+  }
+
+  /** M6 T6.3: focus the staff toggle — used as the focus fallback when the
+   * staff drawer closes while one of its controls has focus. */
+  focusStaffToggle(): void {
+    this.staffToggleButton.focus();
   }
 
   /** Remove all listeners and built DOM (used on teardown / hot reload). */

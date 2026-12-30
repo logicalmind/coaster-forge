@@ -600,6 +600,233 @@ body {
   color: var(--accent);
 }
 
+/* --- M6 breakdown banner (T6.3) --------------------------------------------
+   Truthful repair status for the ride currently displayed in the inspector.
+   Hidden while the ride is operational; warm/amber tints carry the broken vs
+   repairing states. Visible text only — never a live region. */
+
+.ride-breakdown {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid rgba(253, 164, 175, 0.35);
+  border-radius: 8px;
+  background: rgba(253, 164, 175, 0.1);
+  color: #fecdd3;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ride-breakdown[hidden] {
+  display: none;
+}
+
+.ride-breakdown[data-state='repairing'] {
+  border-color: rgba(252, 211, 77, 0.35);
+  background: rgba(252, 211, 77, 0.1);
+  color: #fcd34d;
+}
+
+/* --- M6 staff disclosure toggle (T6.3) -------------------------------------
+   The top-bar button that opens/closes the Staff & Guest Thoughts drawer;
+   its `aria-expanded` state is synced by HudOverlay.update(). */
+
+.hud-staff-toggle[aria-expanded='true'] {
+  background: rgba(56, 189, 248, 0.18);
+  color: var(--accent);
+}
+
+.hud-staff-toggle[aria-expanded='true'] .icon {
+  color: var(--accent);
+}
+
+/* --- M6 Staff & Guest Thoughts drawer (T6.3) -------------------------------
+   Non-modal frosted-glass disclosure panel under the top bar (left side, so
+   it never fights the right-side inspector). The wrapper keeps the `.hud`
+   pointer passthrough; only `.staff-drawer` re-enables input. Scrolls
+   internally when the viewport is short. */
+
+.hud--staff {
+  top: 64px;
+  left: 0;
+  right: auto;
+  bottom: auto;
+  z-index: 12;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.staff-drawer {
+  pointer-events: auto;
+  flex-direction: column;
+  align-items: stretch;
+  flex-wrap: nowrap;
+  gap: 10px;
+  width: 320px;
+  max-width: calc(100vw - 24px);
+  max-height: min(560px, calc(100vh - 236px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 14px;
+}
+
+/* `hidden` must win over the .hud-bar flex display rule. */
+.staff-drawer[hidden] {
+  display: none;
+}
+
+.staff-drawer-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.staff-drawer-head h2 {
+  margin: 0;
+  flex: 1;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.staff-summary {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.staff-hire {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.staff-hire button {
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+.staff-drawer h3 {
+  margin: 0 0 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.staff-empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.staff-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.staff-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.staff-row:last-child {
+  border-bottom: none;
+}
+
+.staff-row-label {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.staff-row-label strong {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.staff-row-state {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.staff-row-wage {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.staff-row button {
+  flex: none;
+  padding: 8px 10px;
+}
+
+.staff-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.staff-thoughts {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.staff-thought {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px 8px;
+  border-left: 3px solid rgba(148, 163, 184, 0.4);
+  border-radius: 0 6px 6px 0;
+  background: rgba(148, 163, 184, 0.07);
+}
+
+.staff-thought[data-sentiment='positive'] {
+  border-left-color: var(--accent);
+}
+
+.staff-thought[data-sentiment='negative'] {
+  border-left-color: #fda4af;
+}
+
+.staff-thought-text {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.staff-thought[data-sentiment='positive'] .staff-thought-text {
+  color: #bae6fd;
+}
+
+.staff-thought[data-sentiment='negative'] .staff-thought-text {
+  color: #fecdd3;
+}
+
+.staff-thought-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 /* --- Accessibility helpers ------------------------------------------------ */
 
 .visually-hidden {
@@ -661,6 +888,14 @@ body {
     top: 56px;
   }
   .ride-inspector-card {
+    width: min(300px, calc(100vw - 16px));
+    max-height: min(420px, calc(100vh - 260px));
+  }
+  /* M6: the staff drawer tucks under the wrapped top bar on narrow screens. */
+  .hud--staff {
+    top: 56px;
+  }
+  .staff-drawer {
     width: min(300px, calc(100vw - 16px));
     max-height: min(420px, calc(100vh - 260px));
   }

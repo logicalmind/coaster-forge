@@ -7,6 +7,7 @@
  *   new SceneManager(container, map, guests?, coasterView?: CoasterRenderView)
  *   new SceneManager(container, map, guests?, coasterView?, operations?: RideParticleView)
  *   new SceneManager(container, map, guests?, coasterView?, operations?, flatRides?: FlatRideView)
+ *   new SceneManager(container, map, guests?, coasterView?, operations?, flatRides?, staff?: ParkManagementView)
  *   readonly canvas: HTMLCanvasElement
  *   camera: DioramaCamera
  *   update(dt: number): void   // revision sync + resize + draw
@@ -38,10 +39,16 @@
  *    drop tower + entrance/exit booths); when the map structurally implements
  *    the `SceneryView` surface, `SceneryRenderer` keeps trees, fountains,
  *    benches and lamps in sync with `map.revision`.
+ *  - Milestone 6 staff & breakdowns: an optional read-only
+ *    `ParkManagementView` (implemented by StaffManager) drives the animated
+ *    `StaffRenderer` (blue handymen with sweeping brooms, red mechanics with
+ *    ratcheting wrenches), the subtle `ParkPropsMesh` litter decals, and the
+ *    bounded dark-smoke/spark `ParticleSystem` bursts at every active
+ *    `BreakdownStatus.position` (both failure kinds, both effects).
  *  - Accessibility: `prefers-reduced-motion: reduce` disables particle
- *    emission, guest bob/waddle animation, the water shimmer and the flat-
- *    ride idle sway / fountain jet pulse (cycle-driven rig motion still
- *    follows the simulation timers).
+ *    emission, guest bob/waddle animation, staff sweep/ratchet animation,
+ *    the water shimmer and the flat-ride idle sway / fountain jet pulse
+ *    (cycle-driven rig motion still follows the simulation timers).
  *
  * The renderer only READS WorldMap/ParkMap/GuestView state; input handling
  * lives in Lane 3.
@@ -51,6 +58,7 @@ import * as THREE from 'three';
 import type {
   FlatRideView,
   GuestView,
+  ParkManagementView,
   ParkMap as ParkMapContract,
   RideParticleView,
   SceneryView,
@@ -68,6 +76,7 @@ import { ParticleSystem } from './ParticleSystem.ts';
 import type { SteamEmitter } from './ParticleSystem.ts';
 import { RideBoothsMesh } from './meshes/RideBoothsMesh.ts';
 import { SceneryRenderer } from './meshes/SceneryRenderer.ts';
+import { StaffRenderer } from './meshes/StaffRenderer.ts';
 import { TerrainMesh } from './meshes/TerrainMesh.ts';
 
 /** Warm sky used for both the clear color and the exponential fog. */
@@ -148,6 +157,12 @@ export class SceneManager {
   /** Read-only flat-ride view supplied by Lane 3 (M5; never mutated). */
   private readonly flatRides: FlatRideView | null;
   private readonly flatRideRenderer: FlatRideRenderer | null;
+  /**
+   * Read-only M6 management view supplied by Lane 3 (staff/litter/breakdown
+   * data; never mutated here). Structurally the concrete StaffManager.
+   */
+  private readonly management: ParkManagementView | null;
+  private readonly staffRenderer: StaffRenderer | null;
   /** Scenery surface of `map` (non-null iff it implements SceneryView). */
   private readonly sceneryView: SceneryView | null;
   private readonly sceneryRenderer: SceneryRenderer | null;
@@ -193,6 +208,16 @@ export class SceneManager {
     operations?: RideParticleView,
     flatRides?: FlatRideView,
   );
+  /** M6 surface: adds the optional read-only staff/litter/breakdown view. */
+  constructor(
+    container: HTMLElement,
+    map: ParkMapContract,
+    guests?: GuestView,
+    coasterView?: CoasterRenderView,
+    operations?: RideParticleView,
+    flatRides?: FlatRideView,
+    staff?: ParkManagementView,
+  );
   constructor(
     container: HTMLElement,
     map: WorldMapContract,
@@ -200,6 +225,7 @@ export class SceneManager {
     coasterView?: CoasterRenderView,
     operations?: RideParticleView,
     flatRides?: FlatRideView,
+    staff?: ParkManagementView,
   ) {
     this.container = container;
     this.map = map;
@@ -208,6 +234,7 @@ export class SceneManager {
     this.coasterView = coasterView ?? null;
     this.operations = operations ?? null;
     this.flatRides = flatRides ?? null;
+    this.management = staff ?? null;
     this.sceneryView = asSceneryView(map);
     this.reducedMotion = prefersReducedMotion();
 
@@ -266,8 +293,14 @@ export class SceneManager {
       : null;
     if (this.sceneryRenderer) this.scene.add(this.sceneryRenderer.group);
 
+    // Milestone 6 staff figures (optional; earlier milestone loops unaffected).
+    this.staffRenderer = this.management
+      ? new StaffRenderer(undefined, this.reducedMotion)
+      : null;
+    if (this.staffRenderer) this.scene.add(this.staffRenderer.group);
+
     this.particles =
-      this.operations || this.parkMap
+      this.operations || this.parkMap || this.management
         ? new ParticleSystem({ reducedMotion: this.reducedMotion })
         : null;
     if (this.particles) {
@@ -321,6 +354,17 @@ export class SceneManager {
     if (this.sceneryRenderer && this.sceneryView) {
       this.sceneryRenderer.refresh(this.sceneryView, this.map, dt);
     }
+    // M6: staff figures, subtle litter decals and bounded breakdown smoke/
+    // sparks (all strictly read off the shared ParkManagementView).
+    if (this.staffRenderer && this.management) {
+      this.staffRenderer.refresh(this.management, dt);
+    }
+    if (this.props && this.parkMap && this.management) {
+      this.props.refreshLitter(this.parkMap, this.management);
+    }
+    if (this.particles && this.management) {
+      this.particles.pollBreakdowns(this.management, dt);
+    }
     if (this.particles) this.particles.step(dt);
     this.terrain.animate(dt, this.reducedMotion);
     this.camera.update(dt);
@@ -367,6 +411,7 @@ export class SceneManager {
     if (this.rideBooths) this.rideBooths.dispose();
     if (this.flatRideRenderer) this.flatRideRenderer.dispose();
     if (this.sceneryRenderer) this.sceneryRenderer.dispose();
+    if (this.staffRenderer) this.staffRenderer.dispose();
     if (this.particles) this.particles.dispose();
     // Release the sun's 2048² shadow render target explicitly (Claude review
     // note): scene.clear() drops the light but not its GPU-side shadow map.

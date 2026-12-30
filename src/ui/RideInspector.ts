@@ -1,6 +1,7 @@
 /**
  * CoasterForge — floating non-modal frosted-glass Ride Inspector (Lane 3,
- * T4.3; M4 ride operations; T5.3 flat-ride inspection & pricing).
+ * T4.3; M4 ride operations; T5.3 flat-ride inspection & pricing; T6.3 M6
+ * breakdown banner).
  *
  * A floating glass card over the diorama showing the live ride lifecycle
  * consumed from the locked `RideInspectorView` contract (implemented by
@@ -18,6 +19,14 @@
  * form submit, never overwritten while the user is typing, with recovery
  * guidance for invalid values). With no flat ride selected the card renders
  * exactly the original coaster view.
+ *
+ * T6.3 adds the truthful breakdown banner: when the ride currently displayed
+ * has an active `BreakdownStatus` (from `StaffManager.getBreakdownStatus`), a
+ * change-cached banner explains the failure kind, the repair state, the
+ * assigned mechanic (or the honest "no mechanic dispatched" / "no mechanics
+ * employed" guidance with the failsafe countdown) and the remaining repair /
+ * auto-recovery seconds. Broken rides keep their existing honest phases
+ * (coaster `'closed'`, flat `'idle'`) — the banner carries the M6 truth.
  *
  * Non-modal by design (Modern Web Guidance):
  *   • no focus trap, no `aria-modal`, no backdrop — the simulation keeps
@@ -42,6 +51,8 @@ import {
   FLAT_RIDE_TICKET_PRICE_MAX,
   FLAT_RIDE_TICKET_PRICE_MIN,
   type BuildRotation,
+  type BreakdownKind,
+  type BreakdownStatus,
   type FlatRideEntity,
   type FlatRidePhase,
   type FlatRideStats,
@@ -50,6 +61,12 @@ import {
   type RidePhase,
 } from '../core/types';
 import { FLAT_RIDE_LABELS } from './HudOverlay';
+
+/** Visible failure-kind names (also used by main.ts for announcements). */
+export const BREAKDOWN_KIND_LABELS: Readonly<Record<BreakdownKind, string>> = {
+  safety_cutout: 'safety cutout tripped',
+  restraints_stuck: 'restraints stuck',
+};
 
 /** Booth-placement workflow state owned by main.ts, rendered by the card. */
 export interface BoothPlacementView {
@@ -87,6 +104,14 @@ export interface RideInspectorSnapshot {
   readonly flatRide: FlatRideEntity | null;
   /** Aggregate flat-ride stats (live snapshot from FlatRideManager). */
   readonly flatRideStats: FlatRideStats;
+  /**
+   * T6.3: active breakdown status for the ride currently displayed (coaster
+   * or the selected flat ride), or null when operational. Rendered as the
+   * truthful breakdown banner; the card never fabricates repair state.
+   */
+  readonly breakdown: BreakdownStatus | null;
+  /** T6.3: employed mechanics, for honest "no mechanic" guidance text. */
+  readonly mechanicsEmployed: number;
 }
 
 /** User-intent callbacks routed back to the app (main.ts owns operations). */
@@ -162,6 +187,8 @@ export class RideInspector {
   private readonly hideButton: HTMLButtonElement;
   private readonly phaseBadge: HTMLElement;
   private readonly guidance: HTMLElement;
+  /** T6.3: truthful breakdown/mechanic banner (hidden while operational). */
+  private readonly breakdownBanner: HTMLElement;
 
   private readonly queueValue: HTMLElement;
   private readonly boardingValue: HTMLElement;
@@ -232,6 +259,8 @@ export class RideInspector {
   private lastStatsKey: string | null = null;
   private lastBoothKey: string | null = null;
   private lastButtonKey: string | null = null;
+  /** T6.3 breakdown banner cache. */
+  private lastBreakdownKey: string | null = null;
   // T5.3 flat-ride caches.
   private lastFlatMode: boolean | null = null;
   private lastFlatId: number | null = null;
@@ -297,6 +326,13 @@ export class RideInspector {
     this.guidance.dataset.state = 'info';
     this.guidance.textContent =
       'Build a closed coaster circuit to run it as a ride.';
+
+    // T6.3: truthful breakdown banner — only visible while the displayed ride
+    // has an active breakdown status (broken_down / repairing). Change-cached;
+    // never a live region (main.ts announces discrete events via #hud-status).
+    this.breakdownBanner = document.createElement('p');
+    this.breakdownBanner.className = 'ride-breakdown';
+    this.breakdownBanner.hidden = true;
 
     // --- Operations stats -----------------------------------------------------
     const ops = this.buildSection('Operations');
@@ -498,6 +534,7 @@ export class RideInspector {
     this.card.append(
       head,
       this.guidance,
+      this.breakdownBanner,
       this.flatSection,
       ops.section,
       ratings.section,
@@ -603,6 +640,7 @@ export class RideInspector {
       this.lastStatsKey = null;
       this.lastBoothKey = null;
       this.lastButtonKey = null;
+      this.lastBreakdownKey = null;
       this.setPriceFeedback('info', null);
       this.syncPriceInput();
     }
@@ -637,6 +675,23 @@ export class RideInspector {
         this.phaseBadge.textContent = stalled
           ? `Stalled · recovering ${view.stallRecoveryRemainingSeconds.toFixed(1)}s`
           : PHASE_LABELS[view.phase];
+      }
+    }
+
+    // --- T6.3: truthful breakdown banner ---------------------------------------
+    // Shown only while the displayed ride has an active breakdown status. The
+    // banner never claims a repair that the contract does not report.
+    const bd = state.breakdown;
+    if (bd === null) {
+      if (!this.breakdownBanner.hidden) this.breakdownBanner.hidden = true;
+      this.lastBreakdownKey = null;
+    } else {
+      const banner = this.buildBreakdownText(bd, state);
+      if (banner.key !== this.lastBreakdownKey) {
+        this.lastBreakdownKey = banner.key;
+        this.breakdownBanner.hidden = false;
+        this.breakdownBanner.dataset.state = banner.state;
+        this.breakdownBanner.textContent = banner.text;
       }
     }
 
@@ -933,6 +988,56 @@ export class RideInspector {
     this.priceFeedback.textContent =
       text ??
       `Whole dollars per rider, $${FLAT_RIDE_TICKET_PRICE_MIN}–$${FLAT_RIDE_TICKET_PRICE_MAX}.`;
+  }
+
+  // --- T6.3 breakdown banner helpers ------------------------------------------
+
+  /**
+   * Honest breakdown banner text for one active status: failure kind, repair
+   * state, assigned mechanic (or the truthful "none dispatched" / "none
+   * employed" guidance) and remaining repair / failsafe seconds.
+   */
+  private buildBreakdownText(
+    bd: BreakdownStatus,
+    state: RideInspectorSnapshot,
+  ): { key: string; text: string; state: 'broken' | 'repairing' } {
+    const kindLabel = BREAKDOWN_KIND_LABELS[bd.kind];
+    const rideName =
+      bd.rideKind === 'coaster'
+        ? `Coaster #${bd.rideId}`
+        : state.flatRide !== null && state.flatRide.id === bd.rideId
+          ? `${FLAT_RIDE_LABELS[state.flatRide.type]} #${bd.rideId}`
+          : `Flat ride #${bd.rideId}`;
+    const repairSeconds = Math.ceil(bd.repairRemainingSeconds);
+    const failsafeSeconds = Math.ceil(bd.autoRecoverRemainingSeconds);
+    if (bd.state === 'repairing') {
+      const mechanic =
+        bd.mechanicId !== null ? `mechanic #${bd.mechanicId}` : 'a mechanic';
+      return {
+        key: `repairing|${bd.rideKind}|${bd.rideId}|${bd.kind}|${bd.mechanicId ?? ''}|${repairSeconds}`,
+        text: `${rideName} repairing — ${kindLabel}: ${mechanic} is on site; about ${repairSeconds}s left.`,
+        state: 'repairing',
+      };
+    }
+    if (bd.mechanicId !== null) {
+      return {
+        key: `dispatched|${bd.rideKind}|${bd.rideId}|${bd.kind}|${bd.mechanicId}`,
+        text: `${rideName} broken down — ${kindLabel}: mechanic #${bd.mechanicId} dispatched and walking to the repair tile.`,
+        state: 'broken',
+      };
+    }
+    if (state.mechanicsEmployed > 0) {
+      return {
+        key: `waiting|${bd.rideKind}|${bd.rideId}|${bd.kind}|${state.mechanicsEmployed}`,
+        text: `${rideName} broken down — ${kindLabel}: no mechanic reachable yet; ${state.mechanicsEmployed} employed, dispatch pending.`,
+        state: 'broken',
+      };
+    }
+    return {
+      key: `nofix|${bd.rideKind}|${bd.rideId}|${bd.kind}|${failsafeSeconds}`,
+      text: `${rideName} broken down — ${kindLabel}: no mechanics employed. Hire one in Staff & thoughts, or wait for the failsafe auto-recovery (~${failsafeSeconds}s).`,
+      state: 'broken',
+    };
   }
 
   /**

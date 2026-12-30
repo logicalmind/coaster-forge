@@ -26,12 +26,12 @@ import {
   FLAT_RIDE_TICKET_PRICE_MIN,
   FLAT_RIDE_TYPES,
   RIDE_MAX_RIDES_PER_GUEST,
+  type BreakdownFlatRideManager,
   type BuildRotation,
   type EconomyManager as EconomyManagerContract,
   type FlatRideEntity,
   type FlatRideFacilityPosition,
   type FlatRideGuestManager,
-  type FlatRideManager as FlatRideManagerContract,
   type FlatRidePhase,
   type FlatRideRatings,
   type FlatRideStats,
@@ -105,6 +105,7 @@ interface RideRecord {
   readonly ridingIds: number[];
   nextBatchId: number;
   boostRevision: number;
+  broken: boolean;
   view: FlatRideEntity;
 }
 
@@ -165,7 +166,7 @@ function createRideView(record: RideRecord): FlatRideEntity {
  * Deterministic flat-ride manager implementing `FlatRideManager`.
  * Construct with `new FlatRideManager(map, economy)`.
  */
-export class FlatRideManager implements FlatRideManagerContract {
+export class FlatRideManager implements BreakdownFlatRideManager {
   private readonly map: ParkExpansionMap;
   private readonly economy: EconomyManagerContract;
 
@@ -421,6 +422,7 @@ export class FlatRideManager implements FlatRideManagerContract {
       ridingIds: [],
       nextBatchId: 1,
       boostRevision: this.map.revision,
+      broken: false,
       view: undefined as unknown as FlatRideEntity,
     };
     record.view = createRideView(record);
@@ -446,6 +448,33 @@ export class FlatRideManager implements FlatRideManagerContract {
     return true;
   }
 
+  // ---------------------------------------------------------------------------
+  // Milestone 6 — breakdown flag
+  // ---------------------------------------------------------------------------
+
+  /** True iff the flat ride id exists and is currently marked broken. */
+  isBroken(rideId: number): boolean {
+    if (!Number.isInteger(rideId)) return false;
+    return this.rideById.get(rideId)?.broken ?? false;
+  }
+
+  /** Sets/clears the broken flag with the locked M6 release/idle semantics. */
+  setBroken(rideId: number, broken: boolean): boolean {
+    if (!Number.isInteger(rideId) || typeof broken !== 'boolean') return false;
+    const record = this.rideById.get(rideId);
+    if (record === undefined) return false;
+    if (broken) {
+      if (record.broken) return false;
+      this.releaseBoundGuests(record, true);
+      this.clearRecordQueues(record);
+      record.broken = true;
+      return true;
+    }
+    if (!record.broken) return false;
+    record.broken = false;
+    return true;
+  }
+
   setTicketPrice(id: number, price: number): boolean {
     if (!Number.isInteger(id)) return false;
     if (!Number.isInteger(price)) return false;
@@ -464,6 +493,7 @@ export class FlatRideManager implements FlatRideManagerContract {
     if (typeof dt !== 'number' || !Number.isFinite(dt) || dt <= 0) return;
 
     for (const record of this.rides) {
+      if (record.broken) continue;
       this.advancePhase(record, dt);
       this.enqueueArrived(record);
       this.startBoardingIfIdle(record);

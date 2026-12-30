@@ -1,7 +1,7 @@
 /**
  * CoasterForge — application entry point (Lane 3, T1.3; M2 build tools T2.3;
  * M3 coaster builder wiring T3.3; M4 ride operations wiring T4.3; M5 park
- * expansion wiring T5.3).
+ * expansion wiring T5.3; M6 staff & park management wiring T6.3).
  *
  * Wires the lanes together:
  *   • `WorldMap` (src/core/grid)              — terrain + path/stall/track/scenery truth (Lane 1, T5.1)
@@ -12,28 +12,34 @@
  *     queue/boarding/riding, booth pairs, open/close (Lane 1)
  *   • `FlatRideManager` (src/core/rides)      — M5 flat-ride placement, queues,
  *     boarding, cycles and revenue (Lane 1, T5.1)
+ *   • `StaffManager` (src/core/staff)         — M6 staff AI, wages, ride
+ *     breakdowns/dispatch/repairs, handyman litter patrol and the cached
+ *     0–999 park rating (Lane 1, T6.1)
  *   • `SceneManager` (src/render)             — WebGL diorama + camera + coaster
- *     + flat-ride/scenery views (Lane 2)
- *   • `HudOverlay` + `RideInspector` (src/ui) — frosted-glass HUD + floating ride card (Lane 3)
+ *     + flat-ride/scenery/staff views (Lane 2)
+ *   • `HudOverlay` + `RideInspector` + `StaffPanel` (src/ui) — frosted-glass
+ *     HUD (rating badge + staff toggle), floating ride card (breakdown
+ *     banner) and the Staff & Guest Thoughts drawer (Lane 3)
  *
  * Responsibilities owned here:
  *   • fixed-step simulation clock (sim time advances in PHYSICS_DT = 0.016 s
  *     steps scaled by the selected speed; `GuestManager.tick`,
- *     `FlatRideManager.tick`, `CoasterOperations.tick` AND
- *     `CoasterPhysics.tick` each run once per fixed step — guests →
- *     flatRides → operations → physics — with that constant; rendering uses
- *     the real frame delta);
+ *     `FlatRideManager.tick`, `CoasterOperations.tick`, `StaffManager.tick`
+ *     AND `CoasterPhysics.tick` each run once per fixed step — guests →
+ *     flatRides → operations → staff → physics (the locked M6 order) — with
+ *     that constant; rendering uses the real frame delta);
  *   • input routing: WASD / right-drag pan, Q/E camera rotate, R build /
  *     booth rotation, wheel zoom, Ctrl+Z undo (gated to coaster mode), Esc
- *     cancels booth placement, flat-ride selection or exits coaster mode, and
- *     pointer tile picking (plus hover ghost previews) that dispatches the
- *     active HUD tool — the Inspect tool also picks flat rides by tile for
- *     inspection/pricing;
+ *     cancels booth placement, the staff drawer, flat-ride selection or exits
+ *     coaster mode, and pointer tile picking (plus hover ghost previews) that
+ *     dispatches the active HUD tool — the Inspect tool also picks flat rides
+ *     by tile for inspection/pricing;
  *   • economy rules: check `EconomyManager.canAfford(cost)` BEFORE an edit or
  *     placement, then charge exactly the contract cost (`TERRAIN_EDIT_COST`,
  *     `BUILD_TOOL_COSTS`, `FLAT_RIDE_BUILD_COSTS`, `SCENERY_BUILD_COSTS`)
  *     only after the map/manager reports success (M3 building and test runs
- *     are free — no money moves; M4 booths are free too);
+ *     are free — no money moves; M4 booths are free too; M6 hiring is free —
+ *     `StaffManager` charges monthly wages on its own);
  *   • coaster wiring: builder placement → closure detection →
  *     `physics.setCoaster(coaster)` (auto-dispatches the free test train) →
  *     `physics.tick(PHYSICS_DT)` per fixed step; undo/clear release the
@@ -52,6 +58,16 @@
  *     the categorized dock with the same affordability-then-charge rule;
  *     selecting a flat ride with Inspect opens its inspector card (tile
  *     pricing, ratings, totals, remove).
+ *   • staff & park management (M6/T6.3): `staff` is constructed with the
+ *     locked `new StaffManager(park, economy, { seed: 11 })` contract, bound
+ *     one-way with `bindGuests(guests)` and `bindRides(operations, flatRides)`
+ *     before the first tick, and ticked in the locked M6 slot (between
+ *     `operations.tick` and `physics.tick`). Its read-only `ParkManagementView`
+ *     drives the HUD rating badge (plain text, never a live region), the
+ *     Staff & Guest Thoughts drawer (hire/fire + roster + guest thoughts),
+ *     the inspector breakdown banner and Lane 2's staff/litter/breakdown
+ *     effects (7th `SceneManager` argument). Discrete breakdown lifecycle
+ *     events are announced once each through the polite live region.
  */
 
 import { WorldMap } from './core/grid/WorldMap';
@@ -61,6 +77,7 @@ import { CoasterBuilder } from './core/coaster/CoasterBuilder';
 import { CoasterOperations } from './core/coaster/CoasterOperations';
 import { CoasterPhysics } from './core/coaster/CoasterPhysics';
 import { FlatRideManager } from './core/rides/FlatRideManager';
+import { StaffManager } from './core/staff/StaffManager';
 import { SceneManager } from './render/SceneManager';
 import {
   BUILD_ROTATIONS,
@@ -68,6 +85,8 @@ import {
   FLAT_RIDE_BUILD_COSTS,
   PHYSICS_DT,
   SCENERY_BUILD_COSTS,
+  STAFF_MAX_COUNT,
+  STAFF_WAGES,
   TERRAIN_EDIT_COST,
 } from './core/types';
 import type {
@@ -77,6 +96,7 @@ import type {
   FlatRideType,
   GridPos,
   ParkExpansionMap,
+  RideKind,
   RidePhase,
   SceneryType,
   SimSpeed,
@@ -96,7 +116,8 @@ import {
   SCENERY_LABELS,
 } from './ui/HudOverlay';
 import type { HudCoasterState } from './ui/HudOverlay';
-import { RideInspector } from './ui/RideInspector';
+import { RideInspector, BREAKDOWN_KIND_LABELS } from './ui/RideInspector';
+import { StaffPanel, STAFF_TYPE_LABELS } from './ui/StaffPanel';
 
 /**
  * Fixed simulation clock step (docs/SPEC.md §3): 0.016 s, shared by the guest
@@ -139,6 +160,8 @@ interface SelectionState {
   coasterPiece: TrackPieceKind;
   /** M5: flat ride selected by tile (Inspect tool), or null. */
   selectedFlatRideId: number | null;
+  /** M6 T6.3: Staff & Guest Thoughts drawer open state. */
+  staffPanelOpen: boolean;
 }
 
 /**
@@ -163,6 +186,7 @@ function bootstrap(): void {
   const bottomMount = requireElement<HTMLElement>('#hud-bottom');
   const statusMount = requireElement<HTMLElement>('#hud-status');
   const inspectorMount = requireElement<HTMLElement>('#inspector-root');
+  const staffMount = requireElement<HTMLElement>('#staff-root');
 
   // --- Lanes 1 & 2: simulation truth + renderer -----------------------------
   const world = new WorldMap();
@@ -191,6 +215,16 @@ function bootstrap(): void {
   const flatRides = new FlatRideManager(park, economy);
   flatRides.bindGuests(guests);
 
+  // --- M6: staff AI + breakdowns + park rating (T6.3 wiring) ------------------
+  // Locked contract: `new StaffManager(park, economy, { seed: 11 })` followed
+  // by the one-way binds `staff.bindGuests(guests)` (litter/thoughts/rating)
+  // and `staff.bindRides(operations, flatRides)` (breakdown dispatch/repair)
+  // before the first tick. Nothing references StaffManager back; hiring is
+  // free and monthly wages are charged by the manager itself.
+  const staff = new StaffManager(park, economy, { seed: 11 });
+  staff.bindGuests(guests);
+  staff.bindRides(operations, flatRides);
+
   /** Latest hover ghost preview (null when nothing is hovered / inactive). */
   let hoverPreview: TrackPreview | null = null;
 
@@ -205,7 +239,9 @@ function bootstrap(): void {
   // T4.2: the 5th argument is the read-only ride-operations particle view
   // (queue / boarding / riding / booth markers); T5.3 adds the 6th argument —
   // the read-only flat-ride view (Lane 2's FlatRideRenderer consumes it);
-  // rendering stays read-only.
+  // M6 T6.3 adds the 7th argument — the read-only `ParkManagementView`
+  // (implemented by StaffManager) driving Lane 2's staff figures, litter
+  // decals and breakdown smoke/sparks; rendering stays read-only.
   const scene = new SceneManager(
     sceneRoot,
     park,
@@ -213,6 +249,7 @@ function bootstrap(): void {
     coasterView,
     operations,
     flatRides,
+    staff,
   );
   const camera = scene.camera;
   const canvas = scene.canvas;
@@ -226,6 +263,7 @@ function bootstrap(): void {
     coasterActive: false,
     coasterPiece: 'station',
     selectedFlatRideId: null,
+    staffPanelOpen: false,
   };
 
   /**
@@ -478,6 +516,9 @@ function bootstrap(): void {
       onPieceSelected: (piece) => {
         selection.coasterPiece = piece;
       },
+      onStaffPanelToggled: (open) => {
+        setStaffPanelOpen(open);
+      },
       onUndoRequested: () => handleUndo(),
       onClearRequested: () => handleClear(),
       onRunTestRequested: () => {
@@ -563,6 +604,62 @@ function bootstrap(): void {
       selection.selectedFlatRideId = null;
     },
   });
+
+  // --- Lane 3: Staff & Guest Thoughts drawer (T6.3) ---------------------------
+  // Non-modal disclosure panel under the top bar; the top-bar toggle owns
+  // `aria-expanded`/`aria-controls` (synced from `selection.staffPanelOpen`
+  // via HudOverlay.update). The panel is pure presentation over the live
+  // `ParkManagementView` (StaffManager) — hiring/firing route through the
+  // handlers below and outcomes are announced once each.
+  const staffPanel = new StaffPanel({ root: staffMount }, {
+    onHireRequested: (type) => {
+      if (staff.staffCount >= STAFF_MAX_COUNT) {
+        hud.announce(
+          `The staff roster is full (max ${STAFF_MAX_COUNT}) — fire someone first.`,
+        );
+        return;
+      }
+      const hired = staff.hireStaff(type);
+      if (hired === null) {
+        hud.announce(
+          `Could not hire a ${STAFF_TYPE_LABELS[type].toLowerCase()} right now.`,
+        );
+        return;
+      }
+      hud.announce(
+        `${STAFF_TYPE_LABELS[type]} #${hired.id} hired at the park entrance — ` +
+          `$${STAFF_WAGES[type]} per month wage.`,
+      );
+    },
+    onFireRequested: (id) => {
+      const member = staff.getStaffMember(id);
+      const label = member !== null ? STAFF_TYPE_LABELS[member.type] : null;
+      if (!staff.fireStaff(id)) {
+        hud.announce('Could not fire that staff member — the roster may have changed.');
+        return;
+      }
+      hud.announce(
+        label !== null ? `${label} #${id} fired.` : `Staff member #${id} fired.`,
+      );
+    },
+    onCloseRequested: () => {
+      setStaffPanelOpen(false);
+    },
+  });
+
+  /**
+   * Open/close the staff drawer (top-bar toggle, Esc, panel Close button).
+   * Non-modal focus handling: if a drawer control has focus when it closes,
+   * focus falls back to the top-bar toggle so focus is never left on a
+   * hidden element.
+   */
+  function setStaffPanelOpen(open: boolean): void {
+    if (selection.staffPanelOpen === open) return;
+    const focusInsideDrawer = staffPanel.drawerContainsFocus();
+    selection.staffPanelOpen = open;
+    staffPanel.setOpen(open);
+    if (!open && focusInsideDrawer) hud.focusStaffToggle();
+  }
 
   // --- Coaster chain ↔ physics binding ---------------------------------------
   // Locked T3.1 wiring: after each successful placement, compare
@@ -934,6 +1031,13 @@ function bootstrap(): void {
         coasterIssue = null;
         return;
       }
+      if (selection.staffPanelOpen) {
+        // M6 T6.3: Esc closes the staff drawer before clearing selections.
+        // (Esc pressed INSIDE the drawer is handled by the panel itself with
+        // stopPropagation, so it never reaches this chain.)
+        setStaffPanelOpen(false);
+        return;
+      }
       if (selection.selectedFlatRideId !== null) {
         // Esc also clears the flat-ride selection (card → coaster view).
         selection.selectedFlatRideId = null;
@@ -1097,6 +1201,77 @@ function bootstrap(): void {
     lastTrainState = state;
   }
 
+  /** Id of the last announced breakdown event (0 = nothing announced yet). */
+  let lastAnnouncedBreakdownEventId = 0;
+
+  /** Human-readable ride name for announcements (coaster / flat ride). */
+  function rideDisplayName(rideKind: RideKind, rideId: number): string {
+    if (rideKind === 'coaster') return `Coaster #${rideId}`;
+    const flat = flatRides.getFlatRide(rideId);
+    return flat !== null
+      ? `${FLAT_RIDE_LABELS[flat.type]} #${rideId}`
+      : `Flat ride #${rideId}`;
+  }
+
+  /**
+   * M6 T6.3 discrete breakdown announcements (never per-frame): each new
+   * `BreakdownEvent` since the last announcement is spoken once, in order,
+   * through the shared polite live region. `repair_started` is skipped (the
+   * inspector banner shows repair progress live — avoids chatter); multiple
+   * events in one frame are combined into a single announcement so the live
+   * region is written at most once per frame. The phase-transition announcer
+   * above already covers the coaster's open/close side effects of a
+   * breakdown/repair (guests released, train parked, safe resume).
+   */
+  function announceBreakdownEvents(): void {
+    const lastId = staff.lastBreakdownEventId;
+    if (lastId === lastAnnouncedBreakdownEventId) return;
+    const fresh = staff
+      .getBreakdownEvents()
+      .filter((event) => event.id > lastAnnouncedBreakdownEventId);
+    lastAnnouncedBreakdownEventId = lastId;
+    if (fresh.length === 0) return;
+    const clauses: string[] = [];
+    for (const event of fresh) {
+      const name = rideDisplayName(event.rideKind, event.rideId);
+      switch (event.type) {
+        case 'breakdown':
+          clauses.push(
+            `${name} broken down — ` +
+              (event.kind !== null
+                ? BREAKDOWN_KIND_LABELS[event.kind]
+                : 'a fault') +
+              '.',
+          );
+          break;
+        case 'mechanic_dispatched':
+          clauses.push(
+            event.mechanicId !== null
+              ? `Mechanic #${event.mechanicId} dispatched to the ${name}.`
+              : `A mechanic was dispatched to the ${name}.`,
+          );
+          break;
+        case 'repair_completed':
+          clauses.push(
+            event.rideKind === 'coaster'
+              ? `${name} repaired.`
+              : `${name} repaired — queues and cycles resume.`,
+          );
+          break;
+        case 'auto_recovered':
+          clauses.push(
+            `${name} auto-recovered after the failsafe — no mechanic was needed.`,
+          );
+          break;
+        case 'repair_started':
+          // Skipped on purpose: the inspector banner carries live repair
+          // progress; announcing every start would be live-region chatter.
+          break;
+      }
+    }
+    if (clauses.length > 0) hud.announce(clauses.join(' '));
+  }
+
   function frame(now: number): void {
     const frameDt = Math.min((now - lastFrameTime) / 1000, MAX_FRAME_DT);
     lastFrameTime = now;
@@ -1111,13 +1286,16 @@ function bootstrap(): void {
       while (simAccumulator >= FIXED_STEP) {
         simAccumulator -= FIXED_STEP;
         selection.elapsedSeconds += FIXED_STEP;
-        // Locked M5 step order: guests → flatRides → operations → physics,
-        // so flat-ride cycles/invites claim affinity guests before the
-        // coaster tick, and a batch dispatched in any manager advances on
-        // the same fixed step (docs/TASKS_EXPANSION.md determinism rule).
+        // Locked M5/M6 step order: guests → flatRides → operations → staff →
+        // physics, so flat-ride cycles/invites claim affinity guests before the
+        // coaster tick, staff step 4 rolls breakdowns/dispatches/repairs, runs
+        // the handyman patrol and refreshes the park rating, and a batch
+        // dispatched in any manager advances on the same fixed step (locked M6
+        // contract order in docs/types.ts).
         guests.tick(PHYSICS_DT);
         flatRides.tick(PHYSICS_DT);
         operations.tick(PHYSICS_DT);
+        staff.tick(PHYSICS_DT);
         physics.tick(PHYSICS_DT);
       }
     }
@@ -1145,6 +1323,11 @@ function bootstrap(): void {
       placementError:
         selection.coasterActive && !builder.isClosed() ? coasterIssue : null,
       rideOpen: operations.phase !== 'closed',
+      // M6 T6.3: rating badge is plain visible text (change-cached by the
+      // HUD, never a live region); the drawer disclosure state drives the
+      // top-bar toggle's aria-expanded + one discrete announcement.
+      parkRating: staff.parkRating,
+      staffPanelOpen: selection.staffPanelOpen,
     };
     hud.update(hudState);
     // Discrete announcements land AFTER hud.update() so HudOverlay's own
@@ -1153,6 +1336,7 @@ function bootstrap(): void {
     // booth-workflow announcement flushes last.
     announceTrainTransitions();
     announceRideTransitions();
+    announceBreakdownEvents();
     if (pendingAnnouncement !== null) {
       hud.announce(pendingAnnouncement);
       pendingAnnouncement = null;
@@ -1180,7 +1364,22 @@ function bootstrap(): void {
       // The locked contract exposes flat-ride totals as one park-wide
       // aggregate (`flatRides.stats`); there are no per-ride counters.
       flatRideStats: flatRides.stats,
+      // M6 T6.3: truthful breakdown banner for the ride currently displayed
+      // (selected flat ride first, otherwise the loaded coaster); the banner
+      // text also needs the employed-mechanic count for honest guidance.
+      breakdown:
+        selectedFlatRide !== null
+          ? staff.getBreakdownStatus('flat', selectedFlatRide.id)
+          : operations.rideId !== null
+            ? staff.getBreakdownStatus('coaster', operations.rideId)
+            : null,
+      mechanicsEmployed: staff
+        .getStaff()
+        .filter((member) => member.type === 'mechanic').length,
     });
+    // M6 T6.3: staff drawer reads the live ParkManagementView (no-op while
+    // hidden; change-cached DOM writes while open).
+    staffPanel.update(staff);
     scene.update(frameDt);
 
     requestAnimationFrame(frame);
