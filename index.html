@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <meta
+      name="description"
+      content="CoasterForge — build a stylized 3D toy-box park diorama."
+    />
+    <title>CoasterForge — Toy-Box Park Diorama</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Frosted top bar: Cash / Guests stats + Pause / 1× / 3× speed buttons.
+           Populated by src/ui/HudOverlay.ts. -->
+      <header id="hud-top" class="hud hud--top"></header>
+
+      <!-- WebGL diorama canvas is mounted here by SceneManager (src/render/). -->
+      <main id="scene-root" aria-label="3D park diorama"></main>
+
+      <!-- Frosted bottom dock: Inspect / Raise / Lower terrain tools.
+           Populated by src/ui/HudOverlay.ts. -->
+      <footer id="hud-bottom" class="hud hud--bottom"></footer>
+
+      <!-- Polite live region for discrete announcements (tool/speed changes,
+           rejected edits). Never written every frame. -->
+      <p
+        id="hud-status"
+        class="visually-hidden"
+        role="status"
+        aria-live="polite"
+      ></p>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

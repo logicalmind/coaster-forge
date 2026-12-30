@@ -1,0 +1,298 @@
+/**
+ * TerrainMesh — procedural vertex-colored terrain for the diorama
+ * (docs/SPEC.md §2, AGENTS.md §3 palette).
+ *
+ * Builds a THREE.Group containing:
+ *  - `top`: flat-shaded, vertex-colored surface mesh over the shared 33×33
+ *    corner lattice (continuous height field, one quad per tile),
+ *  - `base`: dark-earth cutaway cross-section walls down to y = -2.0 (side
+ *    walls only; no bottom face is generated),
+ *  - `water`: translucent quads at WATER_LEVEL_Y over `'water'` tiles.
+ *
+ * Rebuilds are revision-driven: `refresh(map)` only regenerates geometry when
+ * `map.revision` changed, disposing the old BufferGeometries first. The three
+ * Mesh instances are stable across rebuilds (raycast references stay valid).
+ * Read-only with respect to the WorldMap contract.
+ */
+
+import * as THREE from 'three';
+import type { WorldMap as WorldMapContract } from '../../core/types.ts';
+import {
+  ELEVATION_UNIT,
+  WATER_LEVEL_Y,
+} from '../../core/types.ts';
+
+/** World Y of the cutaway base underside. */
+const BASE_BOTTOM_Y = -2.0;
+
+// Palette (AGENTS.md §3) -------------------------------------------------------
+const COLOR_GRASS_A = new THREE.Color(0x56b870);
+const COLOR_GRASS_B = new THREE.Color(0x4ea866);
+const COLOR_DIRT = new THREE.Color(0x8c6d53);
+const COLOR_SAND = new THREE.Color(0xe6d19f);
+const COLOR_LAKEBED = new THREE.Color(0xb59a6b);
+const COLOR_PATH = new THREE.Color(0xe2e8f0);
+const COLOR_WATER = new THREE.Color(0x38bdf8);
+const COLOR_EARTH = new THREE.Color(0x4a3728);
+
+/** Slightly darken a scratch color by `amount` (0..1) toward the earth tone. */
+function shade(out: THREE.Color, base: THREE.Color, amount: number): THREE.Color {
+  return out.copy(base).lerp(COLOR_EARTH, amount);
+}
+
+export class TerrainMesh {
+  readonly group = new THREE.Group();
+
+  /** Continuous surface height field — the raycast target for tile picking. */
+  readonly top: THREE.Mesh;
+
+  /** Translucent water plane over `'water'` tiles. */
+  readonly water: THREE.Mesh;
+
+  /** Cutaway diorama base (dark-earth perimeter walls only). */
+  readonly base: THREE.Mesh;
+
+  private readonly topMaterial: THREE.MeshStandardMaterial;
+  private readonly waterMaterial: THREE.MeshStandardMaterial;
+  private readonly baseMaterial: THREE.MeshStandardMaterial;
+
+  /** Last revision rendered; -1 forces the first build. */
+  private revision = -1;
+
+  private readonly scratchColor = new THREE.Color();
+
+  constructor(map: WorldMapContract) {
+    this.topMaterial = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      flatShading: true,
+      roughness: 0.75,
+      metalness: 0.1,
+    });
+    this.waterMaterial = new THREE.MeshStandardMaterial({
+      color: COLOR_WATER,
+      transparent: true,
+      opacity: 0.85,
+      roughness: 0.35,
+      metalness: 0.1,
+      depthWrite: false,
+    });
+    this.baseMaterial = new THREE.MeshStandardMaterial({
+      color: COLOR_EARTH,
+      roughness: 0.9,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
+    });
+
+    this.top = new THREE.Mesh(new THREE.BufferGeometry(), this.topMaterial);
+    this.top.castShadow = true;
+    this.top.receiveShadow = true;
+    this.top.name = 'terrain.top';
+
+    this.water = new THREE.Mesh(new THREE.BufferGeometry(), this.waterMaterial);
+    this.water.receiveShadow = true;
+    this.water.name = 'terrain.water';
+
+    this.base = new THREE.Mesh(new THREE.BufferGeometry(), this.baseMaterial);
+    this.base.receiveShadow = true;
+    this.base.name = 'terrain.base';
+
+    this.group.add(this.base, this.top, this.water);
+    this.rebuild(map);
+  }
+
+  /**
+   * Rebuild geometry iff `map.revision` changed since the last build.
+   * @returns true when geometry was regenerated.
+   */
+  refresh(map: WorldMapContract): boolean {
+    if (map.revision === this.revision) return false;
+    this.rebuild(map);
+    return true;
+  }
+
+  dispose(): void {
+    this.top.geometry.dispose();
+    this.water.geometry.dispose();
+    this.base.geometry.dispose();
+    this.topMaterial.dispose();
+    this.waterMaterial.dispose();
+    this.baseMaterial.dispose();
+    this.group.clear();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Geometry construction
+  // ---------------------------------------------------------------------------
+
+  private rebuild(map: WorldMapContract): void {
+    this.revision = map.revision;
+    this.swapGeometry(this.top, this.buildTopGeometry(map));
+    this.swapGeometry(this.water, this.buildWaterGeometry(map));
+    this.swapGeometry(this.base, this.buildBaseGeometry(map));
+  }
+
+  /** Replace a mesh's geometry and dispose the previous one. */
+  private swapGeometry(mesh: THREE.Mesh, geometry: THREE.BufferGeometry): void {
+    mesh.geometry.dispose();
+    mesh.geometry = geometry;
+    geometry.computeBoundingSphere();
+  }
+
+  /** Flat-shaded (non-indexed) vertex-colored surface over the corner lattice. */
+  private buildTopGeometry(map: WorldMapContract): THREE.BufferGeometry {
+    const w = map.width;
+    const h = map.height;
+    const lattice = map.getCornerHeights();
+    const stride = w + 1;
+
+    const positions = new Float32Array(w * h * 6 * 3);
+    const colors = new Float32Array(w * h * 6 * 3);
+    let p = 0;
+    let c = 0;
+
+    const cornerY = (cx: number, cz: number): number =>
+      (lattice[cz * stride + cx] ?? 0) * ELEVATION_UNIT;
+
+    for (let tz = 0; tz < h; tz++) {
+      for (let tx = 0; tx < w; tx++) {
+        const tile = map.getTile(tx, tz);
+        const color = this.tileColor(tx, tz, tile?.surface ?? 'grass', tile?.occupancy ?? 'empty');
+
+        const yNW = cornerY(tx, tz);
+        const yNE = cornerY(tx + 1, tz);
+        const ySE = cornerY(tx + 1, tz + 1);
+        const ySW = cornerY(tx, tz + 1);
+
+        // Triangles wound CCW when viewed from +Y: (NW, SE, NE), (NE, SW, SE).
+        p = writeVert(positions, p, tx, yNW, tz);
+        p = writeVert(positions, p, tx + 1, ySE, tz + 1);
+        p = writeVert(positions, p, tx + 1, yNE, tz);
+        p = writeVert(positions, p, tx + 1, yNE, tz);
+        p = writeVert(positions, p, tx, ySW, tz + 1);
+        p = writeVert(positions, p, tx + 1, ySE, tz + 1);
+
+        for (let v = 0; v < 6; v++) {
+          c = writeVert(colors, c, color.r, color.g, color.b);
+        }
+      }
+    }
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geometry.computeVertexNormals();
+    return geometry;
+  }
+
+  private tileColor(
+    tx: number,
+    tz: number,
+    surface: string,
+    occupancy: string,
+  ): THREE.Color {
+    if (occupancy === 'path') return COLOR_PATH;
+    switch (surface) {
+      case 'dirt':
+        return COLOR_DIRT;
+      case 'sand':
+        return COLOR_SAND;
+      case 'water':
+        // Lake bed under the translucent water plane.
+        return shade(this.scratchColor, COLOR_LAKEBED, 0.25);
+      case 'grass':
+      default: {
+        // Checkerboard grass with a faint height tint for readability.
+        const base = (tx + tz) % 2 === 0 ? COLOR_GRASS_A : COLOR_GRASS_B;
+        return this.scratchColor.copy(base);
+      }
+    }
+  }
+
+  /** Translucent quads at water level over `'water'`-surface tiles. */
+  private buildWaterGeometry(map: WorldMapContract): THREE.BufferGeometry {
+    const w = map.width;
+    const h = map.height;
+    const positions = new Float32Array(w * h * 6 * 3);
+    let p = 0;
+
+    for (let tz = 0; tz < h; tz++) {
+      for (let tx = 0; tx < w; tx++) {
+        const tile = map.getTile(tx, tz);
+        if (!tile || tile.surface !== 'water') continue;
+        // Same CCW winding as the terrain top, flat at WATER_LEVEL_Y.
+        p = writeVert(positions, p, tx, WATER_LEVEL_Y, tz);
+        p = writeVert(positions, p, tx + 1, WATER_LEVEL_Y, tz + 1);
+        p = writeVert(positions, p, tx + 1, WATER_LEVEL_Y, tz);
+        p = writeVert(positions, p, tx + 1, WATER_LEVEL_Y, tz);
+        p = writeVert(positions, p, tx, WATER_LEVEL_Y, tz + 1);
+        p = writeVert(positions, p, tx + 1, WATER_LEVEL_Y, tz + 1);
+      }
+    }
+
+    const geometry = new THREE.BufferGeometry();
+    // Trim the unused tail (fewer water tiles than grid cells).
+    geometry.setAttribute(
+      'position',
+      new THREE.BufferAttribute(new Float32Array(positions.buffer, 0, p), 3),
+    );
+    geometry.computeVertexNormals();
+    return geometry;
+  }
+
+  /** Dark-earth perimeter cross-section down to BASE_BOTTOM_Y (walls only). */
+  private buildBaseGeometry(map: WorldMapContract): THREE.BufferGeometry {
+    const w = map.width;
+    const h = map.height;
+    const lattice = map.getCornerHeights();
+    const stride = w + 1;
+    const cornerY = (cx: number, cz: number): number =>
+      (lattice[cz * stride + cx] ?? 0) * ELEVATION_UNIT;
+
+    // 4 edges × W (or H) segments × 2 triangles × 3 verts.
+    const segments = 2 * w + 2 * h;
+    const positions = new Float32Array(segments * 6 * 3);
+    let p = 0;
+
+    const wall = (
+      x0: number, z0: number, y0: number,
+      x1: number, z1: number, y1: number,
+    ): void => {
+      // Quad: top0 → bottom0 → bottom1, top0 → bottom1 → top1 (DoubleSide).
+      p = writeVert(positions, p, x0, y0, z0);
+      p = writeVert(positions, p, x0, BASE_BOTTOM_Y, z0);
+      p = writeVert(positions, p, x1, BASE_BOTTOM_Y, z1);
+      p = writeVert(positions, p, x0, y0, z0);
+      p = writeVert(positions, p, x1, BASE_BOTTOM_Y, z1);
+      p = writeVert(positions, p, x1, y1, z1);
+    };
+
+    // North edge (z = 0) and south edge (z = h).
+    for (let cx = 0; cx < w; cx++) {
+      wall(cx, 0, cornerY(cx, 0), cx + 1, 0, cornerY(cx + 1, 0));
+      wall(cx, h, cornerY(cx, h), cx + 1, h, cornerY(cx + 1, h));
+    }
+    // West edge (x = 0) and east edge (x = w).
+    for (let cz = 0; cz < h; cz++) {
+      wall(0, cz, cornerY(0, cz), 0, cz + 1, cornerY(0, cz + 1));
+      wall(w, cz, cornerY(w, cz), w, cz + 1, cornerY(w, cz + 1));
+    }
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.computeVertexNormals();
+    return geometry;
+  }
+}
+
+function writeVert(
+  array: Float32Array,
+  index: number,
+  x: number,
+  y: number,
+  z: number,
+): number {
+  array[index] = x;
+  array[index + 1] = y;
+  array[index + 2] = z;
+  return index + 3;
+}
