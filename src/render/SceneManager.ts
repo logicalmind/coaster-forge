@@ -4,6 +4,7 @@
  * Public API contract shared with the app wiring (Lane 3):
  *   new SceneManager(container: HTMLElement, map: WorldMapContract)
  *   new SceneManager(container: HTMLElement, map: ParkMapContract, guests?: GuestView)
+ *   new SceneManager(container, map, guests?, coasterView?: CoasterRenderView)
  *   readonly canvas: HTMLCanvasElement
  *   camera: DioramaCamera
  *   update(dt: number): void   // revision sync + resize + draw
@@ -21,6 +22,9 @@
  *    archway and rotated kiosks are kept in sync with `revision`; when an
  *    optional read-only `GuestView` is supplied, its guests are drawn as an
  *    animated InstancedMesh each `update(dt)`.
+ *  - Milestone 3 coaster: an optional read-only `CoasterRenderView` (builder
+ *    chain + ghost preview + test-train snapshot) drives the spline rails,
+ *    ties, supports, ghost and 3-car train via `CoasterRenderer`.
  *
  * The renderer only READS WorldMap/ParkMap/GuestView state; input handling
  * lives in Lane 3.
@@ -35,6 +39,8 @@ import type {
 } from '../core/types.ts';
 import { GRID_SIZE } from '../core/types.ts';
 import { DioramaCamera } from './camera/DioramaCamera.ts';
+import { CoasterRenderer } from './meshes/CoasterRenderer.ts';
+import type { CoasterRenderView } from './meshes/CoasterRenderer.ts';
 import { GuestRenderer } from './meshes/GuestRenderer.ts';
 import { ParkPropsMesh } from './meshes/ParkPropsMesh.ts';
 import { TerrainMesh } from './meshes/TerrainMesh.ts';
@@ -82,6 +88,9 @@ export class SceneManager {
 
   private readonly props: ParkPropsMesh | null;
   private readonly guestRenderer: GuestRenderer | null;
+  /** Read-only coaster view supplied by Lane 3 (never mutated here). */
+  private readonly coasterView: CoasterRenderView | null;
+  private readonly coasterRenderer: CoasterRenderer | null;
   private sun: THREE.DirectionalLight | null = null;
 
   private disposed = false;
@@ -89,16 +98,29 @@ export class SceneManager {
   /** M1 surface: terrain-only diorama over a plain WorldMap. */
   constructor(container: HTMLElement, map: WorldMapContract);
   /** M2 surface: park props over a ParkMap, optional animated guests. */
-  constructor(container: HTMLElement, map: ParkMapContract, guests?: GuestView);
+  constructor(
+    container: HTMLElement,
+    map: ParkMapContract,
+    guests?: GuestView,
+  );
+  /** M3 surface: adds the optional coaster chain/ghost/train view. */
+  constructor(
+    container: HTMLElement,
+    map: ParkMapContract,
+    guests?: GuestView,
+    coasterView?: CoasterRenderView,
+  );
   constructor(
     container: HTMLElement,
     map: WorldMapContract,
     guests?: GuestView,
+    coasterView?: CoasterRenderView,
   ) {
     this.container = container;
     this.map = map;
     this.parkMap = asParkMap(map);
     this.guests = guests ?? null;
+    this.coasterView = coasterView ?? null;
 
     // REQUIRED by AGENTS.md §2 Lane 2: preserved drawing buffer for headless
     // WebGL pixel-variance tests.
@@ -131,6 +153,10 @@ export class SceneManager {
     this.guestRenderer = this.guests ? new GuestRenderer() : null;
     if (this.guestRenderer) this.scene.add(this.guestRenderer.group);
 
+    // Milestone 3 coaster rails/ghost/train (optional; M1/M2 loops unaffected).
+    this.coasterRenderer = this.coasterView ? new CoasterRenderer() : null;
+    if (this.coasterRenderer) this.scene.add(this.coasterRenderer.group);
+
     const { width, height } = this.size();
     this.camera = new DioramaCamera(GRID_SIZE, { aspect: width / height });
     this.renderer.setSize(width, height, false);
@@ -142,9 +168,10 @@ export class SceneManager {
   // ---------------------------------------------------------------------------
 
   /**
-   * Synchronize terrain/props with the latest `map.revision`, update guest
-   * instances, keep the canvas sized to its container, damp the camera, then
-   * draw one frame. The app layer calls this once per animation frame.
+   * Synchronize terrain/props/coaster with the latest `map.revision`, update
+   * guest instances and the spline train, keep the canvas sized to its
+   * container, damp the camera, then draw one frame. The app layer calls this
+   * once per animation frame.
    */
   update(dt: number): void {
     if (this.disposed) return;
@@ -157,6 +184,9 @@ export class SceneManager {
     this.terrain.refresh(this.map);
     if (this.props && this.parkMap) this.props.refresh(this.parkMap);
     if (this.guestRenderer && this.guests) this.guestRenderer.refresh(this.guests, dt);
+    if (this.coasterRenderer && this.coasterView) {
+      this.coasterRenderer.refresh(this.coasterView, this.map, dt);
+    }
     this.camera.update(dt);
     this.renderer.render(this.scene, this.camera.perspective);
   }
@@ -197,6 +227,7 @@ export class SceneManager {
     this.terrain.dispose();
     if (this.props) this.props.dispose();
     if (this.guestRenderer) this.guestRenderer.dispose();
+    if (this.coasterRenderer) this.coasterRenderer.dispose();
     // Release the sun's 2048² shadow render target explicitly (Claude review
     // note): scene.clear() drops the light but not its GPU-side shadow map.
     if (this.sun) {

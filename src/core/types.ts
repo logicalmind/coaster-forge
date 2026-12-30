@@ -1,5 +1,6 @@
 /**
- * CoasterForge — Shared Contract (Milestone 1, T1.0; extended Milestone 2, T2.0)
+ * CoasterForge — Shared Contract (Milestone 1, T1.0; extended Milestone 2, T2.0;
+ * extended Milestone 3, T3.0)
  * =============================================================================
  * Single source of truth for the data shapes and method signatures shared by
  * the three worker lanes (AGENTS.md §2). Pure TypeScript: this module MUST NOT
@@ -7,6 +8,17 @@
  *
  * This file declares TYPES, INTERFACES and a handful of literal contract
  * constants only — no classes, functions or runtime behaviour.
+ *
+ * Milestone 3 additions are strictly additive and backward-compatible: the M1
+ * `ToolMode`/`ParkState`/`WorldMap` and M2 `BuildToolMode`/`ParkMap`/
+ * `GuestManager` surfaces are unchanged. The M3 coaster surface (below the M2
+ * section) locks `TrackPieceType`, `TrackNode`, `CoasterRatings`,
+ * `CoasterTrain`, `Coaster`, the `CoasterMap` track-occupancy extension, the
+ * `CoasterBuilder` / `CoasterPhysics` contracts, the arc-length path and
+ * preview conventions, and the separate M3 HUD picker state (`CoasterPickerState`
+ * / `CoasterParkState`) so Lane 3 can add the coaster dock without widening the
+ * M2 `BuildToolMode` union. Concrete behaviour lands in T3.1 (`CoasterBuilder`,
+ * `CoasterPhysics`, `tests/coasterPhysics.test.ts`).
  *
  * Milestone 2 additions are additive and backward-compatible: the M1 `ToolMode`,
  * `ParkState` and `WorldMap` interfaces keep their existing signatures so the
@@ -784,4 +796,772 @@ export interface GuestManager extends GuestView {
    * the map and economy untouched.
    */
   reset(options?: GuestManagerOptions): void;
+}
+
+// =============================================================================
+// Milestone 3 — Roller coaster builder, spline and 1D physics (T3.0 contract)
+// =============================================================================
+//
+// -----------------------------------------------------------------------------
+// COORDINATE, SPLINE, RAIL & TRAIN CONVENTIONS (renderer ↔ physics agreement)
+// -----------------------------------------------------------------------------
+// Track nodes sit at the CENTRE of integer tiles. A node `(x, z)` is the piece
+// occupying tile (x, z); its centreline control point is
+//
+//     worldPoint = (x + 0.5, node.y, z + 0.5)
+//
+// where `node.y` is WORLD Y in diorama units (NOT an integer elevation level):
+// `elevationLevels = node.y / ELEVATION_UNIT`. Terrain corners/levels are
+// converted with `worldY = level * ELEVATION_UNIT` (0.5 per level). The track
+// centreline is the rail-top mid-line; world +X = east, +Y = up, +Z = south.
+//
+// Track piece direction:
+//   `heading` is the travel direction ENTERING the piece at its tile centre,
+//   using the existing `BuildRotation` compass convention:
+//     0° = north (−Z), 90° = east (+X), 180° = south (+Z), 270° = west (−X).
+//   Exit heading = (heading + TRACK_EXIT_HEADING_DELTA[type]) mod 360
+//   (`turn_right` adds +90°, `turn_left` subtracts 90°, straight pieces add 0).
+//   Next node tile = current tile + unit vector of the exit heading:
+//     0 → (0, −1), 90 → (+1, 0), 180 → (0, +1), 270 → (−1, 0).
+//   Next node height = node.y + TRACK_HEIGHT_DELTA[type]: `slope_up` and
+//   `chain_lift` rise by TRACK_SLOPE_RISE (0.5 = one elevation level),
+//   `slope_down` falls by 0.5, every other piece is level. All node y values
+//   are exact multiples of 0.5 world units, so closure comparisons use `===`.
+//
+// Closed circuit path (Catmull-Rom, locked):
+//   • control points = the n node centres in travel order, `closed = true`;
+//   • exact Three.js CatmullRomCurve3 parameters:
+//       curveType = TRACK_CURVE_TYPE = 'catmullrom' (UNIFORM, not centripetal),
+//       tension = TRACK_CURVE_TENSION = 0.5, closed = true;
+//   • Three.js's `CatmullRomCurve3.getPoint(t)` with those parameters evaluates
+//     each segment i (global t ∈ [i/n, (i+1)/n), local w = t*n − i) with
+//     p0 = point[i−1], p1 = point[i], p2 = point[i+1], p3 = point[i+2]
+//     (indices modulo n) as:
+//       P(w) = (2*p1 + (−p0 + p2)*w + (2*p0 − 5*p1 + 4*p2 − p3)*w²
+//               + (−p0 + 3*p1 − 3*p2 + p3)*w³) / 2.
+//     Lane 1 MUST evaluate exactly this polynomial; Lane 2 MUST build
+//     `new THREE.CatmullRomCurve3(points, true, 'catmullrom', 0.5)`.
+//   • Arc length uses the same table as Three.js `Curve.getLengths(divisions)`
+//     with `divisions = TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE * n`:
+//     sample t_k = k / divisions for k = 0..divisions, accumulate Euclidean
+//     distances. Lane 2 MUST set `curve.arcLengthDivisions = path.arcLengthDivisions`
+//     (then `updateArcLengths()`) so `curve.getPointAt(d / path.length)`
+//     equals `path.sampleAtDistance(d).position` (to floating-point rounding)
+//     for d ∈ [0, path.length).
+//     `sampleAtDistance` uses Three's `Curve.getUtoTmapping` search/interpolation
+//     (binary search + linear interpolation in the cumulative table) and then
+//     evaluates the CR polynomial at the resulting t.
+//   • `TrackSample.tangent` is the unit derivative of the same CR polynomial
+//     (analytic derivative; Three's finite-difference `getTangentAt` agrees to
+//     <1e-5). Lane 2 SHOULD orient rails/trains from the core sample frame:
+//       forward F = tangent (unit, direction of increasing distance),
+//       right   R = normalize(F × (0, 1, 0)),
+//       up      U = normalize(R × F).
+//     The two rails run at `position ± R * (TRACK_GAUGE / 2)`; cross-ties span
+//     along R; a train car k is centred at `path.sampleAtDistance(carDistances[k]).position`
+//     with local axes (R = local right, U = local up, F = local forward).
+//   • Renderer support columns drop vertically along world −Y from a sample
+//     position down to the terrain height under its (x, z) (bilinear over the
+//     four tile corner heights in world Y; see Tile corners convention).
+//
+// Physics sample point = the train's LEAD car (car index 0), at arc-length
+// `distance` from node 0's centre (distance ∈ [0, length)). `carDistances[0] =
+// distance`; trailing car k = wrap(distance − k * TRAIN_CAR_SPACING, length).
+//
+// -----------------------------------------------------------------------------
+// TRACK TYPES, CONSTANTS & NODE
+// -----------------------------------------------------------------------------
+
+/**
+ * Shape of a track piece occupying one tile (docs/SPEC.md §3).
+ * Straight: `station`, `flat`, `chain_lift`, `slope_up`, `slope_down`.
+ * Turns: `turn_left` / `turn_right` rotate travel by ∓90° over the tile.
+ * `chain_lift` is an ascending lift-hill straight (rises TRACK_SLOPE_RISE);
+ * its chain enforces at least CHAIN_LIFT_MIN_SPEED while the lead car is on it.
+ */
+export type TrackPieceType =
+  | 'station'
+  | 'flat'
+  | 'chain_lift'
+  | 'slope_up'
+  | 'slope_down'
+  | 'turn_left'
+  | 'turn_right';
+
+/** Canonical palette / test order of track piece types (station first). */
+export const TRACK_PIECE_TYPES: readonly TrackPieceType[] = [
+  'station',
+  'flat',
+  'chain_lift',
+  'slope_up',
+  'slope_down',
+  'turn_left',
+  'turn_right',
+];
+
+/** Minimum vertical clearance above the highest terrain corner under a track tile (0.5 world units = 1 elevation level). */
+export const TRACK_CLEARANCE_Y = ELEVATION_UNIT;
+
+/** Vertical rise/fall of `slope_up`, `chain_lift` and `slope_down` across one piece (0.5 = 1 elevation level). */
+export const TRACK_SLOPE_RISE = ELEVATION_UNIT;
+
+/** Arc-length table subdivisions per piece; total divisions = this × node count. */
+export const TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE = 64;
+
+/** Three.js CatmullRomCurve3 curveType locked for the rail centreline. */
+export const TRACK_CURVE_TYPE = 'catmullrom' as const;
+
+/** Three.js CatmullRomCurve3 tension locked for the rail centreline. */
+export const TRACK_CURVE_TENSION = 0.5;
+
+/** Lateral distance between the two rail centrelines in world units (each rail offset ±TRACK_GAUGE/2). */
+export const TRACK_GAUGE = 0.4;
+
+/**
+ * Vertical world-Y change from this node to the next node, keyed by this
+ * node's piece type. `slope_up` and `chain_lift` rise, `slope_down` falls, all
+ * other pieces are level. A closed circuit therefore requires equal numbers of
+ * rising and falling pieces (sum of deltas around the loop = 0).
+ */
+export const TRACK_HEIGHT_DELTA: Readonly<Record<TrackPieceType, number>> = {
+  station: 0,
+  flat: 0,
+  chain_lift: TRACK_SLOPE_RISE,
+  slope_up: TRACK_SLOPE_RISE,
+  slope_down: -TRACK_SLOPE_RISE,
+  turn_left: 0,
+  turn_right: 0,
+};
+
+/**
+ * Clockwise heading change in degrees from this piece's entry heading to its
+ * exit heading. `turn_right` adds +90° (clockwise from above), `turn_left`
+ * subtracts 90°, straight pieces add 0.
+ */
+export const TRACK_EXIT_HEADING_DELTA: Readonly<Record<TrackPieceType, number>> = {
+  station: 0,
+  flat: 0,
+  chain_lift: 0,
+  slope_up: 0,
+  slope_down: 0,
+  turn_left: -90,
+  turn_right: 90,
+};
+
+/**
+ * One placed track piece occupying tile `(x, z)` and defining the path segment
+ * from its tile centre to the next node's tile centre.
+ *
+ * Coordinates:
+ *   - `x`, `z`: integer tile indices in [0, GRID_SIZE − 1]; the piece occupies
+ *     tile `(x, z)` and its centreline node is at world
+ *     `(x + 0.5, y, z + 0.5)`.
+ *   - `y`: WORLD-SPACE Y in diorama units, NOT an integer elevation level
+ *     (`elevationLevels = y / ELEVATION_UNIT`). It is the rail-top centreline
+ *     height at this tile's centre and is always a multiple of 0.5.
+ *   - `heading`: travel direction ENTERING the tile centre (BuildRotation:
+ *     0° north / −Z, 90° east / +X, 180° south / +Z, 270° west / −X).
+ *     `turn_left` / `turn_right` rotate by ∓90° to produce the exit heading.
+ *   - `type`: piece shape; see TRACK_HEIGHT_DELTA and TRACK_EXIT_HEADING_DELTA.
+ *
+ * The next node (if open) must sit at the exit-heading neighbour tile with
+ * heading = exit heading and y = node.y + TRACK_HEIGHT_DELTA[node.type].
+ * Consumers MUST treat nodes as immutable read-only records.
+ */
+export interface TrackNode {
+  /** Integer tile column, 0..GRID_SIZE-1 (+X). */
+  readonly x: number;
+  /** Integer tile row, 0..GRID_SIZE-1 (+Z). */
+  readonly z: number;
+  /** World-space rail-top centreline Y at the tile centre (world units, multiple of 0.5; NOT an elevation level). */
+  readonly y: number;
+  /** Travel heading entering this piece (0=N, 90=E, 180=S, 270=W). */
+  readonly heading: BuildRotation;
+  /** Track piece shape occupying tile (x, z). */
+  readonly type: TrackPieceType;
+}
+
+// -----------------------------------------------------------------------------
+// Arc-length path & samples
+// -----------------------------------------------------------------------------
+
+/** Half-open arc-length interval [start, end) in world units. */
+export interface ArcLengthRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+/**
+ * One evaluated centreline sample. Provided both for the fixed CR parameter
+ * table (`CoasterPath.samples`) and for arbitrary arc-length lookups
+ * (`CoasterPath.sampleAtDistance`).
+ *
+ * Curvature sign conventions:
+ *   - `slopeAngle` θ = asin(tangent.y): positive while climbing.
+ *   - `verticalCurvature` = dθ/ds (radians per world unit): negative at a crest
+ *     (curving downward), positive in a valley.
+ *   - `lateralCurvature` = dψ/ds where ψ is horizontal travel heading
+ *     (`atan2(tangent.x, −tangent.z)`, clockwise from north): positive while
+ *     turning right (clockwise from above). Lateral acceleration magnitude is
+ *     `speed² * |lateralCurvature|`.
+ *
+ * `nodeIndex` / `pieceType` identify the piece owning the segment containing
+ * the sample (segment i = node i → node i+1, wrapping for the last node).
+ */
+export interface TrackSample {
+  /** Arc length from node 0's centre in [0, path.length) for closed paths. */
+  readonly distance: number;
+  /** World-space rail-top centreline position. */
+  readonly position: WorldPoint;
+  /** Unit tangent pointing in the direction of increasing distance. */
+  readonly tangent: WorldPoint;
+  /** Slope angle θ in radians: asin(tangent.y), + climbing. */
+  readonly slopeAngle: number;
+  /** Vertical curvature dθ/ds (radians per world unit), negative at a crest. */
+  readonly verticalCurvature: number;
+  /** Signed horizontal curvature dψ/ds (radians per world unit), + turning right. */
+  readonly lateralCurvature: number;
+  /** Zero-based index of the owning TrackNode / piece segment. */
+  readonly nodeIndex: number;
+  /** Piece type of the owning node. */
+  readonly pieceType: TrackPieceType;
+}
+
+/**
+ * Closed, arc-length-parameterized Catmull-Rom centreline of a finished circuit.
+ *
+ * Construction (locked; see spline conventions above):
+ *   - `controlPoints[i] = { x: nodes[i].x + 0.5, y: nodes[i].y, z: nodes[i].z + 0.5 }`;
+ *   - CR parameters: closed = true, curveType = 'catmullrom', tension = 0.5;
+ *   - `arcLengthDivisions = TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE * n`;
+ *   - cumulative arc-length table `lengths[0..divisions]` built from the CR
+ *     points at t = k / divisions (identical to Three.js `Curve.getLengths`);
+ *     `length = lengths[divisions]`;
+ *   - `samples[k]` (k = 0..divisions−1) are the CR samples at t = k / divisions
+ *     with `distance = lengths[k]` (no duplicate endpoint; the loop wraps to 0);
+ *   - `segmentLengths[i] = lengths[(i+1)*64] − lengths[i*64]` (64 intervals per
+ *     piece; sums to `length`);
+ *   - `stationRanges` merges contiguous station-piece segments into half-open
+ *     [start, end) spans. The builder enforces a contiguous station prefix
+ *     starting at node 0, so a valid circuit has exactly one range beginning at
+ *     0: `stationRanges[0] = { start: 0, end: stationLength }`.
+ *
+ * `sampleAtDistance(d)` normalizes d modulo `length` into [0, length) and maps
+ * it through the same cumulative table using Three.js's `getUtoTmapping`
+ * (binary search + linear interpolation), then evaluates the CR polynomial.
+ * Its `position` therefore matches Three.js's
+ * `curve.getPointAt(d / length)` (to floating-point rounding) when the
+ * renderer configures the same points, curveType, tension and
+ * `arcLengthDivisions`.
+ */
+export interface CoasterPath {
+  /** Always true for a finished coaster circuit. */
+  readonly closed: true;
+  /** n closed CR control points (one per TrackNode, in travel order). */
+  readonly controlPoints: readonly WorldPoint[];
+  /** Total arc length of the closed centreline in world units. */
+  readonly length: number;
+  /** Arc-length table divisions = TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE × nodes.length. */
+  readonly arcLengthDivisions: number;
+  /** Arc length per piece (node i → node i+1, wrapping); sums to `length`. */
+  readonly segmentLengths: readonly number[];
+  /** Contiguous station arc-length span(s); always starts at 0 for a valid circuit. */
+  readonly stationRanges: readonly ArcLengthRange[];
+  /** Fixed CR-parameter samples k = 0..arcLengthDivisions−1 (distance in [0, length)). */
+  readonly samples: readonly TrackSample[];
+  /** Highest centreline world Y along the circuit. */
+  readonly maxHeight: number;
+  /** Lowest centreline world Y along the circuit. */
+  readonly minHeight: number;
+  /** maxHeight − minHeight in world units. */
+  readonly maxDrop: number;
+
+  /** Sample at arc-length distance `d` (normalized modulo `length`). */
+  sampleAtDistance(distance: number): TrackSample;
+
+  /** Index of the TrackNode/piece segment owning arc-length `distance`. */
+  nodeIndexAtDistance(distance: number): number;
+}
+
+// -----------------------------------------------------------------------------
+// Physics constants (docs/SPEC.md §3)
+// -----------------------------------------------------------------------------
+
+/** Fixed deterministic 1D physics timestep in seconds (docs/SPEC.md §3: dt = 0.016 s). */
+export const PHYSICS_DT = 0.016;
+
+/** Gravity magnitude in m/s² (world units/s²) used by the 1D energy model. */
+export const GRAVITY = 9.81;
+
+/** Minimum speed in m/s enforced by a chain-lift piece (docs/SPEC.md §3). */
+export const CHAIN_LIFT_MIN_SPEED = 4.5;
+
+/** Speed in m/s held by the station launch drive during the initial departure pass. */
+export const STATION_LAUNCH_SPEED = 4.5;
+
+/** Deceleration in m/s² applied by station brakes to a returning train. */
+export const STATION_BRAKE_DECEL = 8.0;
+
+/** Linear rolling-resistance coefficient (1/s): contributes `−ROLLING_DRAG * v`. */
+export const ROLLING_DRAG = 0.02;
+
+/** Quadratic air-drag coefficient (1/m): contributes `−AIR_DRAG * v²`. */
+export const AIR_DRAG = 0.0015;
+
+/** Number of cars in a train (renderer draws a 3-car spline train). */
+export const TRAIN_CAR_COUNT = 3;
+
+/** Arc-length spacing in world units between consecutive car reference points. */
+export const TRAIN_CAR_SPACING = 0.5;
+
+/** Hard cap in simulated seconds for the deterministic rating calibration run. */
+export const RATINGS_SIM_MAX_SECONDS = 120;
+
+// -----------------------------------------------------------------------------
+// Ratings, trains & coaster
+// -----------------------------------------------------------------------------
+
+/**
+ * Measured physical stats of a test run, in world units (1 tile = 1 m) and
+ * seconds. Also the raw metrics from which CoasterRatings are scored.
+ */
+export interface TrainStats {
+  /** Highest speed reached along the run, m/s. */
+  readonly maxSpeed: number;
+  /** Largest peak-to-trough height drop experienced along the run, world units. */
+  readonly maxDrop: number;
+  /** Cumulative seconds spent in airtime (negative normal force) during the run. */
+  readonly airtimeSeconds: number;
+  /** Peak lateral acceleration magnitude in g (`v²·|lateralCurvature| / GRAVITY`). */
+  readonly maxLateralG: number;
+}
+
+/**
+ * Rider ratings in [0, 10] plus the raw metrics they were computed from.
+ *
+ * Score formulas (deterministic; each term normalised to [0, 1], result
+ * clamped to [0, 10] and rounded to 2 decimal places):
+ *   sSpeed = clamp(maxSpeed / 20, 0, 1)
+ *   sDrop  = clamp(maxDrop / 8, 0, 1)
+ *   sAir   = clamp(airtimeSeconds / 2, 0, 1)
+ *   sLat   = clamp(maxLateralG / 2.5, 0, 1)
+ *   excitement = clamp(10 * (0.40*sSpeed + 0.25*sDrop + 0.20*sAir + 0.15*sLat), 0, 10)
+ *   intensity  = clamp(10 * (0.45*sSpeed + 0.30*sDrop + 0.25*sLat), 0, 10)
+ *   nausea     = clamp(10 * (0.50*sLat + 0.30*sAir + 0.20*sSpeed), 0, 10)
+ *
+ * `Coaster.ratings` is computed deterministically when the circuit closes by
+ * running the same fixed-step 1D physics model headlessly from dispatch
+ * (distance 0, STATION_LAUNCH_SPEED, PHYSICS_DT) until completed/stalled or
+ * RATINGS_SIM_MAX_SECONDS, then applying the formulas above to the measured
+ * metrics (partial-run metrics if it stalls). No randomness, no wall-clock
+ * time.
+ */
+export interface CoasterRatings extends TrainStats {
+  /** Excitement score in [0, 10]. */
+  readonly excitement: number;
+  /** Intensity score in [0, 10]. */
+  readonly intensity: number;
+  /** Nausea score in [0, 10]. */
+  readonly nausea: number;
+}
+
+/** Test-train lifecycle state. */
+export type TrainState = 'idle' | 'running' | 'completed' | 'stalled';
+
+/**
+ * One test train (M3: a single free auto-dispatched test train, 3 cars).
+ * Immutable read-only snapshot updated per fixed physics tick.
+ *
+ * Reference point = LEAD car (car index 0):
+ *   - `distance` is the lead car's arc length in [0, path.length);
+ *   - `carDistances[k] = wrap(distance − k * TRAIN_CAR_SPACING, path.length)`
+ *     for k = 0..TRAIN_CAR_COUNT−1 (index 0 = lead, last = tail).
+ *
+ * States:
+ *   - 'idle':      parked at station (distance 0), speed 0, awaiting dispatch;
+ *   - 'running':   a free test run is in progress;
+ *   - 'completed': returned to the station and braked to 0 m/s;
+ *   - 'stalled':   speed reached <= 0 outside a station piece.
+ */
+export interface CoasterTrain {
+  /** 1-based train id (monotonic per physics instance; M3 single train = 1). */
+  readonly id: number;
+  /** Lifecycle state. */
+  readonly state: TrainState;
+  /** Lead-car arc-length position in [0, path.length). */
+  readonly distance: number;
+  /** Speed along the track in m/s (non-negative). */
+  readonly speed: number;
+  /** Net longitudinal acceleration used in the last tick, m/s². */
+  readonly acceleration: number;
+  /** Car arc-length positions, length TRAIN_CAR_COUNT: [lead, mid, tail]. */
+  readonly carDistances: readonly number[];
+  /** True while the lead car is over a `station` piece. */
+  readonly onStation: boolean;
+  /** True while the lead car is over a `chain_lift` piece. */
+  readonly onChainLift: boolean;
+  /** Number of complete wraps around the circuit since dispatch (0 on departure pass). */
+  readonly laps: number;
+  /** Simulated seconds since dispatch (reset on dispatch). */
+  readonly elapsedSeconds: number;
+  /** Actual stats accumulated during the current run. */
+  readonly stats: TrainStats;
+}
+
+/**
+ * One closed, validated roller coaster circuit (immutable snapshot).
+ *
+ * Built automatically by `CoasterBuilder` when a placed piece's exit returns
+ * to node 0's tile with matching heading and height. Once created it is never
+ * mutated; undo/clear make the builder return `null` (and the next closure
+ * gets a new monotonic `id`).
+ */
+export interface Coaster {
+  /** 1-based monotonic id per CoasterBuilder instance (assigned on each closure). */
+  readonly id: number;
+  /** Validated nodes in travel order; node 0 is the first `station` piece. */
+  readonly nodes: readonly TrackNode[];
+  /** Closed CR path and arc-length lookup. */
+  readonly path: CoasterPath;
+  /** Convenience copy of `path.length`. */
+  readonly length: number;
+  /** Deterministic ratings and metrics (calibrated at closure). */
+  readonly ratings: CoasterRatings;
+  /** Highest node/centreline world Y. */
+  readonly maxHeight: number;
+  /** Lowest node/centreline world Y. */
+  readonly minHeight: number;
+  /** maxHeight − minHeight (world units). */
+  readonly maxDrop: number;
+}
+
+// -----------------------------------------------------------------------------
+// CoasterMap — track occupancy extension of ParkMap (implemented by WorldMap in
+// T3.1)
+// -----------------------------------------------------------------------------
+
+/**
+ * Track-tile occupancy extension of `ParkMap`. Implemented by the same
+ * `WorldMap` class in T3.1 (additive methods; M2 behaviour unchanged).
+ *
+ * Rules (mirror the M2 path rules):
+ *  - `canPlaceTrackTile(x, z)` is true iff (x, z) is an integer in-bounds tile
+ *    with `occupancy === 'empty'` and `surface !== 'water'` (dry tile).
+ *  - `placeTrackTile(x, z)` sets `occupancy = 'track'`, bumps `revision` by 1
+ *    and returns true iff the tile was placeable; otherwise no mutation / no
+ *    revision bump and returns false.
+ *  - `clearTrackTile(x, z)` resets a tile with `occupancy === 'track'` to
+ *    `'empty'`, bumps `revision` by 1 and returns true; otherwise false with
+ *    no mutation.
+ *  - Track tiles are non-walkable (guests path only on 'path'/'entrance'),
+ *    cannot be overwritten by paths/stalls, and their corners are protected
+ *    from terrain edits by the existing occupied-corner rule (any occupancy
+ *    other than 'empty' protects its corners).
+ */
+export interface CoasterMap extends ParkMap {
+  /** True iff (x, z) is an integer in-bounds empty dry tile. */
+  canPlaceTrackTile(x: number, z: number): boolean;
+  /** Marks an empty dry in-bounds tile as 'track' (bumps revision once). */
+  placeTrackTile(x: number, z: number): boolean;
+  /** Clears a 'track' tile back to 'empty' (bumps revision once). */
+  clearTrackTile(x: number, z: number): boolean;
+}
+
+// -----------------------------------------------------------------------------
+// CoasterBuilder — chain placement, validation and preview
+// -----------------------------------------------------------------------------
+
+/**
+ * Why a candidate track piece cannot be placed. Validation order (first
+ * failing rule wins, so `getPlacementError` is deterministic):
+ *   1. `already-closed`          — builder already holds a closed circuit;
+ *   2. `out-of-bounds`           — x/z not integers in [0, GRID_SIZE-1];
+ *   3. `must-start-with-station` — empty chain and `type !== 'station'`;
+ *   4. `not-next-tile`           — non-empty chain and (x,z) is not the exit tile of the last node;
+ *   5. `heading-mismatch`        — non-empty chain and heading is not the last node's exit heading;
+ *   6. `station-not-contiguous`  — `type === 'station'` after a non-station piece was placed
+ *                                  (stations must form a contiguous prefix starting at node 0);
+ *   7. `tile-occupied`           — target tile occupancy !== 'empty' (paths, stalls, entrance, exit, track);
+ *   8. `water`                   — target tile surface === 'water';
+ *   9. `terrain-clearance`       — derived node.y < maxTerrainCornerY + TRACK_CLEARANCE_Y;
+ *  10. `exit-out-of-bounds`      — the piece's exit tile falls outside the map;
+ *  11. `exit-blocked`            — the exit tile is occupied and does not form a valid
+ *                                  closure back to node 0 (same tile, heading and y).
+ *
+ * A candidate whose exit returns to node 0's tile with matching heading and y
+ * passes check 11 as a valid closure; `placePiece` then appends the node and
+ * auto-closes the circuit.
+ */
+export type TrackPlacementError =
+  | 'already-closed'
+  | 'out-of-bounds'
+  | 'must-start-with-station'
+  | 'not-next-tile'
+  | 'heading-mismatch'
+  | 'station-not-contiguous'
+  | 'tile-occupied'
+  | 'water'
+  | 'terrain-clearance'
+  | 'exit-out-of-bounds'
+  | 'exit-blocked';
+
+/** Expected next piece anchor when a chain is open and non-empty. */
+export interface TrackPlacementHint {
+  /** Exit tile of the last node (where the next piece must be placed). */
+  readonly x: number;
+  /** Exit tile row. */
+  readonly z: number;
+  /** Required entry heading for the next piece (= last node's exit heading). */
+  readonly heading: BuildRotation;
+  /** Required node centre height (= last node's y + TRACK_HEIGHT_DELTA[last.type]). */
+  readonly y: number;
+}
+
+/** Result of validating/previewing a candidate piece (pure, no mutation). */
+export interface TrackPreview {
+  /** True iff `placePiece` with the same arguments would succeed. */
+  readonly valid: boolean;
+  /** First failing validation rule (in the order documented on TrackPlacementError), or null when valid. */
+  readonly error: TrackPlacementError | null;
+  /**
+   * Candidate node with derived y, or null when coordinates are invalid or
+   * the chain is already closed. Computed even when validity fails for
+   * tile/terrain/exit reasons so the renderer can draw an invalid ghost.
+   */
+  readonly node: TrackNode | null;
+  /** True iff `valid` and appending this node closes the circuit. */
+  readonly closesCircuit: boolean;
+  /**
+   * World-space control points for the ghost segment: `[]` when node is null;
+   * `[candidateCentre]` for the first node; `[previousCentre, candidateCentre]`
+   * for later nodes.
+   */
+  readonly points: readonly WorldPoint[];
+  /**
+   * Vertical clearance margin in world units: `node.y − (maxTerrainCornerY +
+   * TRACK_CLEARANCE_Y)`; null when node is null (non-negative when valid).
+   */
+  readonly clearance: number | null;
+}
+
+/**
+ * Builder contract for a single closed coaster circuit. Concrete class (T3.1):
+ *
+ *   // src/core/coaster/CoasterBuilder.ts
+ *   import type { CoasterBuilder as CoasterBuilderContract } from '../types.ts';
+ *   export class CoasterBuilder implements CoasterBuilderContract {
+ *     constructor(map: CoasterMap) { ... }
+ *   }
+ *
+ * Placement model & rules:
+ *  - The chain starts empty. The FIRST piece MUST be a `station`; its y is
+ *    auto-selected as `maxTerrainCornerY(tile) + TRACK_CLEARANCE_Y` (the tile's
+ *    highest terrain corner in world Y plus 0.5). Its heading is caller-supplied.
+ *  - Each subsequent piece must be placed on the previous piece's exit tile
+ *    with the previous exit heading; its y is derived as `prev.y +
+ *    TRACK_HEIGHT_DELTA[prev.type]`. `station` pieces may only extend the
+ *    contiguous station prefix at the start of the chain.
+ *  - Every successful placement occupies the piece's tile via
+ *    `map.placeTrackTile(x, z)` (occupancy `'track'`, protected from paths,
+ *    stalls and terrain edits) and bumps `revision` once.
+ *  - After appending a piece, if its exit state (tile, heading, y) equals
+ *    node 0's (tile, heading, y), the circuit closes automatically:
+ *    `isClosed()` becomes true and `getCoaster()` returns the new immutable
+ *    `Coaster` (id monotonic per builder). A closed circuit can be reopened via
+ *    `undo()`.
+ *  - Minimum workable loop: a 3×2 ring of 6 tiles closes with `station` at
+ *    (11,10) heading 90°, `turn_right` at (12,10) 90°, `turn_right` at (12,11)
+ *    180°, `flat` at (11,11) 270°, `turn_right` at (10,11) 270°, `turn_right`
+ *    at (10,10) 0° (all y = 2.0 on base level-3 terrain) — its final exit
+ *    returns to (11,10) heading 90° y 2.0. Slope circuits must balance rises
+ *    and falls (e.g. 1 chain_lift + 1 slope_down).
+ *  - `undo()` removes the last node and clears its track occupancy; if the
+ *    circuit was closed, reopens it (`getCoaster() === null`). `clear()` removes
+ *    all nodes and clears all their track occupancy.
+ *  - Pure and headless: no economy/money changes in M3 (test runs and building
+ *    are free; M4 adds ride operations), no randomness, no DOM/three.
+ *  - All returned nodes/previews are read-only snapshots; consumers must not
+ *    mutate them or call the mutators except the Lane 3 app loop.
+ */
+export interface CoasterBuilder {
+  /** Monotonic counter bumped by every successful placePiece/undo/clear. */
+  readonly revision: number;
+  /** Current chain in travel order (empty → [], closed circuit → its nodes). Live read-only view. */
+  getNodes(): readonly TrackNode[];
+  /** True iff the chain currently forms a closed valid circuit. */
+  isClosed(): boolean;
+  /** The closed coaster snapshot, or null while the chain is empty/open. */
+  getCoaster(): Coaster | null;
+  /** Expected next tile/heading/y for an open non-empty chain; null when empty or closed. */
+  getNextPlacement(): TrackPlacementHint | null;
+  /** First failing rule for a candidate (see TrackPlacementError), or null when placeable. */
+  getPlacementError(
+    x: number,
+    z: number,
+    type: TrackPieceType,
+    heading: BuildRotation,
+  ): TrackPlacementError | null;
+  /** True iff placePiece(x, z, type, heading) would succeed. */
+  canPlacePiece(x: number, z: number, type: TrackPieceType, heading: BuildRotation): boolean;
+  /** Pure validation + ghost preview for a candidate piece (no mutation). */
+  previewPiece(x: number, z: number, type: TrackPieceType, heading: BuildRotation): TrackPreview;
+  /** Validates and appends a piece; returns the placed node or null on rejection. */
+  placePiece(x: number, z: number, type: TrackPieceType, heading: BuildRotation): TrackNode | null;
+  /** Removes the most recently placed node (reopening a closed circuit) and clears its tile occupancy. */
+  undo(): TrackNode | null;
+  /** Removes every node and clears its tile occupancy; keeps the builder reusable. */
+  clear(): void;
+}
+
+// -----------------------------------------------------------------------------
+// CoasterPhysics — deterministic dt = 0.016 s 1D physics
+// -----------------------------------------------------------------------------
+
+/** Construction options for `CoasterPhysics`. */
+export interface CoasterPhysicsOptions {
+  /**
+   * Automatically dispatch a free test run when a non-null coaster is supplied
+   * via the constructor or `setCoaster()` (default true — M3 auto-dispatches on
+   * circuit completion; M4 will gate dispatch behind station operations).
+   */
+  readonly autoDispatch?: boolean;
+}
+
+/**
+ * Deterministic 1D energy physics for a closed coaster circuit. Concrete class
+ * (T3.1):
+ *
+ *   // src/core/coaster/CoasterPhysics.ts
+ *   import type { CoasterPhysics as CoasterPhysicsContract } from '../types.ts';
+ *   export class CoasterPhysics implements CoasterPhysicsContract {
+ *     constructor(coaster?: Coaster | null, options?: CoasterPhysicsOptions) { ... }
+ *   }
+ *
+ * App wiring (T3.3): after each successful builder placement, compare
+ * `builder.getCoaster()`; when a new non-null coaster appears (new `id`), call
+ * `physics.setCoaster(coaster)`. With default `autoDispatch: true` the free M3
+ * test train starts immediately (`state = 'running'`). Each fixed simulation
+ * step calls `physics.tick(PHYSICS_DT)` (dt = 0.016 s); non-finite or
+ * non-positive dt is ignored. M3 charges no money for building or test runs.
+ *
+ * Physics rules (deterministic fixed-step model):
+ *   Let s be the lead-car arc-length position and sample = path.sampleAtDistance(s).
+ *   The train moves forward only; speed v >= 0.
+ *
+ *   1. Acceleration:
+ *        a = −GRAVITY * sin(sample.slopeAngle)
+ *            − ROLLING_DRAG * v
+ *            − AIR_DRAG * v²
+ *        and, when the lead car is over a `station` piece on the return pass
+ *        (laps >= 1), additionally `−STATION_BRAKE_DECEL`.
+ *   2. Semi-implicit Euler integration: `v ← v + a * dt`.
+ *   3. Piece overrides (lead car's piece):
+ *        - `station` on the departure pass (laps === 0): station launch drive
+ *          holds `v ← max(v, STATION_LAUNCH_SPEED)` (no braking);
+ *        - `chain_lift`: chain holds `v ← max(v, CHAIN_LIFT_MIN_SPEED)` (4.5 m/s);
+ *        - `station` on the return pass (laps >= 1): brakes as in step 1.
+ *   4. Zero-speed outcomes:
+ *        - `v <= 0` while over a station piece on the return pass → v = 0,
+ *          state = 'completed' (station brakes to 0 m/s);
+ *        - `v <= 0` anywhere else (outside station) → v = 0, state = 'stalled'
+ *          (stall detection).
+ *   5. Advance: s ← s + v * dt. Wrap modulo `path.length`; each wrap increments
+ *      `laps`. On a return pass, if the lead car would cross the station
+ *      range's `end` before reaching v = 0, the station end-stop clamps
+ *      v = 0, s = stationEnd and state = 'completed'.
+ *   6. Update stats from the new sample and speed:
+ *        - maxSpeed = max(maxSpeed, v);
+ *        - maxDrop = max over the run of (highest Y visited so far − current Y);
+ *        - airtime: when `GRAVITY * cos(slopeAngle) + v² * verticalCurvature < 0`
+ *          add dt to airtimeSeconds (negative normal force over a crest);
+ *        - maxLateralG = max(maxLateralG, v² * |lateralCurvature| / GRAVITY);
+ *        - elapsedSeconds += dt; recompute carDistances.
+ *
+ * The same fixed-step stepper is used to calibrate `Coaster.ratings` at closure
+ * (a headless free test run until completed/stalled or RATINGS_SIM_MAX_SECONDS),
+ * so ratings are deterministic and independent of rendering cadence. `tick()`
+ * is a no-op unless the train is 'running'.
+ */
+export interface CoasterPhysics {
+  /** Currently loaded coaster, or null. */
+  readonly coaster: Coaster | null;
+  /** Current read-only train snapshot, or null when no coaster is loaded. */
+  readonly train: CoasterTrain | null;
+  /** True iff the train state is 'running'. */
+  readonly running: boolean;
+  /**
+   * Load/replace the circuit and reset the train to 'idle' at the station. With
+   * `options.autoDispatch !== false`, a non-null coaster immediately dispatches
+   * the free test train (`state = 'running'` at distance 0, speed
+   * STATION_LAUNCH_SPEED). Passing null clears the circuit and train.
+   */
+  setCoaster(coaster: Coaster | null): void;
+  /**
+   * Dispatch the test train from the station (free in M3): resets distance to 0,
+   * speed to STATION_LAUNCH_SPEED, laps/stat counters, state = 'running'.
+   * Returns false when no coaster is loaded or a run is already in progress.
+   */
+  dispatch(): boolean;
+  /** Resets the train to 'idle' at distance 0/speed 0 (keeps the coaster loaded). */
+  reset(): void;
+  /** Advance by `dt` seconds (default PHYSICS_DT = 0.016). Invalid dt or non-running train is ignored. */
+  tick(dt?: number): void;
+}
+
+// -----------------------------------------------------------------------------
+// Renderer / HUD read-only views and M3 HUD picker state
+// -----------------------------------------------------------------------------
+
+/**
+ * Read-only aggregate consumed by Lane 2's coaster renderer (never mutated):
+ * the closed circuit, the current ghost preview (or null), and the live test
+ * train snapshot (or null). Lane 3's main.ts can expose an object literal
+ * combining `builder.getCoaster()`, the latest hover preview, and
+ * `physics.train`.
+ */
+export interface CoasterView {
+  /** Closed circuit to render, or null while the chain is open/empty. */
+  getCoaster(): Coaster | null;
+  /** Current ghost piece preview from hover, or null when none. */
+  getPreview(): TrackPreview | null;
+  /** Current test train snapshot, or null when not dispatched. */
+  getTrain(): CoasterTrain | null;
+}
+
+/** Coaster palette entries in dock order (station first; see TRACK_PIECE_TYPES). */
+export const COASTER_PIECE_TYPES: readonly TrackPieceType[] = TRACK_PIECE_TYPES;
+
+/**
+ * M3 coaster picker state, kept SEPARATE from the M2 `BuildToolMode` union so
+ * the M2 HUD/build contracts compile unchanged. When `active` is true, map
+ * clicks route to the coaster builder with `pieceType`; the first piece uses
+ * `heading` (R cycles BUILD_ROTATIONS), subsequent headings follow the chain.
+ */
+export interface CoasterPickerState {
+  /** True when the coaster build tool/palette is active. */
+  readonly active: boolean;
+  /** Currently selected track piece to place on the next valid tile. */
+  readonly pieceType: TrackPieceType;
+  /** Base heading for the first piece (BuildRotation; 0=N, 90=E, 180=S, 270=W). */
+  readonly heading: BuildRotation;
+}
+
+/**
+ * M3 HUD aggregate state: the M2 `BuildParkState` plus the separate coaster
+ * picker and read-only coaster/train summary. Lane 3 may widen `HudOverlay`
+ * to render this in T3.3 without changing the M2 contract.
+ */
+export interface CoasterParkState extends BuildParkState {
+  /** Coaster palette/picker state. */
+  readonly coaster: CoasterPickerState;
+  /** Current builder chain length in pieces (0 when empty). */
+  readonly coasterNodeCount: number;
+  /** True once the chain is a closed circuit. */
+  readonly coasterClosed: boolean;
+  /** Ratings of the closed coaster, or null while open/empty. */
+  readonly coasterRatings: CoasterRatings | null;
+  /** Current test-train state, or null when no coaster/train. */
+  readonly trainState: TrainState | null;
+  /** Current test-train speed in m/s (0 when idle/stalled/completed or null). */
+  readonly trainSpeed: number;
 }

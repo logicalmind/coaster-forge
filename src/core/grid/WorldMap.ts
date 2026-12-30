@@ -42,8 +42,8 @@ import {
   TILE_SIZE,
   WATER_LEVEL,
   type BuildRotation,
+  type CoasterMap as CoasterMapContract,
   type GridPos,
-  type ParkMap as ParkMapContract,
   type StallEntity,
   type StallType,
   type Tile,
@@ -101,7 +101,7 @@ type CornerSeed = readonly [number, number];
  * Implements the `ParkMap` contract (which extends `WorldMap`) declared in
  * `src/core/types.ts`.
  */
-export class WorldMap implements ParkMapContract {
+export class WorldMap implements CoasterMapContract {
   readonly width = GRID_SIZE;
   readonly height = GRID_SIZE;
 
@@ -397,6 +397,42 @@ export class WorldMap implements ParkMapContract {
   getStallAt(x: number, z: number): StallEntity | null {
     if (!this.isInBounds(x, z)) return null;
     return this.stallByTile.get(z * GRID_SIZE + x) ?? null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 3 — CoasterMap: track tile occupancy
+  // ---------------------------------------------------------------------------
+
+  /** True iff (x, z) is an integer in-bounds empty dry tile. */
+  canPlaceTrackTile(x: number, z: number): boolean {
+    if (!this.isInBounds(x, z)) return false;
+    const tile = this.tiles[z * GRID_SIZE + x];
+    return tile.occupancy === 'empty' && tile.surface !== 'water';
+  }
+
+  /**
+   * Marks an empty dry in-bounds tile as 'track'. Returns `true` iff the tile
+   * changed from 'empty' to 'track', bumping `revision` once; otherwise makes
+   * no mutation and returns `false`.
+   */
+  placeTrackTile(x: number, z: number): boolean {
+    if (!this.canPlaceTrackTile(x, z)) return false;
+    this.tiles[z * GRID_SIZE + x].occupancy = 'track';
+    this.rev += 1;
+    return true;
+  }
+
+  /**
+   * Clears a 'track' tile back to 'empty', bumping `revision` once. Returns
+   * `true` iff the tile was a track tile; otherwise no mutation and `false`.
+   */
+  clearTrackTile(x: number, z: number): boolean {
+    if (!this.isInBounds(x, z)) return false;
+    const tile = this.tiles[z * GRID_SIZE + x];
+    if (tile.occupancy !== 'track') return false;
+    tile.occupancy = 'empty';
+    this.rev += 1;
+    return true;
   }
 
   // ---------------------------------------------------------------------------

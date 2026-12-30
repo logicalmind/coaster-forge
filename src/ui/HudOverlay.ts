@@ -1,18 +1,26 @@
 /**
- * CoasterForge — Frosted-glass HUD overlay (Lane 3, T1.3; M2 build tools T2.3).
+ * CoasterForge — Frosted-glass HUD overlay (Lane 3, T1.3; M2 build tools T2.3;
+ * M3 coaster builder dock T3.3).
  *
- * Builds and maintains the two glass panels declared in `index.html`:
+ * Builds and maintains the glass panels declared in `index.html`:
  *   • top bar  — Cash / Guests stat chips + Pause / 1× / 3× speed buttons
  *   • dock     — Inspect / Raise / Lower terrain tools + Path ($15) and
- *                Burger / Drinks / Restroom ($300) build tools + the build
- *                orientation indicator (R / click cycles 0° → 90° → 180° → 270°)
+ *                Burger / Drinks / Restroom ($300) build tools + the Coaster
+ *                builder toggle + the build orientation indicator (R cycles
+ *                0° → 90° → 180° → 270°)
+ *   • coaster panel (M3, shown while the coaster builder is active) —
+ *                accessible palette of every locked track piece type, next
+ *                tile/heading guidance, invalid-placement status, circuit
+ *                ratings, test-train state, and Undo / Clear / Run-test
+ *                controls.
  *
  * The overlay is pure presentation: it owns no simulation truth. `main.ts`
- * feeds it a read-only `BuildParkState` snapshot each frame via `update()`;
- * DOM writes only happen when a rendered value actually changes (no per-frame
- * churn). Discrete user-facing events (tool/speed/orientation switches,
- * rejected edits) are announced through a polite live region — never every
- * frame.
+ * feeds it a read-only `HudCoasterState` snapshot each frame via `update()`
+ * (a Lane-3 widening of the locked `CoasterParkState` with the live builder
+ * placement hint and current placement error); DOM writes only happen when a
+ * rendered value actually changes (no per-frame churn). Discrete user-facing
+ * events (tool/speed/orientation/piece switches, rejected edits) are announced
+ * through a polite live region — never every frame.
  *
  * Accessibility (Modern Web Guidance):
  *   • semantic landmarks (`<header>` / `<footer>`) with labelled toolbars;
@@ -20,19 +28,24 @@
  *     `aria-pressed` toggle state; the rotate control exposes
  *     `aria-keyshortcuts="R"` so its keyboard alternate is discoverable;
  *   • decorative inline SVG icons are `aria-hidden="true"`;
- *   • ≥44px hit targets and `:focus-visible` outlines live in `style.css`.
+ *   • ≥44px hit targets and `:focus-visible` outlines live in `style.css`;
+ *   • disabled Undo/Clear buttons use the native `disabled` attribute.
  */
 
 import {
   BUILD_TOOL_COSTS,
   BUILD_TOOL_MODES,
+  COASTER_PIECE_TYPES,
   SIM_SPEEDS,
 } from '../core/types';
 import type {
-  BuildParkState,
   BuildRotation,
   BuildToolMode,
+  CoasterParkState,
   SimSpeed,
+  TrackPieceType,
+  TrackPlacementError,
+  TrackPlacementHint,
 } from '../core/types';
 
 /** DOM mount points declared in index.html. */
@@ -45,12 +58,35 @@ export interface HudMount {
   status: HTMLElement;
 }
 
+/**
+ * Lane-3 HUD input state: the locked M3 `CoasterParkState` plus the two live
+ * builder facts the guidance row renders (next-tile hint and the current
+ * invalid-placement reason). `CoasterParkState` itself is a superset of the M2
+ * `BuildParkState`, so every M2 field keeps its original meaning.
+ */
+export interface HudCoasterState extends CoasterParkState {
+  /** Expected next placement for an open non-empty chain; null when empty/closed. */
+  readonly placementHint: TrackPlacementHint | null;
+  /** Current invalid-placement reason (hover preview or last refused click), or null. */
+  readonly placementError: TrackPlacementError | null;
+}
+
 /** User-intent callbacks routed back to the app (main.ts owns selection). */
 export interface HudHandlers {
   onToolSelected(tool: BuildToolMode): void;
   onSpeedSelected(speed: SimSpeed): void;
   /** R key or rotate-control activation: cycle the build orientation. */
   onRotateRequested(): void;
+  /** M3: toggle the coaster builder palette/tool. */
+  onCoasterModeToggled(active: boolean): void;
+  /** M3: select a track piece type in the palette. */
+  onPieceSelected(piece: TrackPieceType): void;
+  /** M3: undo the most recently placed track piece. */
+  onUndoRequested(): void;
+  /** M3: clear the whole coaster chain. */
+  onClearRequested(): void;
+  /** M3: re-dispatch the free test train for a closed circuit. */
+  onRunTestRequested(): void;
 }
 
 const SPEED_LABELS: Record<SimSpeed, string> = { 0: 'Pause', 1: '1×', 3: '3×' };
@@ -103,6 +139,40 @@ const ROTATION_FACES: Record<BuildRotation, { compass: string; name: string }> =
   270: { compass: 'W', name: 'west' },
 };
 
+/** Visible + spoken names for every locked track piece type (M3 palette). */
+export const PIECE_LABELS: Readonly<Record<TrackPieceType, string>> = {
+  station: 'Station',
+  flat: 'Flat',
+  chain_lift: 'Chain lift',
+  slope_up: 'Slope up',
+  slope_down: 'Slope down',
+  turn_left: 'Turn left',
+  turn_right: 'Turn right',
+};
+
+/**
+ * Human-readable status for each locked `TrackPlacementError`, shared by the
+ * HUD guidance row and main.ts click announcements (single source of truth).
+ */
+export const PLACEMENT_ERROR_MESSAGES: Readonly<Record<TrackPlacementError, string>> = {
+  'already-closed': 'Circuit is already closed — undo a piece to edit it',
+  'out-of-bounds': 'That spot is outside the park',
+  'must-start-with-station': 'Start the circuit with a station piece',
+  'not-next-tile': 'Track must extend from the highlighted next tile',
+  'heading-mismatch': 'Heading must match the end of the track',
+  'station-not-contiguous': 'Station pieces only extend the start of the circuit',
+  'tile-occupied': 'That tile is already occupied',
+  water: 'Track cannot be built over water',
+  'terrain-clearance': 'Not enough clearance above the terrain there',
+  'exit-out-of-bounds': 'The piece would exit the park boundary',
+  'exit-blocked': 'The exit tile is blocked',
+};
+
+/** Map a locked placement error to its spoken/visible description. */
+export function describePlacementError(error: TrackPlacementError): string {
+  return PLACEMENT_ERROR_MESSAGES[error];
+}
+
 /** Inline SVG icon set — procedural, decorative, hidden from assistive tech. */
 const ICONS = {
   coin: '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v10M15 9.5c-.7-1-1.8-1.5-3-1.5-1.7 0-3 .9-3 2.25S10.3 12.5 12 12.5s3 .9 3 2.25-1.3 2.25-3 2.25c-1.2 0-2.3-.5-3-1.5"/></svg>',
@@ -125,6 +195,26 @@ const ICONS = {
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="3.5" width="13" height="17" rx="1.5"/><circle cx="15" cy="12" r="1"/></svg>',
   rotate:
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 4.5v6h-6"/><path d="M20.9 15a9 9 0 1 1-21.4-9.36L21.5 10.5"/></svg>',
+  // --- M3 coaster pieces + controls (procedural, decorative) ----------------
+  coaster:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18c4-9 8-13 12-13 4 0 6 3 6 6"/><path d="M3 18h6M13 18h8"/><circle cx="7" cy="18" r="2.2"/><circle cx="17" cy="18" r="2.2"/></svg>',
+  station:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 20V9l7-5 7 5v11"/><path d="M10 20v-5h4v5"/><path d="M3 20h18"/></svg>',
+  flat: '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13h18"/><path d="M7 10v6M12 10v6M17 10v6"/></svg>',
+  chain_lift:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19 20 7"/><circle cx="8.5" cy="15.6" r="1.1" fill="currentColor" stroke="none"/><circle cx="12" cy="13" r="1.1" fill="currentColor" stroke="none"/><circle cx="15.5" cy="10.4" r="1.1" fill="currentColor" stroke="none"/></svg>',
+  slope_up:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 18 14-12"/><path d="M13 6h5v5"/><path d="M4 21h16"/></svg>',
+  slope_down:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 14 12"/><path d="M13 18h5v-5"/><path d="M4 21h16"/></svg>',
+  turn_left:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 20v-6a7 7 0 0 0-7-7H8"/><path d="m11 4-3 3 3 3"/></svg>',
+  turn_right:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 20v-6a7 7 0 0 1 7-7h5"/><path d="m14 4 3 3-3 3"/></svg>',
+  undo: '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5 3 10l5 5"/><path d="M3 10h11a6 6 0 0 1 0 12h-4"/></svg>',
+  clear:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="m6 7 1 13h10l1-13"/><path d="M10 11v6M14 11v6"/></svg>',
+  play: '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4.5v15l13-7.5Z"/></svg>',
 } as const;
 
 function formatCash(cash: number): string {
@@ -142,12 +232,32 @@ export class HudOverlay {
   private readonly speedButtons: ReadonlyMap<SimSpeed, HTMLButtonElement>;
   private readonly toolButtons: ReadonlyMap<BuildToolMode, HTMLButtonElement>;
 
+  // --- M3 coaster dock elements ---------------------------------------------
+  private readonly coasterToggleButton: HTMLButtonElement;
+  private readonly coasterPanel: HTMLElement;
+  private readonly pieceButtons: ReadonlyMap<TrackPieceType, HTMLButtonElement>;
+  private readonly guideValue: HTMLElement;
+  private readonly piecesChip: HTMLElement;
+  private readonly ratingsChip: HTMLElement;
+  private readonly trainChip: HTMLElement;
+  private readonly undoButton: HTMLButtonElement;
+  private readonly clearButton: HTMLButtonElement;
+  private readonly runTestButton: HTMLButtonElement;
+
   /** Rendered-value cache: DOM writes happen only on change. */
   private lastCash: number | null = null;
   private lastGuests: number | null = null;
   private lastTool: BuildToolMode | null = null;
   private lastSpeed: SimSpeed | null = null;
   private lastRotation: BuildRotation | null = null;
+  private lastCoasterActive: boolean | null = null;
+  private lastPiece: TrackPieceType | null = null;
+  private lastNodeCount: number | null = null;
+  private lastRatingsKey: string | null = null;
+  private lastTrainKey: string | null = null;
+  private lastHintKey: string | null = null;
+  /** True until the first update() so initial state is never announced. */
+  private primed = false;
 
   constructor(mount: HudMount, handlers: HudHandlers) {
     this.mount = mount;
@@ -157,9 +267,22 @@ export class HudOverlay {
     this.cashValue = top.cashValue;
     this.guestsValue = top.guestsValue;
     this.speedButtons = top.speedButtons;
+
     const dock = this.buildToolDock(mount.bottom);
     this.toolButtons = dock.toolButtons;
     this.rotationValue = dock.rotationValue;
+    this.coasterToggleButton = dock.coasterToggleButton;
+
+    const panel = this.buildCoasterPanel(mount.bottom);
+    this.coasterPanel = panel.panel;
+    this.pieceButtons = panel.pieceButtons;
+    this.guideValue = panel.guideValue;
+    this.piecesChip = panel.piecesChip;
+    this.ratingsChip = panel.ratingsChip;
+    this.trainChip = panel.trainChip;
+    this.undoButton = panel.undoButton;
+    this.clearButton = panel.clearButton;
+    this.runTestButton = panel.runTestButton;
   }
 
   // --- Construction ---------------------------------------------------------
@@ -244,12 +367,14 @@ export class HudOverlay {
 
   /**
    * Bottom dock: terrain tools + M2 build tools (Path / Burger / Drinks /
-   * Restroom) in the canonical `BUILD_TOOL_MODES` order, then a separator and
-   * the build-orientation indicator (click or press R to cycle).
+   * Restroom) in the canonical `BUILD_TOOL_MODES` order, then the M3 Coaster
+   * builder toggle, a separator and the build-orientation indicator (click or
+   * press R to cycle).
    */
   private buildToolDock(bottom: HTMLElement): {
     toolButtons: Map<BuildToolMode, HTMLButtonElement>;
     rotationValue: HTMLElement;
+    coasterToggleButton: HTMLButtonElement;
   } {
     const bar = document.createElement('div');
     bar.className = 'hud-bar';
@@ -279,6 +404,27 @@ export class HudOverlay {
 
     bar.append(this.makeSeparator());
 
+    // M3 coaster builder toggle: reveals/hides the track-piece palette panel.
+    const coasterToggle = document.createElement('button');
+    coasterToggle.type = 'button';
+    coasterToggle.className = 'hud-coaster-toggle';
+    coasterToggle.dataset.action = 'coaster';
+    coasterToggle.setAttribute('aria-pressed', 'false');
+    coasterToggle.setAttribute('aria-controls', 'hud-coaster-panel');
+    coasterToggle.innerHTML =
+      ICONS.coaster + '<span class="btn-label">Coaster</span>';
+    coasterToggle.addEventListener(
+      'click',
+      () =>
+        this.handlers.onCoasterModeToggled(
+          coasterToggle.getAttribute('aria-pressed') !== 'true',
+        ),
+      listenerOptions,
+    );
+    bar.append(coasterToggle);
+
+    bar.append(this.makeSeparator());
+
     // Build orientation indicator: a native button so touch/pointer users have
     // a keyboard-alternate affordance for the R shortcut; changes are
     // announced through the live region by `update()`.
@@ -305,10 +451,137 @@ export class HudOverlay {
     const hint = document.createElement('p');
     hint.className = 'hud-hint';
     hint.innerHTML =
-      '<kbd>W A S D</kbd> or right-drag pan &nbsp;·&nbsp; <kbd>Q</kbd>/<kbd>E</kbd> rotate camera &nbsp;·&nbsp; <kbd>R</kbd> rotate build &nbsp;·&nbsp; scroll to zoom &nbsp;·&nbsp; click terrain to use the selected tool';
+      '<kbd>W A S D</kbd> or right-drag pan &nbsp;·&nbsp; <kbd>Q</kbd>/<kbd>E</kbd> rotate camera &nbsp;·&nbsp; <kbd>R</kbd> rotate build &nbsp;·&nbsp; scroll to zoom &nbsp;·&nbsp; click terrain to use the selected tool &nbsp;·&nbsp; <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo track &nbsp;·&nbsp; <kbd>Esc</kbd> exit coaster';
 
     bottom.replaceChildren(bar, hint);
-    return { toolButtons: buttons, rotationValue };
+    return { toolButtons: buttons, rotationValue, coasterToggleButton: coasterToggle };
+  }
+
+  /**
+   * M3 coaster builder panel: accessible palette of every locked track piece
+   * type (dock order = `COASTER_PIECE_TYPES`), the next-tile/heading guidance
+   * row with invalid-placement status, circuit ratings + test-train chips and
+   * the Undo / Clear / Run-test controls. Hidden unless the coaster builder
+   * is active.
+   */
+  private buildCoasterPanel(bottom: HTMLElement): {
+    panel: HTMLElement;
+    pieceButtons: Map<TrackPieceType, HTMLButtonElement>;
+    guideValue: HTMLElement;
+    piecesChip: HTMLElement;
+    ratingsChip: HTMLElement;
+    trainChip: HTMLElement;
+    undoButton: HTMLButtonElement;
+    clearButton: HTMLButtonElement;
+    runTestButton: HTMLButtonElement;
+  } {
+    const panel = document.createElement('div');
+    panel.className = 'hud-bar hud-coaster';
+    panel.id = 'hud-coaster-panel';
+    panel.setAttribute('role', 'group');
+    panel.setAttribute('aria-label', 'Coaster builder');
+    panel.hidden = true;
+    const listenerOptions = { signal: this.abort.signal };
+
+    // Palette row: one native labelled toggle button per locked piece type.
+    const palette = document.createElement('div');
+    palette.className = 'hud-coaster-row';
+    palette.setAttribute('role', 'toolbar');
+    palette.setAttribute('aria-label', 'Track pieces');
+    const pieceButtons = new Map<TrackPieceType, HTMLButtonElement>();
+    for (const piece of COASTER_PIECE_TYPES) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.piece = piece;
+      button.setAttribute('aria-pressed', 'false');
+      button.title = PIECE_LABELS[piece];
+      button.innerHTML =
+        ICONS[piece] + `<span class="btn-label">${PIECE_LABELS[piece]}</span>`;
+      button.addEventListener(
+        'click',
+        () => this.handlers.onPieceSelected(piece),
+        listenerOptions,
+      );
+      palette.append(button);
+      pieceButtons.set(piece, button);
+    }
+
+    // Info row: guidance/status text + summary chips.
+    const info = document.createElement('div');
+    info.className = 'hud-coaster-row hud-coaster-info';
+    const guide = document.createElement('p');
+    guide.className = 'hud-coaster-guide';
+    guide.dataset.hud = 'coaster-guide';
+    guide.dataset.state = 'info';
+    guide.textContent = 'Choose a heading with R, then click a tile to place the first station piece.';
+    const chips = document.createElement('div');
+    chips.className = 'hud-coaster-chips';
+    const piecesChip = document.createElement('span');
+    piecesChip.className = 'hud-coaster-chip';
+    piecesChip.textContent = '0 pieces';
+    const ratingsChip = document.createElement('span');
+    ratingsChip.className = 'hud-coaster-chip';
+    ratingsChip.textContent = 'No ratings yet';
+    const trainChip = document.createElement('span');
+    trainChip.className = 'hud-coaster-chip';
+    trainChip.textContent = 'Train: idle';
+    chips.append(piecesChip, ratingsChip, trainChip);
+    info.append(guide, chips);
+
+    // Actions row: Undo / Clear / Run-test.
+    const actions = document.createElement('div');
+    actions.className = 'hud-coaster-row hud-coaster-actions';
+    const undo = document.createElement('button');
+    undo.type = 'button';
+    undo.dataset.action = 'undo';
+    undo.setAttribute('aria-keyshortcuts', 'Control+Z');
+    undo.title = 'Undo the last track piece (Ctrl+Z)';
+    undo.innerHTML = ICONS.undo + '<span class="btn-label">Undo</span>';
+    undo.disabled = true;
+    undo.addEventListener(
+      'click',
+      () => this.handlers.onUndoRequested(),
+      listenerOptions,
+    );
+    const clear = document.createElement('button');
+    clear.type = 'button';
+    clear.dataset.action = 'clear';
+    clear.title = 'Clear the whole coaster';
+    clear.innerHTML = ICONS.clear + '<span class="btn-label">Clear</span>';
+    clear.disabled = true;
+    clear.addEventListener(
+      'click',
+      () => this.handlers.onClearRequested(),
+      listenerOptions,
+    );
+    const runTest = document.createElement('button');
+    runTest.type = 'button';
+    runTest.dataset.action = 'run-test';
+    runTest.title = 'Dispatch the test train again';
+    runTest.innerHTML = ICONS.play + '<span class="btn-label">Run test</span>';
+    runTest.hidden = true;
+    runTest.addEventListener(
+      'click',
+      () => this.handlers.onRunTestRequested(),
+      listenerOptions,
+    );
+    actions.append(undo, clear, runTest);
+
+    panel.append(palette, info, actions);
+    // Insert the panel between the tool dock and the hint line.
+    bottom.insertBefore(panel, bottom.querySelector('.hud-hint'));
+
+    return {
+      panel,
+      pieceButtons,
+      guideValue: guide,
+      piecesChip,
+      ratingsChip,
+      trainChip,
+      undoButton: undo,
+      clearButton: clear,
+      runTestButton: runTest,
+    };
   }
 
   private makeSeparator(): HTMLElement {
@@ -323,9 +596,9 @@ export class HudOverlay {
   /**
    * Refresh the HUD from the latest park snapshot. Called once per animation
    * frame; DOM is only touched when a displayed value changed, and the live
-   * region is only written for discrete tool/speed/orientation switches.
+   * region is only written for discrete tool/speed/orientation/piece switches.
    */
-  update(state: BuildParkState): void {
+  update(state: HudCoasterState): void {
     if (state.cash !== this.lastCash) {
       this.lastCash = state.cash;
       this.cashValue.textContent = formatCash(state.cash);
@@ -353,23 +626,115 @@ export class HudOverlay {
       this.rotationValue.textContent = `${face.compass} ${state.buildRotation}°`;
     }
 
-    if (this.lastTool !== null && state.toolMode !== this.lastTool) {
-      this.announce(toolAnnouncement(state.toolMode));
+    // --- M3 coaster dock ----------------------------------------------------
+    const coasterActive = state.coaster.active;
+    if (coasterActive !== this.lastCoasterActive) {
+      this.coasterToggleButton.setAttribute('aria-pressed', String(coasterActive));
+      this.coasterPanel.hidden = !coasterActive;
     }
-    if (this.lastSpeed !== null && state.simSpeed !== this.lastSpeed) {
-      this.announce(SPEED_ANNOUNCEMENTS[state.simSpeed]);
+    for (const [piece, button] of this.pieceButtons) {
+      const pressed = coasterActive && state.coaster.pieceType === piece;
+      const current = button.getAttribute('aria-pressed');
+      if (current !== String(pressed)) {
+        button.setAttribute('aria-pressed', String(pressed));
+      }
     }
-    if (
-      this.lastRotation !== null &&
-      state.buildRotation !== this.lastRotation
-    ) {
-      this.announce(
-        `Facing ${ROTATION_FACES[state.buildRotation].name}, ${state.buildRotation} degrees`,
-      );
+
+    if (coasterActive) {
+      // Guidance row: invalid-placement status wins, then closure, then the
+      // next-tile/heading hint, then the start instruction.
+      let guideText: string;
+      let guideState: 'info' | 'error';
+      if (state.placementError !== null && !state.coasterClosed) {
+        guideText = describePlacementError(state.placementError);
+        guideState = 'error';
+      } else if (state.coasterClosed) {
+        guideText = 'Circuit closed — the free test train is running the circuit.';
+        guideState = 'info';
+      } else if (state.placementHint !== null) {
+        const hint = state.placementHint;
+        const face = ROTATION_FACES[hint.heading];
+        guideText = `Next: tile ${hint.x}, ${hint.z} · facing ${face.compass} ${hint.heading}° · height ${hint.y.toFixed(1)}`;
+        guideState = 'info';
+      } else {
+        guideText = 'Choose a heading with R, then click a tile to place the first station piece.';
+        guideState = 'info';
+      }
+      const hintKey = `${guideState}|${guideText}`;
+      if (hintKey !== this.lastHintKey) {
+        this.lastHintKey = hintKey;
+        this.guideValue.textContent = guideText;
+        this.guideValue.dataset.state = guideState;
+      }
+
+      if (state.coasterNodeCount !== this.lastNodeCount) {
+        this.lastNodeCount = state.coasterNodeCount;
+        this.piecesChip.textContent = `${state.coasterNodeCount} ${state.coasterNodeCount === 1 ? 'piece' : 'pieces'}`;
+        this.undoButton.disabled = state.coasterNodeCount === 0;
+        this.clearButton.disabled = state.coasterNodeCount === 0;
+      }
+
+      const ratingsKey = state.coasterRatings
+        ? `${state.coasterRatings.excitement.toFixed(2)}|${state.coasterRatings.intensity.toFixed(2)}|${state.coasterRatings.nausea.toFixed(2)}`
+        : '';
+      if (ratingsKey !== this.lastRatingsKey) {
+        this.lastRatingsKey = ratingsKey;
+        this.ratingsChip.textContent = state.coasterRatings
+          ? `Excitement ${state.coasterRatings.excitement.toFixed(1)} · Intensity ${state.coasterRatings.intensity.toFixed(1)} · Nausea ${state.coasterRatings.nausea.toFixed(1)}`
+          : 'No ratings yet';
+      }
+
+      const speedTenth = Math.round(state.trainSpeed * 10);
+      const trainKey = `${state.trainState ?? 'none'}|${speedTenth}`;
+      if (trainKey !== this.lastTrainKey) {
+        this.lastTrainKey = trainKey;
+        this.trainChip.textContent =
+          state.trainState === null
+            ? 'Train: none'
+            : state.trainState === 'running'
+              ? `Train: running · ${(speedTenth / 10).toFixed(1)} m/s`
+              : `Train: ${state.trainState}`;
+      }
+
+      const showRunTest = state.coasterClosed && state.trainState !== 'running';
+      if (this.runTestButton.hidden !== !showRunTest) {
+        this.runTestButton.hidden = !showRunTest;
+      }
     }
+
+    // --- Discrete announcements (at most one per frame; tool wins over the
+    //     coaster-mode side effect of selecting another tool) ---------------
+    if (this.primed) {
+      if (this.lastTool !== null && state.toolMode !== this.lastTool) {
+        this.announce(toolAnnouncement(state.toolMode));
+      } else if (this.lastSpeed !== null && state.simSpeed !== this.lastSpeed) {
+        this.announce(SPEED_ANNOUNCEMENTS[state.simSpeed]);
+      } else if (
+        this.lastRotation !== null &&
+        state.buildRotation !== this.lastRotation
+      ) {
+        this.announce(
+          `Facing ${ROTATION_FACES[state.buildRotation].name}, ${state.buildRotation} degrees`,
+        );
+      } else if (
+        this.lastCoasterActive !== null &&
+        coasterActive !== this.lastCoasterActive
+      ) {
+        this.announce(
+          coasterActive
+            ? 'Coaster builder on. Place a station piece first.'
+            : 'Coaster builder off.',
+        );
+      } else if (this.lastPiece !== null && state.coaster.pieceType !== this.lastPiece) {
+        this.announce(`${PIECE_LABELS[state.coaster.pieceType]} selected.`);
+      }
+    }
+    this.primed = true;
     this.lastTool = state.toolMode;
     this.lastSpeed = state.simSpeed;
     this.lastRotation = state.buildRotation;
+    this.lastCoasterActive = coasterActive;
+    this.lastPiece = state.coaster.pieceType;
   }
 
   /** Push a discrete message to the polite live region (never per-frame). */
