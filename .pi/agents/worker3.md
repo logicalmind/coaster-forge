@@ -2,7 +2,7 @@
 name: worker3
 description: Lane 3 Glassmorphic UI Overlay, Input Controls, and App Wiring Specialist
 provider: Splash-JJMac64
-model: Qwen4-35B-A3B
+model: Splash-JJMac64/Qwen4-35B-A3B
 thinking: low
 tools: read, write, edit, bash, grep, find, ls
 ---

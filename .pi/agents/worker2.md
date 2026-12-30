@@ -2,7 +2,7 @@
 name: worker2
 description: Lane 2 Three.js Procedural 3D Geometry, Splines, Lighting, and Shader Specialist
 provider: Splash-JJMac128
-model: QFN
+model: Splash-JJMac128/QFN
 thinking: medium
 tools: read, write, edit, bash, grep, find, ls
 ---

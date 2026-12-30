@@ -2,7 +2,7 @@
 name: worker1
 description: Lane 1 Core Simulation, Coaster Physics, A* Pathfinding, and Vitest Specialist
 provider: opencode-go
-model: deepseek-v4.1-flash
+model: opencode-go/deepseek-v4.1-flash
 thinking: high
 tools: read, write, edit, bash, grep, find, ls
 ---
