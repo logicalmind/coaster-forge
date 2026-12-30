@@ -33,6 +33,47 @@ test.describe('CoasterForge WebGL & HUD Smoke Tests', () => {
     expect(failedResponses).toEqual([]);
   });
 
+  test('uses the entrance deck level and explains an occupied path tile', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Skip tour' }).click();
+    await page.getByRole('region', { name: 'Ride inspector' })
+      .getByRole('button', { name: 'Hide', exact: true }).click();
+    await page.locator('button[data-tool="path"]').click();
+    const deck = page.locator('[data-hud="path-lift"]');
+    const status = page.locator('#hud-status');
+    const cash = page.locator('[data-hud="hud-cash-label"]');
+    await expect(deck).toHaveText('L3');
+    // Clear plaza tile (16, 6), with the default camera at this viewport.
+    await page.mouse.click(652, 237);
+    await expect(status).toHaveText('Footpath deck L3 built at 16, 6 for $15.');
+    await expect(cash).toHaveText('$9,985');
+    await page.keyboard.press('PageDown');
+    await expect(deck).toHaveText('L2');
+    await page.mouse.click(652, 237);
+    await expect(status).toContainText('already a footpath there');
+    await expect(cash).toHaveText('$9,985');
+  });
+
+  test('opens ride controls from a completed blueprint without Escape', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Skip tour' }).click();
+    await page.locator('button[data-action="coaster"]').click();
+    await page.locator('button[data-tab="blueprints"]').click();
+    await page.locator('button[data-blueprint="meadow_runner"]').click();
+    // Clear map area above the desktop builder, with the default camera.
+    await page.mouse.click(460, 245);
+    await expect(page.locator('#hud-status')).toContainText('Meadow Runner built at 8, 7');
+    const controls = page.getByRole('button', { name: 'Ride controls', exact: true });
+    await controls.focus();
+    await page.keyboard.press('Enter');
+    const inspector = page.getByRole('region', { name: 'Ride inspector' });
+    await expect(inspector).toBeVisible();
+    await expect(inspector).toBeFocused();
+    await expect(page.getByRole('button', { name: 'Place booths', exact: true })).toBeVisible();
+  });
+
   test('keeps the mobile map usable with the blueprint picker open', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto('/');

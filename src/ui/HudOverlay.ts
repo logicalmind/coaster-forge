@@ -195,6 +195,13 @@ export interface HudHandlers {
   onRotateRequested(): void;
   /** M3: toggle the coaster builder palette/tool. */
   onCoasterModeToggled(active: boolean): void;
+  /**
+   * QA-03 (docs/PLAYTHROUGH_QA.md): the builder's "Ride controls" next-step
+   * button — leave the builder and open the Ride inspector card (booth
+   * placement + ride controls). Rendered only while the builder is open and
+   * the circuit is closed.
+   */
+  onRideControlsRequested(): void;
   /** M3/M5: select a track piece kind in the closed-union palette. */
   onPieceSelected(piece: TrackPieceKind): void;
   /** M6 T6.3: toggle the Staff & Guest Thoughts drawer. */
@@ -611,6 +618,8 @@ export class HudOverlay {
   private readonly undoButton: HTMLButtonElement;
   private readonly clearButton: HTMLButtonElement;
   private readonly runTestButton: HTMLButtonElement;
+  /** QA-03: builder next-step button — opens the Ride inspector card. */
+  private readonly rideControlsButton: HTMLButtonElement;
   // --- M9 T9.3 blueprint tab elements ------------------------------------------
   /** The four locked catalog blueprints (from `BlueprintCatalog.blueprints`). */
   private readonly blueprintDefs: readonly CoasterBlueprint[];
@@ -737,6 +746,7 @@ export class HudOverlay {
     this.undoButton = panel.undoButton;
     this.clearButton = panel.clearButton;
     this.runTestButton = panel.runTestButton;
+    this.rideControlsButton = panel.rideControlsButton;
     this.builderTabButtons = panel.builderTabButtons;
     this.paletteRow = panel.paletteRow;
     this.blueprintRow = panel.blueprintRow;
@@ -1429,6 +1439,7 @@ export class HudOverlay {
     undoButton: HTMLButtonElement;
     clearButton: HTMLButtonElement;
     runTestButton: HTMLButtonElement;
+    rideControlsButton: HTMLButtonElement;
     builderTabButtons: Map<HudBuilderTab, HTMLButtonElement>;
     paletteRow: HTMLElement;
     blueprintRow: HTMLElement;
@@ -1619,7 +1630,26 @@ export class HudOverlay {
       () => this.handlers.onRunTestRequested(),
       listenerOptions,
     );
-    actions.append(undo, clear, runTest);
+    // QA-03 (docs/PLAYTHROUGH_QA.md): after a circuit closes the builder
+    // surfaces a REAL next step — a visible, labeled mouse/touch/keyboard
+    // affordance (native button: 44px target, focusable, tabbable) that
+    // opens the Ride inspector card with the booth placement and ride
+    // controls. Hidden until the circuit closes (update() drives it), so it
+    // never competes with the build actions while the track is open.
+    const rideControls = document.createElement('button');
+    rideControls.type = 'button';
+    rideControls.dataset.action = 'ride-controls';
+    rideControls.title =
+      'Open the Ride inspector — place the entrance and exit booths, then open the ride';
+    rideControls.innerHTML =
+      ICONS.star + '<span class="btn-label">Ride controls</span>';
+    rideControls.hidden = true;
+    rideControls.addEventListener(
+      'click',
+      () => this.handlers.onRideControlsRequested(),
+      listenerOptions,
+    );
+    actions.append(undo, clear, runTest, rideControls);
 
     panel.append(tabs, palette, blueprintRow, info, actions);
     // Post-M10 QA: float the builder above the dock as a fixed overlay
@@ -1653,6 +1683,7 @@ export class HudOverlay {
       undoButton: undo,
       clearButton: clear,
       runTestButton: runTest,
+      rideControlsButton: rideControls,
       builderTabButtons,
       paletteRow: palette,
       blueprintRow,
@@ -1872,7 +1903,9 @@ export class HudOverlay {
         const status = state.blueprintStatus;
         if (state.coasterClosed) {
           guideText =
-            'Circuit closed — blueprints never replace existing track. Clear it to stamp another blueprint.';
+            // QA-03: point at the concrete next action on BOTH tabs — the
+            // Ride controls button is rendered in the shared actions row.
+            'Circuit closed — next step: Ride controls opens the inspector to place the booths and open the ride. Blueprints never replace existing track — clear the circuit to stamp another.';
           guideState = 'info';
         } else if (state.activeBlueprintId === null) {
           guideText =
@@ -1896,7 +1929,9 @@ export class HudOverlay {
       } else if (state.coasterClosed) {
         guideText = state.rideOpen
           ? 'Circuit closed — ride operations run the trains while the ride is open.'
-          : 'Circuit closed — the free test train is running the circuit.';
+          : // QA-03: point at the concrete next action instead of leaving the
+            // player to discover the ride controls on their own.
+            'Circuit closed — the test train is running. Next step: Ride controls opens the inspector to place the booths and open the ride.';
         guideState = 'info';
       } else if (state.placementHint !== null) {
         const hint = state.placementHint;
@@ -1969,6 +2004,12 @@ export class HudOverlay {
         state.coasterClosed && state.trainState !== 'running' && !state.rideOpen;
       if (this.runTestButton.hidden !== !showRunTest) {
         this.runTestButton.hidden = !showRunTest;
+      }
+      // QA-03: the next-step affordance appears as soon as the circuit
+      // closes (the panel itself only renders while the builder is open).
+      const showRideControls = state.coasterClosed;
+      if (this.rideControlsButton.hidden !== !showRideControls) {
+        this.rideControlsButton.hidden = !showRideControls;
       }
     }
 

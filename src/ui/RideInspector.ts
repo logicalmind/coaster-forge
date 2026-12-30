@@ -748,6 +748,18 @@ export class RideInspector {
   }
 
   /**
+   * QA-03 (docs/PLAYTHROUGH_QA.md): expand the card AND move focus onto it —
+   * the visible next step offered by the coaster builder once a circuit
+   * closes. Unlike `collapse()`, this is an explicit user request, so focus
+   * lands on the now-visible card (never on a hidden control) and keyboard
+   * players can tab straight into the ride controls. The pill click routes
+   * through the same `setVisible(true, true)` path.
+   */
+  public reveal(): void {
+    this.setVisible(true, true);
+  }
+
+  /**
    * Refresh the card from the latest snapshot. Called once per animation
    * frame; DOM is only touched when a displayed value changed. This method
    * never writes to a live region (per-frame stats stay silent).

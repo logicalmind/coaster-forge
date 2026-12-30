@@ -387,6 +387,19 @@ body {
   flex-wrap: wrap;
 }
 
+/* QA-03 (docs/PLAYTHROUGH_QA.md): the builder's "Ride controls" next-step
+   button reads as the primary action once a circuit closes — an accent
+   outline + accent text layered on the shared `.hud button` styling (same
+   44px hit target, same :focus-visible ring, no layout change). */
+.hud-coaster-actions [data-action='ride-controls'] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.hud-coaster-actions [data-action='ride-controls']:hover {
+  background: rgba(56, 189, 248, 0.14);
+}
+
 .hud-coaster-info {
   gap: 10px;
 }

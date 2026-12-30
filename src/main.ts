@@ -138,7 +138,10 @@ import {
   MIN_PATH_ELEVATION,
   PARK_ENTRY_FEE_MAX,
   PARK_ENTRY_FEE_MIN,
+  PARK_ENTRANCE,
   PATH_ELEVATION_COST_PER_LEVEL,
+  PATH_TERRAIN_CLEARANCE_LEVELS,
+  PATH_WATER_CLEARANCE_LEVELS,
   PHYSICS_DT,
   RESEARCH_FUNDING_LABELS,
   SCENERY_BUILD_COSTS,
@@ -147,6 +150,7 @@ import {
   TERRAIN_BRUSH_DEFAULT_SIZE,
   TERRAIN_EDIT_COST,
   TRACK_SPECIAL_TYPES,
+  WATER_LEVEL,
 } from './core/types';
 import type {
   BlueprintGhost,
@@ -163,6 +167,7 @@ import type {
   GridPos,
   GuestSnapshot,
   MarketingCampaignType,
+  OccupancyType,
   ParkExpansionMap,
   ParkClock,
   ResearchCategory,
@@ -794,6 +799,27 @@ function bootstrap(): void {
   }
 
   /**
+   * QA-01 (docs/PLAYTHROUGH_QA.md): initialize the Path tool's deck target
+   * from the STARTING ENTRANCE's ground elevation, so a freshly built park
+   * opens with the deck already at the level its first ground paths need
+   * (Meadows plaza ground = L3) instead of the formerly hard-coded L0 — the
+   * first ordinary ground path then builds at the base $15 price. Called
+   * ONLY at park-construction boundaries (startup, scenario start/retry,
+   * save load) — never per frame — so an explicit deck choice (dock −/+ or
+   * PageUp/PageDown) is never clobbered while playing. Ticket prices and
+   * the explicit elevated-deck controls are untouched.
+   */
+  function syncPathDeckToEntrance(): void {
+    const brush = elevatedPathApi();
+    const ground =
+      brush === null
+        ? null
+        : brush.getGroundPathElevation(PARK_ENTRANCE.x, PARK_ENTRANCE.z);
+    selection.pathElevation =
+      ground === null ? MIN_PATH_ELEVATION : clampPathElevation(ground);
+  }
+
+  /**
    * M10 T10.3: adjust the Path tool's deck target by ±1 level (dock −/+ or
    * PageUp/PageDown). Switches to the Path tool first so the change is
    * immediately visible in the dock's Elevate Path group.
@@ -1126,6 +1152,34 @@ function bootstrap(): void {
           resetBlueprintState();
         }
       },
+      // QA-03 (docs/PLAYTHROUGH_QA.md): the builder's visible "next step"
+      // after a circuit closes — a real mouse/touch/keyboard affordance
+      // (native button in the builder's actions row) that leaves build mode
+      // and opens the Ride inspector card with its booth placement and ride
+      // controls. Leaves the builder first so the two floating surfaces never
+      // cover each other; `inspector.reveal()` expands the card AND moves
+      // focus onto it (never leaving focus on a hidden control). No
+      // re-collapse: `inspector.collapse()` only fires when the builder is
+      // (re-)opened via onCoasterModeToggled(true), which this never does.
+      onRideControlsRequested: () => {
+        selection.coasterActive = false;
+        hoverPreview = null;
+        coasterIssue = null;
+        // M9 T9.3: builder off → back to the pieces tab, no ghost state.
+        resetBlueprintState();
+        inspector.reveal();
+        // Specific, approachable next step through the existing polite live
+        // region (deferred so HudOverlay's own "Coaster builder off."
+        // transition announcement cannot clobber it — same mechanism as the
+        // booth workflow).
+        const nextStep =
+          operations.entranceExit === null
+            ? 'Ride inspector open — next step: place the entrance and exit booths, then open the ride.'
+            : operations.phase === 'closed'
+              ? 'Ride inspector open — the booths are placed; open the ride from its controls when ready.'
+              : 'Ride inspector open — the ride is running; its live controls are on the card.';
+        announceAfterHud(nextStep);
+      },
       onPieceSelected: (piece) => {
         selection.coasterPiece = piece;
       },
@@ -1232,6 +1286,9 @@ function bootstrap(): void {
   // The theme palette is repainted explicitly once (the scene also re-themes
   // itself from the scenario view every frame).
   scenario.startScenario(DEFAULT_SCENARIO_ID);
+  // QA-01: seed the Path deck from the starting entrance elevation (the
+  // preset rebuilt the terrain above, so the deck must follow it).
+  syncPathDeckToEntrance();
   // M8 T8.1: the default preset rebuilt the park — re-seed the engine's
   // detection baselines from the restored state so nothing replays.
   engine.reset();
@@ -1754,6 +1811,10 @@ function bootstrap(): void {
     // engine's detection baselines BEFORE the next frame so no historical
     // placement/sale/open/breakdown/win events replay.
     engine.reset();
+    // QA-01: the deck level is not part of the save contract — re-derive it
+    // from the loaded park's entrance elevation (never a stale value from
+    // the previous park).
+    syncPathDeckToEntrance();
     scene.setThemePalette(scenario.themePalette);
     selection.selectedFlatRideId = null;
     if (booth.active) exitBoothMode();
@@ -1799,6 +1860,9 @@ function bootstrap(): void {
     // detection baselines BEFORE the next frame/tick (clears any stale
     // queued events; nothing historical replays).
     engine.reset();
+    // QA-01: the rebuilt terrain may sit at a different level — re-seed the
+    // Path deck from this scenario's entrance elevation.
+    syncPathDeckToEntrance();
     scene.setThemePalette(scenario.themePalette);
     // The park was rebuilt: clear stale transient selections (only here, on
     // success — a failed start mutates nothing and keeps the player's state).
@@ -1947,6 +2011,118 @@ function bootstrap(): void {
     }
   }
 
+  /**
+   * QA-02 (docs/PLAYTHROUGH_QA.md): occupant-specific refusal copy for
+   * occupied tiles — the builder names WHAT is in the way instead of one
+   * generic sentence. Pure announcement text; never changes build semantics.
+   */
+  function describePathOccupiedBlock(occupancy: OccupancyType): string {
+    switch (occupancy) {
+      case 'path':
+        return 'There is already a footpath there — pick an empty tile next to it.';
+      case 'entrance':
+        return 'The park entrance tile is reserved — build paths on the empty tiles around it.';
+      case 'track':
+        return 'Coaster track runs over that tile — paths cannot cross it. Pick an empty tile.';
+      case 'stall':
+        return 'A stall is on that tile — paths need an empty tile. Remove the stall or pick another spot.';
+      case 'ride-entrance':
+      case 'ride-exit':
+        return 'A ride booth is on that tile — paths need an empty tile. Pick another spot.';
+      case 'flat-ride':
+        return 'A flat ride footprint covers that tile — pick an empty tile beside it.';
+      case 'scenery':
+        return 'Scenery is on that tile — remove it first or pick an empty tile.';
+      // 'exit' (legacy occupancy) and 'empty' (unreachable — the caller only
+      // invokes this for occupied tiles) share the neutral fallback.
+      case 'exit':
+      case 'empty':
+        return 'That tile is occupied — paths need an empty tile. Pick another spot.';
+    }
+  }
+
+  /**
+   * QA-02: a concrete, approachable refusal reason for a path placement.
+   * Mirrors the canonical `canPlacePathAt` legality rules using the SAME
+   * read-only core queries (tile occupancy/surface/corners,
+   * `getGroundPathElevation`, the locked clearance constants) so the message
+   * can never disagree with the verdict — but the verdict itself still
+   * comes from `canPlacePathAt` (no build-semantics change: costs and
+   * charge-on-success are untouched).
+   *
+   * Priority (per QA-02): an occupied tile is named FIRST even when the
+   * selected deck level is also invalid; then water (paths only cross it as
+   * high bridges); then below-ground decks — which names the ground level to
+   * try, tying back to QA-01's entrance-derived deck; then missing terrain
+   * clearance. Returns null when no specific reason could be derived — the
+   * caller then keeps its generic fallback.
+   *
+   * `elevation === null` selects the legacy flat-placement diagnosis (the
+   * M2 fallback used when the M10 deck API is absent): there only occupancy
+   * and water can refuse a placement.
+   */
+  function describePathPlacementBlock(
+    x: number,
+    z: number,
+    elevation: number | null,
+  ): string | null {
+    if (!world.isInBounds(x, z)) {
+      return 'That spot is outside the park — pick a tile inside the boundary.';
+    }
+    const tile = world.getTile(x, z);
+    if (tile === null) return null;
+    // Occupied tiles take priority over every elevation reason (QA-02).
+    if (tile.occupancy !== 'empty') {
+      return describePathOccupiedBlock(tile.occupancy);
+    }
+    if (elevation === null) {
+      // Legacy flat placement: water is the only remaining refusal.
+      return tile.surface === 'water'
+        ? 'Paths cannot be built on water — pick dry ground.'
+        : null;
+    }
+    const ground = world.getGroundPathElevation(x, z);
+    if (ground === null) return null;
+    const maxCorner = Math.max(
+      tile.corners[0],
+      tile.corners[1],
+      tile.corners[2],
+      tile.corners[3],
+    );
+    if (tile.surface === 'water') {
+      // Water tiles only accept decks above the water line AND above the
+      // terrain clearance — the exact minimum bridge level is the max of
+      // both (shoreline corners can push it above the water line). Below
+      // it every deck refuses, so this is the actionable fix for every
+      // water refusal that reaches this branch.
+      const bridgeLevel = Math.max(
+        maxCorner + PATH_TERRAIN_CLEARANCE_LEVELS,
+        WATER_LEVEL + PATH_WATER_CLEARANCE_LEVELS,
+      );
+      if (elevation < bridgeLevel) {
+        return (
+          `That tile is water — footpaths only cross it as bridges. Raise the deck to at least L${bridgeLevel}, or pick dry ground.`
+        );
+      }
+      return null;
+    }
+    if (elevation < ground) {
+      return (
+        `The path deck at L${elevation} is below the ground level L${ground} there — ` +
+        'paths cannot be built underground. Raise the deck to at least L' +
+        `${ground} (Page Up or the dock +), or pick a flatter spot.`
+      );
+    }
+    const required = maxCorner + PATH_TERRAIN_CLEARANCE_LEVELS;
+    if (elevation < required) {
+      return (
+        `Not enough clearance — a deck at L${elevation} needs at least L${required} ` +
+        'above the ground there. Raise the deck further, or lower the terrain first.'
+      );
+    }
+    return null;
+  }
+
   function dispatchPathTool(x: number, z: number): void {
     // M10 T10.3: explicit-elevation path placement — the deck target level
     // (PageUp/PageDown or the dock −/+) decides WHERE the node sits; the
@@ -1957,7 +2133,12 @@ function bootstrap(): void {
     if (brush === null) {
       const legacyCost = BUILD_TOOL_COSTS.path;
       if (!park.canPlacePath(x, z)) {
-        hud.announce('Paths go on empty, dry ground only.');
+        // QA-02: name the concrete blocker when the legacy API can derive
+        // one; keep the generic sentence as the fallback.
+        hud.announce(
+          describePathPlacementBlock(x, z, null) ??
+            'Paths go on empty, dry ground only.',
+        );
         return;
       }
       if (!economy.canAfford(legacyCost)) {
@@ -1976,8 +2157,13 @@ function bootstrap(): void {
     const elevation = clampPathElevation(selection.pathElevation);
     const cost = brush.getPathBuildCost(x, z, elevation);
     if (!brush.canPlacePathAt(x, z, elevation) || cost <= 0) {
+      // QA-02: announce the concrete blocker — occupied tile first, then
+      // water, below-ground decks (with the ground level to try), or missing
+      // clearance. The verdict itself is unchanged; only the wording is
+      // enriched, and no cash moves on a refusal.
       hud.announce(
-        'Paths go on empty, dry ground only — try another deck level or spot.',
+        describePathPlacementBlock(x, z, elevation) ??
+          'Paths go on empty, dry ground only — try another deck level or spot.',
       );
       return;
     }
