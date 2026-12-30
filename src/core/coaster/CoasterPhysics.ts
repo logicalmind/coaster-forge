@@ -16,6 +16,8 @@
  */
 import {
   AIR_DRAG,
+  BRAKES_DECEL,
+  BRAKES_TARGET_SPEED,
   CHAIN_LIFT_MIN_SPEED,
   GRAVITY,
   PHYSICS_DT,
@@ -23,8 +25,10 @@ import {
   ROLLING_DRAG,
   STATION_BRAKE_DECEL,
   STATION_LAUNCH_SPEED,
+  TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE,
   TRAIN_CAR_COUNT,
   TRAIN_CAR_SPACING,
+  VERTICAL_LOOP_MIN_ENTRY_SPEED,
   type Coaster,
   type CoasterPath,
   type CoasterPhysics as CoasterPhysicsContract,
@@ -98,6 +102,46 @@ interface SimState {
   highestY: number;
   onStation: boolean;
   onChainLift: boolean;
+  /** Owning node index of a `vertical_loop` piece at the previous tick, else null. */
+  prevLoopNodeIndex: number | null;
+}
+
+interface LoopPieceInfo {
+  readonly nodeIndex: number;
+  readonly start: number;
+  readonly end: number;
+  readonly length: number;
+  readonly apex: number;
+}
+
+interface PathInfo {
+  readonly loops: readonly LoopPieceInfo[];
+  readonly loopByNode: ReadonlyMap<number, LoopPieceInfo>;
+}
+
+/** Precomputes loop piece arc-length ranges for the physics stepper. */
+function buildPathInfo(path: CoasterPath): PathInfo {
+  const loops: LoopPieceInfo[] = [];
+  const loopByNode = new Map<number, LoopPieceInfo>();
+  const n = path.segmentLengths.length;
+  let start = 0;
+  for (let i = 0; i < n; i++) {
+    const segLength = path.segmentLengths[i];
+    const sample = path.samples[i * TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE];
+    if (sample !== undefined && sample.pieceType === 'vertical_loop') {
+      const info: LoopPieceInfo = {
+        nodeIndex: i,
+        start,
+        end: start + segLength,
+        length: segLength,
+        apex: start + segLength / 2,
+      };
+      loops.push(info);
+      loopByNode.set(i, info);
+    }
+    start += segLength;
+  }
+  return { loops, loopByNode };
 }
 
 /** Normalizes an arc length into [0, length). */
@@ -125,6 +169,7 @@ function createBaseState(path: CoasterPath): SimState {
     highestY: sample.position.y,
     onStation: sample.pieceType === 'station',
     onChainLift: sample.pieceType === 'chain_lift',
+    prevLoopNodeIndex: sample.pieceType === 'vertical_loop' ? sample.nodeIndex : null,
   };
 }
 
@@ -143,7 +188,7 @@ function createDispatchedState(path: CoasterPath): SimState {
  * Advances the train by one fixed physics tick of `dt` seconds. Mutates `sim`
  * in place; callers only pass positive finite `dt` (validated by `tick`).
  */
-function stepSimulation(sim: SimState, path: CoasterPath, dt: number): void {
+function stepSimulation(sim: SimState, path: CoasterPath, dt: number, info: PathInfo): void {
   const length = path.length;
   const sample = path.sampleAtDistance(sim.distance);
 
@@ -162,6 +207,9 @@ function stepSimulation(sim: SimState, path: CoasterPath, dt: number): void {
   // 3. Piece overrides for the lead car's piece.
   if (onStation && sim.laps === 0) speed = Math.max(speed, STATION_LAUNCH_SPEED);
   if (onChainLift) speed = Math.max(speed, CHAIN_LIFT_MIN_SPEED);
+  if (sample.pieceType === 'brakes' && speed > BRAKES_TARGET_SPEED) {
+    speed = Math.max(BRAKES_TARGET_SPEED, speed - BRAKES_DECEL * dt);
+  }
 
   // 4. Zero-speed outcomes.
   let state: TrainState = 'running';
@@ -170,35 +218,84 @@ function stepSimulation(sim: SimState, path: CoasterPath, dt: number): void {
     state = onStation && sim.laps >= 1 ? 'completed' : 'stalled';
   }
 
-  // 5. Advance along the track, wrapping the loop (each wrap counts a lap).
   let distance = sim.distance;
   let laps = sim.laps;
+
+  // 5. Vertical-loop entry gate at the start of the tick (entered a new loop
+  //    piece since the previous tick).
+  if (
+    state === 'running' &&
+    sample.pieceType === 'vertical_loop' &&
+    sim.prevLoopNodeIndex !== sample.nodeIndex
+  ) {
+    if (speed < VERTICAL_LOOP_MIN_ENTRY_SPEED) {
+      const loop = info.loopByNode.get(sample.nodeIndex);
+      distance = loop !== undefined ? wrapDistance(loop.apex, length) : sim.distance;
+      speed = 0;
+      sim.acceleration = 0;
+      state = 'stalled';
+    }
+  }
+
   if (state === 'running') {
-    let raw = sim.distance + speed * dt;
-    if (raw >= length) {
-      const wraps = Math.floor(raw / length);
-      raw -= wraps * length;
-      laps += wraps;
-      if (raw >= length) {
-        raw -= length;
-        laps += 1;
+    const advance = speed * dt;
+
+    // Crossing into a vertical_loop piece during this advance applies the same
+    // hard entry-speed gate with the speed used for the advance.
+    if (speed > 0 && info.loops.length > 0) {
+      let enteredLoop: LoopPieceInfo | null = null;
+      let entryDelta = Infinity;
+      for (const loop of info.loops) {
+        let delta: number;
+        if (sim.distance < loop.start) {
+          delta = loop.start - sim.distance;
+        } else if (sim.distance === loop.start) {
+          delta = 0;
+        } else {
+          delta = length - sim.distance + loop.start;
+        }
+        if (delta > 1e-12 && delta <= advance + 1e-12 && delta < entryDelta) {
+          entryDelta = delta;
+          enteredLoop = loop;
+        }
+      }
+      if (enteredLoop !== null && speed < VERTICAL_LOOP_MIN_ENTRY_SPEED) {
+        distance = wrapDistance(enteredLoop.apex, length);
+        speed = 0;
+        sim.acceleration = 0;
+        state = 'stalled';
+        laps = sim.laps;
       }
     }
-    distance = raw;
 
-    // Return-pass station end-stop: a train that would overshoot the station's
-    // end before braking to 0 is clamped at the station end and completes.
-    if (laps >= 1) {
-      const stationEnd = path.stationRanges.length > 0 ? path.stationRanges[0].end : length;
-      if (distance >= stationEnd) {
-        distance = stationEnd >= length ? 0 : stationEnd;
-        speed = 0;
-        state = 'completed';
+    // 6. Advance along the track, wrapping the loop (each wrap counts a lap).
+    if (state === 'running') {
+      let raw = sim.distance + speed * dt;
+      if (raw >= length) {
+        const wraps = Math.floor(raw / length);
+        raw -= wraps * length;
+        laps += wraps;
+        if (raw >= length) {
+          raw -= length;
+          laps += 1;
+        }
+      }
+      distance = raw;
+
+      // Return-pass station end-stop: a train that would overshoot the station's
+      // end before braking to 0 is clamped at the station end and completes.
+      if (laps >= 1) {
+        const stationEnd = path.stationRanges.length > 0 ? path.stationRanges[0].end : length;
+        if (distance >= stationEnd) {
+          distance = stationEnd >= length ? 0 : stationEnd;
+          speed = 0;
+          state = 'completed';
+        }
       }
     }
   }
 
-  // 6. Update stats from the new sample and speed.
+  // 7. Update stats from the new sample and speed.
   const newSample = path.sampleAtDistance(distance);
   if (speed > sim.maxSpeed) sim.maxSpeed = speed;
   if (newSample.position.y > sim.highestY) sim.highestY = newSample.position.y;
@@ -218,6 +315,7 @@ function stepSimulation(sim: SimState, path: CoasterPath, dt: number): void {
   sim.elapsedSeconds += dt;
   sim.onStation = newSample.pieceType === 'station';
   sim.onChainLift = newSample.pieceType === 'chain_lift';
+  sim.prevLoopNodeIndex = newSample.pieceType === 'vertical_loop' ? newSample.nodeIndex : null;
 }
 
 /** Builds the immutable `CoasterTrain` snapshot from internal state. */
@@ -253,9 +351,10 @@ function makeTrainSnapshot(sim: SimState, path: CoasterPath): CoasterTrain {
  */
 export function calibrateRatings(path: CoasterPath): CoasterRatings {
   const sim = createDispatchedState(path);
+  const info = buildPathInfo(path);
   const maxTicks = Math.floor(RATINGS_SIM_MAX_SECONDS / PHYSICS_DT);
   for (let tick = 0; tick < maxTicks && sim.state === 'running'; tick++) {
-    stepSimulation(sim, path, PHYSICS_DT);
+    stepSimulation(sim, path, PHYSICS_DT, info);
   }
   return computeRatings({
     maxSpeed: sim.maxSpeed,
@@ -276,6 +375,7 @@ export class CoasterPhysics implements CoasterPhysicsContract {
   private coasterValue: Coaster | null = null;
   private sim: SimState | null = null;
   private trainValue: CoasterTrain | null = null;
+  private pathInfo: PathInfo | null = null;
   private readonly autoDispatch: boolean;
 
   constructor(coaster: Coaster | null = null, options?: CoasterPhysicsOptions) {
@@ -305,8 +405,10 @@ export class CoasterPhysics implements CoasterPhysicsContract {
     if (coaster === null) {
       this.sim = null;
       this.trainValue = null;
+      this.pathInfo = null;
       return;
     }
+    this.pathInfo = buildPathInfo(coaster.path);
     this.resetInternal();
     if (this.autoDispatch) {
       this.dispatchInternal();
@@ -338,7 +440,8 @@ export class CoasterPhysics implements CoasterPhysicsContract {
   tick(dt: number = PHYSICS_DT): void {
     if (!Number.isFinite(dt) || dt <= 0) return;
     if (this.coasterValue === null || this.sim === null || this.sim.state !== 'running') return;
-    stepSimulation(this.sim, this.coasterValue.path, dt);
+    const info = this.pathInfo ?? buildPathInfo(this.coasterValue.path);
+    stepSimulation(this.sim, this.coasterValue.path, dt, info);
     this.trainValue = makeTrainSnapshot(this.sim, this.coasterValue.path);
   }
 

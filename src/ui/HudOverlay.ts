@@ -1,18 +1,23 @@
 /**
  * CoasterForge — Frosted-glass HUD overlay (Lane 3, T1.3; M2 build tools T2.3;
- * M3 coaster builder dock T3.3; M4 ride operations T4.3).
+ * M3 coaster builder dock T3.3; M4 ride operations T4.3; M5 park expansion
+ * T5.3).
  *
  * Builds and maintains the glass panels declared in `index.html`:
  *   • top bar  — Cash / Guests stat chips + Pause / 1× / 3× speed buttons
- *   • dock     — Inspect / Raise / Lower terrain tools + Path ($15) and
- *                Burger / Drinks / Restroom ($300) build tools + the Coaster
- *                builder toggle + the build orientation indicator (R cycles
- *                0° → 90° → 180° → 270°)
- *   • coaster panel (M3, shown while the coaster builder is active) —
- *                accessible palette of every locked track piece type, next
- *                tile/heading guidance, invalid-placement status, circuit
- *                ratings, test-train state, and Undo / Clear / Run-test
- *                controls.
+ *   • dock     — categorized build tools over the closed M5 tool union:
+ *                Terrain (Inspect / Raise / Lower), Park builds (Path $15 +
+ *                Burger / Drinks / Restroom $300), Flat rides (ferris wheel /
+ *                swing carousel / drop tower), Scenery (pine / oak / fountain
+ *                / bench / lamp) + the Coaster builder toggle + the build
+ *                orientation indicator (R cycles 0° → 90° → 180° → 270°;
+ *                also rotates flat rides and benches/scenery before placing)
+ *   • coaster panel (M3/M5, shown while the coaster builder is active) —
+ *                accessible palette over the closed `TrackPieceKind` union
+ *                (the seven legacy pieces plus Bank left / Bank right /
+ *                Brakes / vertical loop), next tile/heading guidance,
+ *                invalid-placement status, circuit ratings, test-train state,
+ *                and Undo / Clear / Run-test controls.
  *
  * The overlay is pure presentation: it owns no simulation truth. `main.ts`
  * feeds it a read-only `HudCoasterState` snapshot each frame via `update()`
@@ -33,16 +38,20 @@
  */
 
 import {
-  BUILD_TOOL_COSTS,
-  BUILD_TOOL_MODES,
-  COASTER_PIECE_TYPES,
+  COASTER_PIECE_KINDS,
+  EXPANSION_BUILD_TOOL_COSTS,
+  EXPANSION_BUILD_TOOL_MODES,
   SIM_SPEEDS,
 } from '../core/types';
 import type {
   BuildRotation,
-  BuildToolMode,
   CoasterParkState,
+  CoasterPickerState,
+  ExpansionBuildToolMode,
+  FlatRideType,
+  SceneryType,
   SimSpeed,
+  TrackPieceKind,
   TrackPieceType,
   TrackPlacementError,
   TrackPlacementHint,
@@ -59,12 +68,28 @@ export interface HudMount {
 }
 
 /**
- * Lane-3 HUD input state: the locked M3 `CoasterParkState` plus the two live
- * builder facts the guidance row renders (next-tile hint and the current
- * invalid-placement reason). `CoasterParkState` itself is a superset of the M2
- * `BuildParkState`, so every M2 field keeps its original meaning.
+ * M5 coaster picker state: the locked `CoasterPickerState` with the selected
+ * piece narrowed to the closed `TrackPieceKind` union (T5.3 palette), so HUD
+ * labels stay exhaustive over every placeable kind.
  */
-export interface HudCoasterState extends CoasterParkState {
+export interface HudCoasterPickerState extends CoasterPickerState {
+  readonly pieceType: TrackPieceKind;
+}
+
+/**
+ * Lane-3 HUD input state: the locked M3 `CoasterParkState` widened for M5 —
+ * `toolMode` uses the closed `ExpansionBuildToolMode` union (T5.3 dock) and
+ * the coaster picker uses the closed `TrackPieceKind` union — plus the two
+ * live builder facts the guidance row renders (next-tile hint and the current
+ * invalid-placement reason). Every other `CoasterParkState` field keeps its
+ * original meaning.
+ */
+export interface HudCoasterState
+  extends Omit<CoasterParkState, 'toolMode' | 'coaster'> {
+  /** Selected dock tool over the closed M5 tool union. */
+  toolMode: ExpansionBuildToolMode;
+  /** Coaster picker state with the closed-union piece selection. */
+  coaster: HudCoasterPickerState;
   /** Expected next placement for an open non-empty chain; null when empty/closed. */
   readonly placementHint: TrackPlacementHint | null;
   /** Current invalid-placement reason (hover preview or last refused click), or null. */
@@ -80,14 +105,14 @@ export interface HudCoasterState extends CoasterParkState {
 
 /** User-intent callbacks routed back to the app (main.ts owns selection). */
 export interface HudHandlers {
-  onToolSelected(tool: BuildToolMode): void;
+  onToolSelected(tool: ExpansionBuildToolMode): void;
   onSpeedSelected(speed: SimSpeed): void;
   /** R key or rotate-control activation: cycle the build orientation. */
   onRotateRequested(): void;
   /** M3: toggle the coaster builder palette/tool. */
   onCoasterModeToggled(active: boolean): void;
-  /** M3: select a track piece type in the palette. */
-  onPieceSelected(piece: TrackPieceType): void;
+  /** M3/M5: select a track piece kind in the closed-union palette. */
+  onPieceSelected(piece: TrackPieceKind): void;
   /** M3: undo the most recently placed track piece. */
   onUndoRequested(): void;
   /** M3: clear the whole coaster chain. */
@@ -108,7 +133,26 @@ const SPEED_ANNOUNCEMENTS: Record<SimSpeed, string> = {
   3: 'Simulation speed 3 times',
 };
 
-const TOOL_LABELS: Record<BuildToolMode, string> = {
+/**
+ * Flat-ride and scenery display names — single source of truth shared with
+ * main.ts placement announcements. Exhaustive over the closed M5 unions.
+ */
+export const FLAT_RIDE_LABELS: Readonly<Record<FlatRideType, string>> = {
+  ferris_wheel: 'Ferris wheel',
+  swing_carousel: 'Swing carousel',
+  drop_tower: 'Drop tower',
+};
+
+export const SCENERY_LABELS: Readonly<Record<SceneryType, string>> = {
+  tree_pine: 'Pine tree',
+  tree_oak: 'Oak tree',
+  fountain: 'Fountain',
+  bench: 'Bench',
+  lamp: 'Lamp',
+};
+
+/** Exhaustive labels over the closed M5 build-tool union (T5.3 dock). */
+const TOOL_LABELS: Record<ExpansionBuildToolMode, string> = {
   inspect: 'Inspect',
   raise: 'Raise',
   lower: 'Lower',
@@ -116,23 +160,36 @@ const TOOL_LABELS: Record<BuildToolMode, string> = {
   burger: 'Burger',
   drinks: 'Drinks',
   restroom: 'Restroom',
+  ...FLAT_RIDE_LABELS,
+  ...SCENERY_LABELS,
 };
 
 /**
  * Concise, discrete selection announcements. Costs come from the locked
- * `BUILD_TOOL_COSTS` contract so labels can never drift from the ledger.
+ * `EXPANSION_BUILD_TOOL_COSTS` contract so labels can never drift from the
+ * ledger.
  */
-function toolAnnouncement(tool: BuildToolMode): string {
-  const cost = BUILD_TOOL_COSTS[tool];
+function toolAnnouncement(tool: ExpansionBuildToolMode): string {
+  const cost = EXPANSION_BUILD_TOOL_COSTS[tool];
   switch (tool) {
     case 'inspect':
-      return 'Inspect tool selected';
+      return 'Inspect tool selected. Click a flat ride to inspect and price it.';
     case 'raise':
       return `Raise terrain tool selected, $${cost} per edit`;
     case 'lower':
       return `Lower terrain tool selected, $${cost} per edit`;
     case 'path':
       return `Path tool selected, $${cost} per tile`;
+    case 'ferris_wheel':
+    case 'swing_carousel':
+    case 'drop_tower':
+      return `${TOOL_LABELS[tool]} tool selected, $${cost} per ride. R rotates before placing.`;
+    case 'tree_pine':
+    case 'tree_oak':
+    case 'fountain':
+    case 'bench':
+    case 'lamp':
+      return `${TOOL_LABELS[tool]} scenery selected, $${cost}. R rotates before placing.`;
     default:
       return `${TOOL_LABELS[tool]} stall tool selected, $${cost}`;
   }
@@ -146,8 +203,13 @@ const ROTATION_FACES: Record<BuildRotation, { compass: string; name: string }> =
   270: { compass: 'W', name: 'west' },
 };
 
-/** Visible + spoken names for every locked track piece type (M3 palette). */
-export const PIECE_LABELS: Readonly<Record<TrackPieceType, string>> = {
+/**
+ * Visible + spoken names for every closed `TrackPieceKind` (T5.3 palette):
+ * the seven legacy M3 pieces plus the four M5 specials (bank left, bank
+ * right, brakes, vertical loop). Exhaustive over the union, so a future piece
+ * kind cannot slip through without a label.
+ */
+export const PIECE_LABELS: Readonly<Record<TrackPieceKind, string>> = {
   station: 'Station',
   flat: 'Flat',
   chain_lift: 'Chain lift',
@@ -155,7 +217,21 @@ export const PIECE_LABELS: Readonly<Record<TrackPieceType, string>> = {
   slope_down: 'Slope down',
   turn_left: 'Turn left',
   turn_right: 'Turn right',
+  bank_left: 'Bank left',
+  bank_right: 'Bank right',
+  brakes: 'Brakes',
+  vertical_loop: 'Loop',
 };
+
+/**
+ * Label lookup for legacy open-typed piece values (e.g. `TrackNode.type`,
+ * typed as the legacy `TrackPieceType` union): closed kinds get their HUD
+ * label, anything else falls back to a generic name.
+ */
+export function describePieceLabel(type: TrackPieceType): string {
+  const labels = PIECE_LABELS as Readonly<Record<string, string>>;
+  return labels[type] ?? 'Track piece';
+}
 
 /**
  * Human-readable status for each locked `TrackPlacementError`, shared by the
@@ -218,6 +294,33 @@ const ICONS = {
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 20v-6a7 7 0 0 0-7-7H8"/><path d="m11 4-3 3 3 3"/></svg>',
   turn_right:
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 20v-6a7 7 0 0 1 7-7h5"/><path d="m14 4 3 3-3 3"/></svg>',
+  // --- M5 specials (T5.3 palette): bank left / bank right / brakes / loop ----
+  bank_left:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 12 5"/><path d="M11 19 18 5"/><path d="m6.4 13.6 3 1.7M11.4 9.6l3 1.7"/></svg>',
+  bank_right:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 19 12 5"/><path d="M13 19 6 5"/><path d="m17.6 13.6-3 1.7M12.6 9.6l-3 1.7"/></svg>',
+  brakes:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 6 6-6 6"/><path d="m13 6 6 6-6 6"/></svg>',
+  vertical_loop:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="10" r="6"/><path d="M4 20h4M16 20h4"/></svg>',
+  // --- M5 flat rides (T5.3 dock) ----------------------------------------------
+  ferris_wheel:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="10" r="7"/><circle cx="12" cy="10" r="1.4"/><path d="M12 3v14M5 10h14M7 5l10 10M17 5 7 15" stroke-width="1.4"/><path d="m8 21 4-7 4 7"/></svg>',
+  swing_carousel:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 8 8-5 8 5"/><path d="M12 8v3"/><path d="M6 8v6M18 8v6M9 8v8M15 8v8" stroke-width="1.5"/><path d="M4.6 14h2.8M7.6 16h2.8M13.6 16h2.8M16.6 14h2.8"/></svg>',
+  drop_tower:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M8 21h8"/><rect x="8.5" y="5" width="7" height="4" rx="1"/><path d="M9 13h6M9 17h6" stroke-width="1.5"/></svg>',
+  // --- M5 scenery (T5.3 dock) ---------------------------------------------------
+  tree_pine:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 7 10h3l-4 6h5v5h2v-5h5l-4-6h3z"/></svg>',
+  tree_oak:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="9" r="5.5"/><path d="M12 14.5V21M9 21h6"/></svg>',
+  fountain:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 12V5"/><path d="M8.5 7c1-2 6-2 7 0"/><path d="M5 16h14M6 16c0 3 2.5 5 6 5s6-2 6-5"/></svg>',
+  bench:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10h16M4 13.5h16"/><path d="M6 13.5V20M18 13.5V20M6 7v3M18 7v3"/></svg>',
+  lamp:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 21V4M7 21h6"/><path d="M10 4h5"/><path d="M15 4v2.5M13 6.5h4l-1 3h-2z" stroke-width="1.6"/></svg>',
   undo: '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5 3 10l5 5"/><path d="M3 10h11a6 6 0 0 1 0 12h-4"/></svg>',
   clear:
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="m6 7 1 13h10l1-13"/><path d="M10 11v6M14 11v6"/></svg>',
@@ -237,12 +340,18 @@ export class HudOverlay {
   private readonly guestsValue: HTMLElement;
   private readonly rotationValue: HTMLElement;
   private readonly speedButtons: ReadonlyMap<SimSpeed, HTMLButtonElement>;
-  private readonly toolButtons: ReadonlyMap<BuildToolMode, HTMLButtonElement>;
+  private readonly toolButtons: ReadonlyMap<
+    ExpansionBuildToolMode,
+    HTMLButtonElement
+  >;
 
-  // --- M3 coaster dock elements ---------------------------------------------
+  // --- M3/M5 coaster dock elements ---------------------------------------------
   private readonly coasterToggleButton: HTMLButtonElement;
   private readonly coasterPanel: HTMLElement;
-  private readonly pieceButtons: ReadonlyMap<TrackPieceType, HTMLButtonElement>;
+  private readonly pieceButtons: ReadonlyMap<
+    TrackPieceKind,
+    HTMLButtonElement
+  >;
   private readonly guideValue: HTMLElement;
   private readonly piecesChip: HTMLElement;
   private readonly ratingsChip: HTMLElement;
@@ -254,11 +363,11 @@ export class HudOverlay {
   /** Rendered-value cache: DOM writes happen only on change. */
   private lastCash: number | null = null;
   private lastGuests: number | null = null;
-  private lastTool: BuildToolMode | null = null;
+  private lastTool: ExpansionBuildToolMode | null = null;
   private lastSpeed: SimSpeed | null = null;
   private lastRotation: BuildRotation | null = null;
   private lastCoasterActive: boolean | null = null;
-  private lastPiece: TrackPieceType | null = null;
+  private lastPiece: TrackPieceKind | null = null;
   private lastNodeCount: number | null = null;
   private lastRatingsKey: string | null = null;
   private lastTrainKey: string | null = null;
@@ -373,13 +482,15 @@ export class HudOverlay {
   }
 
   /**
-   * Bottom dock: terrain tools + M2 build tools (Path / Burger / Drinks /
-   * Restroom) in the canonical `BUILD_TOOL_MODES` order, then the M3 Coaster
-   * builder toggle, a separator and the build-orientation indicator (click or
-   * press R to cycle).
+   * Bottom dock (T5.3): categorized build tools over the closed M5 tool
+   * union — Terrain (Inspect / Raise / Lower), Park builds (Path + M2
+   * stalls), Flat rides (ferris wheel / swing carousel / drop tower) and
+   * Scenery (pine / oak / fountain / bench / lamp) — then the M3 Coaster
+   * builder toggle, a separator and the build-orientation indicator (click
+   * or press R to cycle; R also rotates flat rides / benches / scenery).
    */
   private buildToolDock(bottom: HTMLElement): {
-    toolButtons: Map<BuildToolMode, HTMLButtonElement>;
+    toolButtons: Map<ExpansionBuildToolMode, HTMLButtonElement>;
     rotationValue: HTMLElement;
     coasterToggleButton: HTMLButtonElement;
   } {
@@ -387,27 +498,42 @@ export class HudOverlay {
     bar.className = 'hud-bar';
     bar.setAttribute('role', 'toolbar');
     bar.setAttribute('aria-label', 'Park tools and build orientation');
-    const buttons = new Map<BuildToolMode, HTMLButtonElement>();
+    const buttons = new Map<ExpansionBuildToolMode, HTMLButtonElement>();
     const listenerOptions = { signal: this.abort.signal };
 
-    for (const tool of BUILD_TOOL_MODES) {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.dataset.tool = tool;
-      button.setAttribute('aria-pressed', 'false');
-      const cost = BUILD_TOOL_COSTS[tool];
-      const costChip = cost > 0 ? `<span class="hud-cost">$${cost}</span>` : '';
-      button.innerHTML =
-        ICONS[tool] +
-        `<span class="btn-label">${TOOL_LABELS[tool]}</span>${costChip}`;
-      button.addEventListener(
-        'click',
-        () => this.handlers.onToolSelected(tool),
-        listenerOptions,
-      );
-      bar.append(button);
-      buttons.set(tool, button);
+    // Categorized dock groups (T5.3): each category is a labelled group of
+    // native toggle buttons; categories are separated by visual dividers.
+    const categories: ReadonlyArray<{
+      label: string;
+      tools: readonly ExpansionBuildToolMode[];
+    }> = [
+      { label: 'Terrain', tools: ['inspect', 'raise', 'lower'] },
+      { label: 'Park builds', tools: ['path', 'burger', 'drinks', 'restroom'] },
+      {
+        label: 'Flat rides',
+        tools: ['ferris_wheel', 'swing_carousel', 'drop_tower'],
+      },
+      {
+        label: 'Scenery',
+        tools: ['tree_pine', 'tree_oak', 'fountain', 'bench', 'lamp'],
+      },
+    ];
+    // Sanity guard: the categories must cover the closed union exactly once.
+    const covered = new Set<ExpansionBuildToolMode>();
+    for (const category of categories) {
+      for (const tool of category.tools) covered.add(tool);
     }
+    if (
+      covered.size !== EXPANSION_BUILD_TOOL_MODES.length ||
+      EXPANSION_BUILD_TOOL_MODES.some((tool) => !covered.has(tool))
+    ) {
+      throw new Error('Dock categories do not cover EXPANSION_BUILD_TOOL_MODES');
+    }
+
+    categories.forEach((category, index) => {
+      if (index > 0) bar.append(this.makeSeparator());
+      bar.append(this.buildToolCategory(category.label, category.tools, buttons));
+    });
 
     bar.append(this.makeSeparator());
 
@@ -440,7 +566,7 @@ export class HudOverlay {
     rotate.className = 'hud-rotate';
     rotate.dataset.action = 'rotate';
     rotate.setAttribute('aria-keyshortcuts', 'R');
-    rotate.title = 'Rotate build orientation (R)';
+    rotate.title = 'Rotate build orientation (R) — also rotates flat rides, benches and scenery';
     rotate.innerHTML =
       ICONS.rotate +
       '<span class="btn-label">Facing</span>' +
@@ -448,7 +574,7 @@ export class HudOverlay {
     rotate.addEventListener(
       'click',
       () => this.handlers.onRotateRequested(),
-      listenerOptions,
+      { signal: this.abort.signal },
     );
     bar.append(rotate);
     const rotationValue = rotate.querySelector<HTMLElement>(
@@ -458,22 +584,65 @@ export class HudOverlay {
     const hint = document.createElement('p');
     hint.className = 'hud-hint';
     hint.innerHTML =
-      '<kbd>W A S D</kbd> or right-drag pan &nbsp;·&nbsp; <kbd>Q</kbd>/<kbd>E</kbd> rotate camera &nbsp;·&nbsp; <kbd>R</kbd> rotate build &nbsp;·&nbsp; scroll to zoom &nbsp;·&nbsp; click terrain to use the selected tool &nbsp;·&nbsp; <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo track (coaster mode) &nbsp;·&nbsp; <kbd>Esc</kbd> exit coaster / booths';
+      '<kbd>W A S D</kbd> or right-drag pan &nbsp;·&nbsp; <kbd>Q</kbd>/<kbd>E</kbd> rotate camera &nbsp;·&nbsp; <kbd>R</kbd> rotate build &nbsp;·&nbsp; scroll to zoom &nbsp;·&nbsp; click terrain to use the selected tool &nbsp;·&nbsp; Inspect a flat ride to price it &nbsp;·&nbsp; <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo track (coaster mode) &nbsp;·&nbsp; <kbd>Esc</kbd> exit coaster / booths';
 
     bottom.replaceChildren(bar, hint);
     return { toolButtons: buttons, rotationValue, coasterToggleButton: coasterToggle };
   }
 
   /**
-   * M3 coaster builder panel: accessible palette of every locked track piece
-   * type (dock order = `COASTER_PIECE_TYPES`), the next-tile/heading guidance
-   * row with invalid-placement status, circuit ratings + test-train chips and
-   * the Undo / Clear / Run-test controls. Hidden unless the coaster builder
-   * is active.
+   * Builds one labelled dock category group (T5.3) and appends its buttons to
+   * `bar`, registering each in `buttons`. Costs come from the locked
+   * `EXPANSION_BUILD_TOOL_COSTS` ledger table.
+   */
+  private buildToolCategory(
+    label: string,
+    tools: readonly ExpansionBuildToolMode[],
+    buttons: Map<ExpansionBuildToolMode, HTMLButtonElement>,
+  ): HTMLElement {
+    const listenerOptions = { signal: this.abort.signal };
+    const group = document.createElement('div');
+    group.className = 'hud-cat';
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', label);
+    const caption = document.createElement('span');
+    caption.className = 'hud-cat-label';
+    caption.setAttribute('aria-hidden', 'true');
+    caption.textContent = label;
+    group.append(caption);
+
+    for (const tool of tools) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.tool = tool;
+      button.setAttribute('aria-pressed', 'false');
+      const cost = EXPANSION_BUILD_TOOL_COSTS[tool];
+      const costChip = cost > 0 ? `<span class="hud-cost">$${cost}</span>` : '';
+      button.innerHTML =
+        ICONS[tool] +
+        `<span class="btn-label">${TOOL_LABELS[tool]}</span>${costChip}`;
+      button.addEventListener(
+        'click',
+        () => this.handlers.onToolSelected(tool),
+        listenerOptions,
+      );
+      group.append(button);
+      buttons.set(tool, button);
+    }
+    return group;
+  }
+
+  /**
+   * M3/M5 coaster builder panel: accessible palette over the closed
+   * `TrackPieceKind` union (dock order = `COASTER_PIECE_KINDS`: the seven
+   * legacy pieces, then Bank left / Bank right / Brakes / vertical loop),
+   * the next-tile/heading guidance row with invalid-placement status,
+   * circuit ratings + test-train chips and the Undo / Clear / Run-test
+   * controls. Hidden unless the coaster builder is active.
    */
   private buildCoasterPanel(bottom: HTMLElement): {
     panel: HTMLElement;
-    pieceButtons: Map<TrackPieceType, HTMLButtonElement>;
+    pieceButtons: Map<TrackPieceKind, HTMLButtonElement>;
     guideValue: HTMLElement;
     piecesChip: HTMLElement;
     ratingsChip: HTMLElement;
@@ -490,13 +659,13 @@ export class HudOverlay {
     panel.hidden = true;
     const listenerOptions = { signal: this.abort.signal };
 
-    // Palette row: one native labelled toggle button per locked piece type.
+    // Palette row: one native labelled toggle button per closed piece kind.
     const palette = document.createElement('div');
     palette.className = 'hud-coaster-row';
     palette.setAttribute('role', 'toolbar');
     palette.setAttribute('aria-label', 'Track pieces');
-    const pieceButtons = new Map<TrackPieceType, HTMLButtonElement>();
-    for (const piece of COASTER_PIECE_TYPES) {
+    const pieceButtons = new Map<TrackPieceKind, HTMLButtonElement>();
+    for (const piece of COASTER_PIECE_KINDS) {
       const button = document.createElement('button');
       button.type = 'button';
       button.dataset.piece = piece;
@@ -509,6 +678,15 @@ export class HudOverlay {
         () => this.handlers.onPieceSelected(piece),
         listenerOptions,
       );
+      if (piece === 'bank_left') {
+        // Visual split: the seven legacy pieces vs. the four M5 specials.
+        palette.append(this.makeSeparator());
+        const specials = document.createElement('span');
+        specials.className = 'hud-cat-label';
+        specials.setAttribute('aria-hidden', 'true');
+        specials.textContent = 'Specials';
+        palette.append(specials);
+      }
       palette.append(button);
       pieceButtons.set(piece, button);
     }

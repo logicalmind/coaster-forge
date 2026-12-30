@@ -1,6 +1,6 @@
 /**
  * CoasterForge — floating non-modal frosted-glass Ride Inspector (Lane 3,
- * T4.3; M4 ride operations).
+ * T4.3; M4 ride operations; T5.3 flat-ride inspection & pricing).
  *
  * A floating glass card over the diorama showing the live ride lifecycle
  * consumed from the locked `RideInspectorView` contract (implemented by
@@ -9,6 +9,15 @@
  * fare, plus the booth-pair placement workflow (paired atomic placement with
  * R / click rotation instructions and connected-access guidance) and the
  * Open / Close ride + safe Undo / Clear track controls.
+ *
+ * T5.3 adds flat-ride inspection: when main.ts selects a flat ride by tile
+ * (Inspect tool), the card switches to a flat-ride view — type, footprint,
+ * facing, live phase/timers, queue, capacity, base + scenery-boosted ratings,
+ * aggregate flat-ride totals and a Modern-Web-Guidance-compliant ticket-price
+ * form (labelled native `<input type="number">` with min/max/step, applied on
+ * form submit, never overwritten while the user is typing, with recovery
+ * guidance for invalid values). With no flat ride selected the card renders
+ * exactly the original coaster view.
  *
  * Non-modal by design (Modern Web Guidance):
  *   • no focus trap, no `aria-modal`, no backdrop — the simulation keeps
@@ -21,19 +30,26 @@
  *     `:focus-visible` outline (style.css) for visible keyboard focus;
  *   • the card carries NO live region: per-frame stats update in place and
  *     are never announced; only discrete events (phase changes, booth
- *     placement results) are spoken, and those announcements are routed by
- *     main.ts through the existing polite `#hud-status` region.
+ *     placement results, price applications) are spoken, and those
+ *     announcements are routed by main.ts through the existing polite
+ *     `#hud-status` region.
  *
  * DOM writes happen only when a rendered value actually changes (change
  * cache), so the per-frame `update()` costs nothing steady-state.
  */
 
-import type {
-  BuildRotation,
-  GridPos,
-  RideInspectorView,
-  RidePhase,
+import {
+  FLAT_RIDE_TICKET_PRICE_MAX,
+  FLAT_RIDE_TICKET_PRICE_MIN,
+  type BuildRotation,
+  type FlatRideEntity,
+  type FlatRidePhase,
+  type FlatRideStats,
+  type GridPos,
+  type RideInspectorView,
+  type RidePhase,
 } from '../core/types';
+import { FLAT_RIDE_LABELS } from './HudOverlay';
 
 /** Booth-placement workflow state owned by main.ts, rendered by the card. */
 export interface BoothPlacementView {
@@ -63,6 +79,14 @@ export interface RideInspectorSnapshot {
   readonly nodeCount: number;
   /** Booth-placement workflow state. */
   readonly booth: BoothPlacementView;
+  /**
+   * T5.3: the flat ride selected by tile (Inspect tool), or null for the
+   * original coaster view. When non-null the card switches to flat-ride
+   * mode (details + ticket-price form + remove).
+   */
+  readonly flatRide: FlatRideEntity | null;
+  /** Aggregate flat-ride stats (live snapshot from FlatRideManager). */
+  readonly flatRideStats: FlatRideStats;
 }
 
 /** User-intent callbacks routed back to the app (main.ts owns operations). */
@@ -79,6 +103,12 @@ export interface RideInspectorHandlers {
   onUndoTrack(): void;
   /** Safe track clear (releases the ride + booths first when needed). */
   onClearTrack(): void;
+  /** T5.3: apply a validated whole-dollar ticket price to the selected ride. */
+  onFlatRidePriceRequested(price: number): void;
+  /** T5.3: remove the selected flat ride (frees its footprint). */
+  onFlatRideRemove(): void;
+  /** T5.3: leave flat-ride mode and show the coaster card again. */
+  onFlatRideClosed(): void;
 }
 
 /** DOM mount point declared in index.html. */
@@ -105,6 +135,12 @@ const PHASE_LABELS: Readonly<Record<RidePhase, string>> = {
   closed: 'Closed',
   open: 'Open',
   stalled: 'Stalled',
+};
+
+const FLAT_PHASE_LABELS: Readonly<Record<FlatRidePhase, string>> = {
+  idle: 'Idle',
+  boarding: 'Boarding',
+  cycling: 'Cycling',
 };
 
 function facingLabel(rotation: BuildRotation): string {
@@ -159,6 +195,34 @@ export class RideInspector {
   private readonly undoButton: HTMLButtonElement;
   private readonly clearTrackButton: HTMLButtonElement;
 
+  // --- M5 flat-ride elements (T5.3; hidden unless a flat ride is selected) ---
+  /** Coaster-only sections, hidden together while flat-ride mode is active. */
+  private readonly coasterSections: HTMLElement[] = [];
+  private readonly flatSection: HTMLElement;
+  private readonly flatTypeValue: HTMLElement;
+  private readonly flatPosValue: HTMLElement;
+  private readonly flatFacingValue: HTMLElement;
+  private readonly flatPhaseValue: HTMLElement;
+  private readonly flatQueueValue: HTMLElement;
+  private readonly flatCapacityValue: HTMLElement;
+  private readonly flatCycleValue: HTMLElement;
+  private readonly flatBaseExcitement: HTMLElement;
+  private readonly flatBoostValue: HTMLElement;
+  private readonly flatEffectiveExcitement: HTMLElement;
+  private readonly flatIntensityValue: HTMLElement;
+  private readonly flatNauseaValue: HTMLElement;
+  private readonly flatBoardingsValue: HTMLElement;
+  private readonly flatCyclesValue: HTMLElement;
+  private readonly flatRidersValue: HTMLElement;
+  private readonly flatAbortedValue: HTMLElement;
+  private readonly flatRevenueValue: HTMLElement;
+  private readonly flatLastCycleValue: HTMLElement;
+  private readonly priceForm: HTMLFormElement;
+  private readonly priceInput: HTMLInputElement;
+  private readonly priceFeedback: HTMLElement;
+  private readonly removeRideButton: HTMLButtonElement;
+  private readonly showCoasterButton: HTMLButtonElement;
+
   /** Rendered-value cache: DOM writes happen only on change. */
   private lastVisible: boolean | null = null;
   private lastPhaseKey: string | null = null;
@@ -168,6 +232,14 @@ export class RideInspector {
   private lastStatsKey: string | null = null;
   private lastBoothKey: string | null = null;
   private lastButtonKey: string | null = null;
+  // T5.3 flat-ride caches.
+  private lastFlatMode: boolean | null = null;
+  private lastFlatId: number | null = null;
+  private lastFlatOpsKey: string | null = null;
+  private lastFlatRatingsKey: string | null = null;
+  private lastFlatStatsKey: string | null = null;
+  /** The ride the card currently renders (set by `update()`). */
+  private currentFlatRide: FlatRideEntity | null = null;
 
   constructor(mount: RideInspectorMount, handlers: RideInspectorHandlers) {
     this.mount = mount;
@@ -322,7 +394,116 @@ export class RideInspector {
     );
 
     boothSection.section.append(this.boothStatus, help, actions);
-    this.card.append(head, this.guidance, ops.section, ratings.section, stats.section, boothSection.section);
+
+    // --- M5 flat-ride section (T5.3) ------------------------------------------
+    // Hidden unless main.ts selected a flat ride by tile. Rendered inside the
+    // same non-modal card; the coaster sections hide while it is shown.
+    const flat = this.buildSection('Flat ride');
+    this.flatTypeValue = this.addRow(flat.dl, 'Type');
+    this.flatPosValue = this.addRow(flat.dl, 'Footprint');
+    this.flatFacingValue = this.addRow(flat.dl, 'Facing');
+    this.flatPhaseValue = this.addRow(flat.dl, 'Phase');
+    this.flatQueueValue = this.addRow(flat.dl, 'Queue');
+    this.flatCapacityValue = this.addRow(flat.dl, 'Capacity');
+    this.flatCycleValue = this.addRow(flat.dl, 'Cycle');
+
+    // Ticket-price form (Modern Web Guidance): labelled native numeric input
+    // with min/max/step, applied on form submit (Enter or the Apply button),
+    // never overwritten while the user is typing, with visible recovery
+    // guidance for invalid values. The card itself carries no live region —
+    // main.ts routes the applied-price announcement through `#hud-status`.
+    const priceSection = this.buildSection('Ticket price');
+    this.priceForm = document.createElement('form');
+    this.priceForm.className = 'ride-price-form';
+    const priceLabel = document.createElement('label');
+    priceLabel.htmlFor = 'flat-ticket-price';
+    priceLabel.textContent = `Ticket price ($, ${FLAT_RIDE_TICKET_PRICE_MIN}–${FLAT_RIDE_TICKET_PRICE_MAX})`;
+    this.priceInput = document.createElement('input');
+    this.priceInput.type = 'number';
+    this.priceInput.id = 'flat-ticket-price';
+    this.priceInput.name = 'ticket-price';
+    this.priceInput.min = String(FLAT_RIDE_TICKET_PRICE_MIN);
+    this.priceInput.max = String(FLAT_RIDE_TICKET_PRICE_MAX);
+    this.priceInput.step = '1';
+    this.priceInput.inputMode = 'numeric';
+    this.priceInput.autocomplete = 'off';
+    this.priceInput.value = '10';
+    const priceApply = document.createElement('button');
+    priceApply.type = 'submit';
+    priceApply.dataset.action = 'apply-flat-price';
+    priceApply.textContent = 'Apply price';
+    this.priceFeedback = document.createElement('p');
+    this.priceFeedback.className = 'ride-price-feedback';
+    this.priceFeedback.dataset.state = 'info';
+    this.priceFeedback.textContent =
+      `Whole dollars per rider, $${FLAT_RIDE_TICKET_PRICE_MIN}–$${FLAT_RIDE_TICKET_PRICE_MAX}.`;
+    this.priceForm.append(priceLabel, this.priceInput, priceApply, this.priceFeedback);
+    this.priceForm.addEventListener(
+      'submit',
+      (event) => {
+        event.preventDefault();
+        this.submitFlatPrice();
+      },
+      listenerOptions,
+    );
+    // Re-sync from the authoritative price when the field loses focus, so a
+    // rejected/aborted edit can never leave a stale value on screen.
+    this.priceInput.addEventListener('blur', () => this.syncPriceInput(), listenerOptions);
+    priceSection.section.append(this.priceForm);
+
+    const flatRatings = this.buildSection('Flat-ride ratings');
+    this.flatBaseExcitement = this.addRow(flatRatings.dl, 'Base excitement');
+    this.flatBoostValue = this.addRow(flatRatings.dl, 'Scenery boost');
+    this.flatEffectiveExcitement = this.addRow(flatRatings.dl, 'Effective excitement');
+    this.flatIntensityValue = this.addRow(flatRatings.dl, 'Intensity');
+    this.flatNauseaValue = this.addRow(flatRatings.dl, 'Nausea');
+
+    const flatStats = this.buildSection('Flat-ride totals (park-wide)');
+    this.flatBoardingsValue = this.addRow(flatStats.dl, 'Boarded');
+    this.flatCyclesValue = this.addRow(flatStats.dl, 'Cycles completed');
+    this.flatRidersValue = this.addRow(flatStats.dl, 'Riders completed');
+    this.flatAbortedValue = this.addRow(flatStats.dl, 'Released early');
+    this.flatRevenueValue = this.addRow(flatStats.dl, 'Ticket revenue');
+    this.flatLastCycleValue = this.addRow(flatStats.dl, 'Last cycle');
+
+    const flatActions = document.createElement('div');
+    flatActions.className = 'ride-actions';
+    flatActions.setAttribute('role', 'group');
+    flatActions.setAttribute('aria-label', 'Flat-ride controls');
+    this.removeRideButton = this.makeButton('remove-flat-ride', 'Remove ride', () =>
+      this.handlers.onFlatRideRemove(),
+    );
+    this.showCoasterButton = this.makeButton('show-coaster', 'Show coaster', () =>
+      this.handlers.onFlatRideClosed(),
+    );
+    flatActions.append(this.removeRideButton, this.showCoasterButton);
+
+    this.flatSection = document.createElement('div');
+    this.flatSection.className = 'ride-flat';
+    this.flatSection.hidden = true;
+    this.flatSection.append(
+      flat.section,
+      priceSection.section,
+      flatRatings.section,
+      flatStats.section,
+      flatActions,
+    );
+
+    this.coasterSections.push(
+      ops.section,
+      ratings.section,
+      stats.section,
+      boothSection.section,
+    );
+    this.card.append(
+      head,
+      this.guidance,
+      this.flatSection,
+      ops.section,
+      ratings.section,
+      stats.section,
+      boothSection.section,
+    );
     this.mount.root.replaceChildren(this.pill, this.card);
   }
 
@@ -398,18 +579,65 @@ export class RideInspector {
   update(state: RideInspectorSnapshot): void {
     if (this.lastVisible === null) this.setVisible(true, false);
     const view = state.view;
+    const flat = state.flatRide;
+    this.currentFlatRide = flat;
+
+    // --- T5.3: flat-ride mode switch -----------------------------------------
+    // Selecting a flat ride by tile swaps the card to flat-ride mode (the
+    // coaster sections hide); deselecting restores the original coaster view.
+    const flatMode = flat !== null;
+    const flatId = flat === null ? null : flat.id;
+    if (flatMode !== this.lastFlatMode || flatId !== this.lastFlatId) {
+      this.lastFlatMode = flatMode;
+      this.lastFlatId = flatId;
+      this.flatSection.hidden = !flatMode;
+      for (const section of this.coasterSections) section.hidden = flatMode;
+      // Force a full re-render of whichever mode is now visible, and reset
+      // the price field + feedback to the newly selected ride.
+      this.lastFlatOpsKey = null;
+      this.lastFlatRatingsKey = null;
+      this.lastFlatStatsKey = null;
+      this.lastPhaseKey = null;
+      this.lastOpsKey = null;
+      this.lastRatingsKey = null;
+      this.lastStatsKey = null;
+      this.lastBoothKey = null;
+      this.lastButtonKey = null;
+      this.setPriceFeedback('info', null);
+      this.syncPriceInput();
+    }
 
     // --- Phase badge ------------------------------------------------------------
-    const stalled = view.phase === 'stalled';
-    const phaseKey = stalled
-      ? `stalled|${view.stallRecoveryRemainingSeconds.toFixed(1)}`
-      : view.phase;
-    if (phaseKey !== this.lastPhaseKey) {
-      this.lastPhaseKey = phaseKey;
-      this.phaseBadge.dataset.phase = view.phase;
-      this.phaseBadge.textContent = stalled
-        ? `Stalled · recovering ${view.stallRecoveryRemainingSeconds.toFixed(1)}s`
-        : PHASE_LABELS[view.phase];
+    if (flatMode && flat !== null) {
+      const timer =
+        flat.phase === 'boarding'
+          ? flat.boardingTimer.toFixed(1)
+          : flat.phase === 'cycling'
+            ? flat.cycleTimer.toFixed(1)
+            : '';
+      const badgeKey = `flat|${flat.id}|${flat.phase}|${timer}`;
+      if (badgeKey !== this.lastPhaseKey) {
+        this.lastPhaseKey = badgeKey;
+        this.phaseBadge.dataset.phase = flat.phase;
+        this.phaseBadge.textContent =
+          flat.phase === 'boarding'
+            ? `Boarding · ${timer}s`
+            : flat.phase === 'cycling'
+              ? `Cycling · ${timer}s left`
+              : FLAT_PHASE_LABELS.idle;
+      }
+    } else {
+      const stalled = view.phase === 'stalled';
+      const phaseKey = stalled
+        ? `stalled|${view.stallRecoveryRemainingSeconds.toFixed(1)}`
+        : view.phase;
+      if (phaseKey !== this.lastPhaseKey) {
+        this.lastPhaseKey = phaseKey;
+        this.phaseBadge.dataset.phase = view.phase;
+        this.phaseBadge.textContent = stalled
+          ? `Stalled · recovering ${view.stallRecoveryRemainingSeconds.toFixed(1)}s`
+          : PHASE_LABELS[view.phase];
+      }
     }
 
     // --- Guidance row (workflow instructions / status) ---------------------------
@@ -568,6 +796,143 @@ export class RideInspector {
       this.undoButton.disabled = state.nodeCount === 0;
       this.clearTrackButton.disabled = state.nodeCount === 0;
     }
+
+    // --- T5.3: flat-ride values (only while flat-ride mode is active) ----------
+    if (flatMode && flat !== null) {
+      const ride = flat;
+      const flatOpsKey = [
+        ride.id,
+        ride.type,
+        ride.pos.x,
+        ride.pos.z,
+        ride.rotation,
+        ride.phase,
+        ride.boardingTimer.toFixed(1),
+        ride.cycleTimer.toFixed(1),
+        ride.queue.length,
+        ride.queueCapacity,
+        ride.capacity,
+        ride.cycleSeconds,
+        ride.boardingSeconds,
+      ].join('|');
+      if (flatOpsKey !== this.lastFlatOpsKey) {
+        this.lastFlatOpsKey = flatOpsKey;
+        this.flatTypeValue.textContent = FLAT_RIDE_LABELS[ride.type];
+        this.flatPosValue.textContent = `(${ride.pos.x}, ${ride.pos.z}) · 2×2`;
+        this.flatFacingValue.textContent = FACING_NAMES[ride.rotation];
+        this.flatPhaseValue.textContent =
+          ride.phase === 'boarding'
+            ? `Boarding · ${ride.boardingTimer.toFixed(1)}s`
+            : ride.phase === 'cycling'
+              ? `Cycling · ${ride.cycleTimer.toFixed(1)}s left`
+              : 'Idle';
+        this.flatQueueValue.textContent = `${ride.queue.length} / ${ride.queueCapacity}`;
+        this.flatCapacityValue.textContent = `${ride.capacity} riders per cycle`;
+        this.flatCycleValue.textContent =
+          `${ride.cycleSeconds.toFixed(0)}s ride + ${ride.boardingSeconds.toFixed(0)}s boarding`;
+      }
+
+      const flatRatingsKey = [
+        ride.ratings.excitement.toFixed(2),
+        ride.sceneryBoost.toFixed(2),
+        ride.effectiveRatings.excitement.toFixed(2),
+        ride.effectiveRatings.intensity.toFixed(2),
+        ride.effectiveRatings.nausea.toFixed(2),
+      ].join('|');
+      if (flatRatingsKey !== this.lastFlatRatingsKey) {
+        this.lastFlatRatingsKey = flatRatingsKey;
+        this.flatBaseExcitement.textContent = ride.ratings.excitement.toFixed(1);
+        this.flatBoostValue.textContent = `+${ride.sceneryBoost.toFixed(2)}`;
+        this.flatEffectiveExcitement.textContent =
+          ride.effectiveRatings.excitement.toFixed(1);
+        this.flatIntensityValue.textContent =
+          ride.effectiveRatings.intensity.toFixed(1);
+        this.flatNauseaValue.textContent = ride.effectiveRatings.nausea.toFixed(1);
+      }
+
+      const s = state.flatRideStats;
+      const flatStatsKey = [
+        s.boardings,
+        s.completedCycles,
+        s.ridersCompleted,
+        s.abortedRiders,
+        s.revenue,
+        s.lastCycleRiders,
+        s.lastCycleDurationSeconds.toFixed(1),
+      ].join('|');
+      if (flatStatsKey !== this.lastFlatStatsKey) {
+        this.lastFlatStatsKey = flatStatsKey;
+        this.flatBoardingsValue.textContent = String(s.boardings);
+        this.flatCyclesValue.textContent = String(s.completedCycles);
+        this.flatRidersValue.textContent = String(s.ridersCompleted);
+        this.flatAbortedValue.textContent = String(s.abortedRiders);
+        this.flatRevenueValue.textContent = `$${s.revenue.toLocaleString('en-US')}`;
+        this.flatLastCycleValue.textContent =
+          s.lastCycleRiders === 0
+            ? 'None yet'
+            : `${s.lastCycleRiders} rider${s.lastCycleRiders === 1 ? '' : 's'} · ${s.lastCycleDurationSeconds.toFixed(1)} s`;
+      }
+
+      // Keep the price field in sync with the authoritative price — but only
+      // while the user is NOT typing in it (never overwrite in-progress input).
+      this.syncPriceInput();
+    }
+  }
+
+  // --- T5.3 ticket-price form helpers ------------------------------------------
+
+  /**
+   * Sync the price input from the authoritative ride price. Never overwrites
+   * the field while it has focus (in-progress edits win); the blur listener
+   * and the per-frame update cover every other case.
+   */
+  private syncPriceInput(): void {
+    const ride = this.currentFlatRide;
+    if (ride === null) return;
+    if (document.activeElement === this.priceInput) return;
+    const next = String(ride.ticketPrice);
+    if (this.priceInput.value !== next) this.priceInput.value = next;
+  }
+
+  /** Form submit: validate, then route the applied price through handlers. */
+  private submitFlatPrice(): void {
+    const ride = this.currentFlatRide;
+    if (ride === null) return;
+    const raw = this.priceInput.value.trim();
+    const price = Number(raw);
+    const valid =
+      raw !== '' &&
+      Number.isFinite(price) &&
+      Number.isInteger(price) &&
+      price >= FLAT_RIDE_TICKET_PRICE_MIN &&
+      price <= FLAT_RIDE_TICKET_PRICE_MAX;
+    if (!valid) {
+      // Recovery guidance: explain the valid range and restore the
+      // authoritative price so the field never shows a stale/invalid value.
+      this.setPriceFeedback(
+        'error',
+        `Enter a whole-dollar price from $${FLAT_RIDE_TICKET_PRICE_MIN} to $${FLAT_RIDE_TICKET_PRICE_MAX}.`,
+      );
+      this.priceInput.value = String(ride.ticketPrice);
+      this.priceInput.focus();
+      return;
+    }
+    if (price === ride.ticketPrice) {
+      this.setPriceFeedback('info', `Already $${price} per rider.`);
+      return;
+    }
+    this.handlers.onFlatRidePriceRequested(price);
+    this.setPriceFeedback('info', `Ticket price set to $${price} per rider.`);
+  }
+
+  private setPriceFeedback(
+    state: 'info' | 'error',
+    text: string | null,
+  ): void {
+    this.priceFeedback.dataset.state = state;
+    this.priceFeedback.textContent =
+      text ??
+      `Whole dollars per rider, $${FLAT_RIDE_TICKET_PRICE_MIN}–$${FLAT_RIDE_TICKET_PRICE_MAX}.`;
   }
 
   /**
@@ -581,6 +946,19 @@ export class RideInspector {
   } {
     const view = state.view;
     const booth = state.booth;
+    // T5.3: flat-ride mode guidance (takes precedence over coaster guidance).
+    if (state.flatRide !== null) {
+      const ride = state.flatRide;
+      return {
+        key: `flat|${ride.id}|${ride.ticketPrice}`,
+        text:
+          `${FLAT_RIDE_LABELS[ride.type]} #${ride.id} at (${ride.pos.x}, ${ride.pos.z}) — ` +
+          `guests queue at the entrance booth and pay the ticket price per rider ` +
+          `($${FLAT_RIDE_TICKET_PRICE_MIN}–$${FLAT_RIDE_TICKET_PRICE_MAX}). Set the price below; ` +
+          `'Show coaster' returns to the coaster card.`,
+        state: 'info',
+      };
+    }
     if (booth.active) {
       if (booth.step === 'entrance') {
         const text =

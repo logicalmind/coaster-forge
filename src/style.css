@@ -221,6 +221,33 @@ body {
   background: rgba(8, 47, 73, 0.18);
 }
 
+/* --- M5 dock categories (T5.3) ----------------------------------------------
+   The bottom dock is grouped into four labelled categories (Terrain / Park
+   builds / Flat rides / Scenery). Each `.hud-cat` is a wrapping flex group;
+   its `.hud-cat-label` caption is decorative (aria-hidden) — the group's
+   accessible name comes from role=group + aria-label. Categories stay on one
+   row when space allows and wrap gracefully on narrow viewports. */
+
+.hud-cat {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.hud-cat-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.1);
+  white-space: nowrap;
+  align-self: center;
+}
+
 /* --- Build orientation indicator (T2.3) -----------------------------------
    The rotate control is a plain (non-toggle) button; its value chip shows the
    active `BuildRotation` (compass glyph + degrees) and is updated by
@@ -488,6 +515,91 @@ body {
   gap: 4px;
 }
 
+/* --- M5 flat-ride inspector section (T5.3) ----------------------------------
+   `.ride-flat` wraps the flat-ride rows/sections inside the same non-modal
+   card; it is hidden wholesale while the coaster view is shown. The
+   ticket-price form uses a labelled native numeric input (min/max/step) and
+   applies on submit; the feedback line carries info/error state colours.
+   Inputs keep the shared ≥44px hit target and a visible focus ring. */
+
+.ride-flat[hidden] {
+  display: none;
+}
+
+.ride-price-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ride-price-form label {
+  flex: 1 1 100%;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.ride-price-form input[type='number'] {
+  flex: 1 1 90px;
+  min-height: var(--hit-target);
+  padding: 6px 10px;
+  border: 1px solid var(--glass-border);
+  border-radius: 8px;
+  background: rgba(8, 15, 26, 0.55);
+  color: var(--text-primary);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.ride-price-form input[type='number']:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.ride-price-form button[type='submit'] {
+  min-height: var(--hit-target);
+  padding: 8px 14px;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.ride-price-form button[type='submit']:hover {
+  filter: brightness(1.08);
+}
+
+.ride-price-form button[type='submit']:focus-visible {
+  outline: 2px solid var(--text-primary);
+  outline-offset: 2px;
+}
+
+.ride-price-feedback {
+  flex: 1 1 100%;
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.ride-price-feedback[data-state='error'] {
+  color: #fda4af;
+}
+
+/* Flat-ride phase badge tints (idle falls back to the default muted chip). */
+.ride-phase[data-phase='boarding'] {
+  background: rgba(252, 211, 77, 0.16);
+  color: #fcd34d;
+}
+
+.ride-phase[data-phase='cycling'] {
+  background: rgba(56, 189, 248, 0.18);
+  color: var(--accent);
+}
+
 /* --- Accessibility helpers ------------------------------------------------ */
 
 .visually-hidden {
@@ -535,6 +647,10 @@ body {
   }
   .hud-sep {
     margin: 4px 4px;
+  }
+  .hud-cat-label {
+    font-size: 9px;
+    padding: 1px 4px;
   }
   .hud-coaster-guide {
     font-size: 11px;

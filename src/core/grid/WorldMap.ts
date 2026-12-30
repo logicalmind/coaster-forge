@@ -38,18 +38,27 @@ import {
   MAX_ELEVATION,
   MIN_ELEVATION,
   PARK_ENTRANCE,
+  SCENERY_EXCITEMENT_BONUS_MAX,
+  SCENERY_EXCITEMENT_BONUS_PER_ITEM,
+  SCENERY_EXCITEMENT_RADIUS,
+  SCENERY_TYPES,
   STALL_TYPES,
   TILE_SIZE,
   WATER_LEVEL,
   type BuildRotation,
   type GridPos,
-  type RideEntranceExit,
-  type RideMap as RideMapContract,
+  type ParkExpansionMap as ParkExpansionMapContract,
+  type ReservationKind,
   type RideBooth,
+  type RideEntranceExit,
+  type SceneryEntity,
+  type SceneryStats,
+  type SceneryType,
   type StallEntity,
   type StallType,
   type Tile,
   type TileCoord,
+  type TileReservation,
   type ToolMode,
   type WorldPoint,
 } from '../types.ts';
@@ -103,7 +112,7 @@ type CornerSeed = readonly [number, number];
  * Implements the `ParkMap` contract (which extends `WorldMap`) declared in
  * `src/core/types.ts`.
  */
-export class WorldMap implements RideMapContract {
+export class WorldMap implements ParkExpansionMapContract {
   readonly width = GRID_SIZE;
   readonly height = GRID_SIZE;
 
@@ -134,6 +143,27 @@ export class WorldMap implements RideMapContract {
 
   /** Next 1-based ride entrance/exit pair id. */
   private nextRideEntranceExitId = 1;
+
+  /** Tile reservations owned by flat rides / scenery, keyed by row-major tile index. */
+  private readonly reservationByTile = new Map<number, TileReservation>();
+
+  /**
+   * Reservations grouped by owner key (`kind:ownerId`) in reservation order.
+   * Used for `getReservedTiles` and `releaseTiles`.
+   */
+  private readonly reservationLists = new Map<string, TileReservation[]>();
+
+  /** Placed scenery entities in creation order (ascending id). */
+  private readonly scenery: SceneryEntity[] = [];
+
+  /** Fast lookup of scenery occupying a tile, keyed by row-major tile index. */
+  private readonly sceneryByTile = new Map<number, SceneryEntity>();
+
+  /** Fast lookup of scenery by id. */
+  private readonly sceneryById = new Map<number, SceneryEntity>();
+
+  /** Next 1-based scenery entity id. */
+  private nextSceneryId = 1;
 
   constructor() {
     this.seedTerrain();
@@ -559,6 +589,206 @@ export class WorldMap implements RideMapContract {
   }
 
   // ---------------------------------------------------------------------------
+  // Milestone 5 — ParkExpansionMap: reservations, scenery & boost
+  // ---------------------------------------------------------------------------
+
+  /** True iff every tile is a unique integer in-bounds empty dry tile. */
+  canReserveTiles(tiles: readonly GridPos[]): boolean {
+    if (!Array.isArray(tiles) || tiles.length === 0) return false;
+    const seen = new Set<number>();
+    for (const pos of tiles) {
+      if (!isGridPos(pos)) return false;
+      if (!this.isInBounds(pos.x, pos.z)) return false;
+      const index = pos.z * GRID_SIZE + pos.x;
+      if (seen.has(index)) return false;
+      seen.add(index);
+      const tile = this.tiles[index];
+      if (tile.occupancy !== 'empty' || tile.surface === 'water') return false;
+    }
+    return true;
+  }
+
+  /** Atomically reserves tiles for (kind, ownerId); bumps revision once. */
+  reserveTiles(kind: ReservationKind, ownerId: number, tiles: readonly GridPos[]): boolean {
+    if (!isReservationKind(kind)) return false;
+    if (!Number.isInteger(ownerId) || ownerId <= 0) return false;
+    if (!this.canReserveTiles(tiles)) return false;
+
+    const key = reservationKey(kind, ownerId);
+    let list = this.reservationLists.get(key);
+    if (list === undefined) {
+      list = [];
+      this.reservationLists.set(key, list);
+    }
+
+    for (const pos of tiles) {
+      const x = pos.x;
+      const z = pos.z;
+      const index = z * GRID_SIZE + x;
+      const reservation: TileReservation = Object.freeze({
+        kind,
+        ownerId,
+        pos: Object.freeze({ x, z }),
+      });
+      this.tiles[index].occupancy = kind;
+      this.reservationByTile.set(index, reservation);
+      list.push(reservation);
+    }
+    this.rev += 1;
+    return true;
+  }
+
+  /** Releases every tile owned by (kind, ownerId); bumps revision once iff any released. */
+  releaseTiles(kind: ReservationKind, ownerId: number): boolean {
+    if (!isReservationKind(kind)) return false;
+    if (!Number.isInteger(ownerId) || ownerId <= 0) return false;
+    const key = reservationKey(kind, ownerId);
+    const list = this.reservationLists.get(key);
+    if (list === undefined || list.length === 0) return false;
+
+    for (const reservation of list) {
+      const index = reservation.pos.z * GRID_SIZE + reservation.pos.x;
+      const current = this.reservationByTile.get(index);
+      if (current !== undefined && current.kind === kind && current.ownerId === ownerId) {
+        const tile = this.tiles[index];
+        if (tile.occupancy === kind) tile.occupancy = 'empty';
+        this.reservationByTile.delete(index);
+      }
+    }
+    this.reservationLists.delete(key);
+    this.rev += 1;
+    return true;
+  }
+
+  /** Owned tiles for (kind, ownerId) in reservation order (read-only). */
+  getReservedTiles(kind: ReservationKind, ownerId: number): readonly GridPos[] {
+    if (!isReservationKind(kind)) return Object.freeze([]);
+    const list = this.reservationLists.get(reservationKey(kind, ownerId));
+    if (list === undefined) return Object.freeze([]);
+    return Object.freeze(list.map((r) => Object.freeze({ x: r.pos.x, z: r.pos.z })));
+  }
+
+  /** Current reservation of tile (x, z), or null. */
+  getReservationAt(x: number, z: number): TileReservation | null {
+    if (!this.isInBounds(x, z)) return null;
+    return this.reservationByTile.get(z * GRID_SIZE + x) ?? null;
+  }
+
+  /** True iff a scenery item can be placed at (x, z) facing `rotation`. */
+  canPlaceScenery(x: number, z: number, type: SceneryType, rotation: BuildRotation): boolean {
+    if (!this.isInBounds(x, z)) return false;
+    if (!isSceneryType(type) || !isBuildRotation(rotation)) return false;
+    const tile = this.tiles[z * GRID_SIZE + x];
+    if (tile.occupancy !== 'empty' || tile.surface === 'water') return false;
+
+    if (type === 'bench') {
+      const service = serviceTileFor(x, z, rotation);
+      if (service === null || !this.isInBounds(service.x, service.z)) return false;
+      if (!this.isWalkable(service.x, service.z)) return false;
+      if (!this.isConnectedToEntrance(service.x, service.z)) return false;
+    }
+    return true;
+  }
+
+  /** Places scenery, bumps revision once; returns entity or null with no mutation. */
+  placeScenery(
+    x: number,
+    z: number,
+    type: SceneryType,
+    rotation: BuildRotation,
+  ): SceneryEntity | null {
+    if (!this.canPlaceScenery(x, z, type, rotation)) return null;
+    const id = this.nextSceneryId;
+    const service = type === 'bench' ? serviceTileFor(x, z, rotation) : null;
+    if (!this.reserveTiles('scenery', id, [{ x, z }])) return null;
+    this.nextSceneryId += 1;
+
+    const entity: SceneryEntity = Object.freeze({
+      id,
+      type,
+      pos: Object.freeze({ x, z }),
+      rotation,
+      serviceTile: service === null ? null : Object.freeze({ x: service.x, z: service.z }),
+      excitementBonus: SCENERY_EXCITEMENT_BONUS_PER_ITEM,
+    });
+    const index = z * GRID_SIZE + x;
+    this.scenery.push(entity);
+    this.sceneryByTile.set(index, entity);
+    this.sceneryById.set(id, entity);
+    return entity;
+  }
+
+  /** Removes scenery by id and frees its tile (bumps revision once iff removed). */
+  clearScenery(id: number): boolean {
+    if (!Number.isInteger(id)) return false;
+    const entity = this.sceneryById.get(id);
+    if (entity === undefined) return false;
+    this.sceneryById.delete(id);
+    this.sceneryByTile.delete(entity.pos.z * GRID_SIZE + entity.pos.x);
+    const listIndex = this.scenery.indexOf(entity);
+    if (listIndex >= 0) this.scenery.splice(listIndex, 1);
+    this.releaseTiles('scenery', id);
+    return true;
+  }
+
+  /** All placed scenery in creation order (ascending id), live read-only view. */
+  getScenery(): readonly SceneryEntity[] {
+    return this.scenery;
+  }
+
+  /** Scenery occupying tile (x, z), or null. */
+  getSceneryAt(x: number, z: number): SceneryEntity | null {
+    if (!this.isInBounds(x, z)) return null;
+    return this.sceneryByTile.get(z * GRID_SIZE + x) ?? null;
+  }
+
+  /** Scenery with the given id, or null. */
+  getSceneryById(id: number): SceneryEntity | null {
+    if (!Number.isInteger(id)) return null;
+    return this.sceneryById.get(id) ?? null;
+  }
+
+  /** Aggregate counts snapshot. */
+  getSceneryStats(): SceneryStats {
+    const counts: Record<SceneryType, number> = {
+      tree_pine: 0,
+      tree_oak: 0,
+      fountain: 0,
+      bench: 0,
+      lamp: 0,
+    };
+    for (const entity of this.scenery) counts[entity.type] += 1;
+    return Object.freeze({
+      total: this.scenery.length,
+      counts: Object.freeze(counts),
+    });
+  }
+
+  /**
+   * Exact scenery excitement boost for a set of anchor tile coordinates:
+   * unique scenery ids within SCENERY_EXCITEMENT_RADIUS of any anchor tile,
+   * times 0.1, capped at 1.0 and rounded to 2 decimals.
+   */
+  getSceneryExcitementBoost(tiles: readonly GridPos[]): number {
+    if (!Array.isArray(tiles) || tiles.length === 0 || this.scenery.length === 0) return 0;
+    const matched = new Set<number>();
+    for (const anchor of tiles) {
+      if (anchor === null || typeof anchor !== 'object') continue;
+      if (typeof anchor.x !== 'number' || typeof anchor.z !== 'number') continue;
+      if (!Number.isFinite(anchor.x) || !Number.isFinite(anchor.z)) continue;
+      for (const entity of this.scenery) {
+        if (matched.has(entity.id)) continue;
+        const dx = entity.pos.x - anchor.x;
+        const dz = entity.pos.z - anchor.z;
+        if (Math.hypot(dx, dz) <= SCENERY_EXCITEMENT_RADIUS) matched.add(entity.id);
+      }
+    }
+    const raw = matched.size * SCENERY_EXCITEMENT_BONUS_PER_ITEM;
+    const rounded = round2(raw);
+    return rounded > SCENERY_EXCITEMENT_BONUS_MAX ? SCENERY_EXCITEMENT_BONUS_MAX : rounded;
+  }
+
+  // ---------------------------------------------------------------------------
   // Internals — seeding
   // ---------------------------------------------------------------------------
 
@@ -959,6 +1189,27 @@ function isGridPos(value: unknown): value is GridPos {
 /** Runtime guard for supported stall kinds. */
 function isStallType(value: unknown): value is StallType {
   return typeof value === 'string' && (STALL_TYPES as readonly string[]).includes(value);
+}
+
+/** Runtime guard for supported scenery kinds. */
+function isSceneryType(value: unknown): value is SceneryType {
+  return typeof value === 'string' && (SCENERY_TYPES as readonly string[]).includes(value);
+}
+
+/** Runtime guard for reservation kinds. */
+function isReservationKind(value: unknown): value is ReservationKind {
+  return value === 'flat-ride' || value === 'scenery';
+}
+
+/** Stable owner key for a reservation list. */
+function reservationKey(kind: ReservationKind, ownerId: number): string {
+  return `${kind}:${ownerId}`;
+}
+
+/** Deterministic half-up rounding to 2 decimal places. */
+function round2(value: number): number {
+  const rounded = Math.round(value * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 /** Runtime guard for the quarter-turn build rotations. */

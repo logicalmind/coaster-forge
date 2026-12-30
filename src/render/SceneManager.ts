@@ -6,6 +6,7 @@
  *   new SceneManager(container: HTMLElement, map: ParkMapContract, guests?: GuestView)
  *   new SceneManager(container, map, guests?, coasterView?: CoasterRenderView)
  *   new SceneManager(container, map, guests?, coasterView?, operations?: RideParticleView)
+ *   new SceneManager(container, map, guests?, coasterView?, operations?, flatRides?: FlatRideView)
  *   readonly canvas: HTMLCanvasElement
  *   camera: DioramaCamera
  *   update(dt: number): void   // revision sync + resize + draw
@@ -32,8 +33,15 @@
  *    procedural entrance/exit booth meshes via `RideBoothsMesh`, and the
  *    TerrainMesh water shimmer. Guest rendering hides `'riding'` guests and
  *    spreads `'in-queue'`/`'boarding'` crowds (see `GuestRenderer`).
+ *  - Milestone 5 flat rides & scenery: an optional read-only `FlatRideView`
+ *    drives the animated `FlatRideRenderer` (ferris wheel / swing carousel /
+ *    drop tower + entrance/exit booths); when the map structurally implements
+ *    the `SceneryView` surface, `SceneryRenderer` keeps trees, fountains,
+ *    benches and lamps in sync with `map.revision`.
  *  - Accessibility: `prefers-reduced-motion: reduce` disables particle
- *    emission, guest bob/waddle animation and the water shimmer.
+ *    emission, guest bob/waddle animation, the water shimmer and the flat-
+ *    ride idle sway / fountain jet pulse (cycle-driven rig motion still
+ *    follows the simulation timers).
  *
  * The renderer only READS WorldMap/ParkMap/GuestView state; input handling
  * lives in Lane 3.
@@ -41,9 +49,11 @@
 
 import * as THREE from 'three';
 import type {
+  FlatRideView,
   GuestView,
   ParkMap as ParkMapContract,
   RideParticleView,
+  SceneryView,
   TileCoord,
   WorldMap as WorldMapContract,
 } from '../core/types.ts';
@@ -51,11 +61,13 @@ import { ELEVATION_UNIT, GRID_SIZE } from '../core/types.ts';
 import { DioramaCamera } from './camera/DioramaCamera.ts';
 import { CoasterRenderer } from './meshes/CoasterRenderer.ts';
 import type { CoasterRenderView } from './meshes/CoasterRenderer.ts';
+import { FlatRideRenderer } from './meshes/FlatRideRenderer.ts';
 import { GuestRenderer } from './meshes/GuestRenderer.ts';
 import { ParkPropsMesh } from './meshes/ParkPropsMesh.ts';
 import { ParticleSystem } from './ParticleSystem.ts';
 import type { SteamEmitter } from './ParticleSystem.ts';
 import { RideBoothsMesh } from './meshes/RideBoothsMesh.ts';
+import { SceneryRenderer } from './meshes/SceneryRenderer.ts';
 import { TerrainMesh } from './meshes/TerrainMesh.ts';
 
 /** Warm sky used for both the clear color and the exponential fog. */
@@ -73,6 +85,20 @@ function asParkMap(map: WorldMapContract): ParkMapContract | null {
     typeof candidate.getEntrance === 'function' &&
     typeof candidate.isWalkable === 'function'
     ? (map as ParkMapContract)
+    : null;
+}
+
+/**
+ * Structural narrowing for the M5 `SceneryView` surface (T5.1 maps expose
+ * it): scenery meshes are only built when the passed map actually implements
+ * the scenery read-only accessors this lane consumes.
+ */
+function asSceneryView(map: WorldMapContract): SceneryView | null {
+  const candidate = map as Partial<SceneryView>;
+  return typeof candidate.getScenery === 'function' &&
+    typeof candidate.getSceneryAt === 'function' &&
+    typeof candidate.getSceneryById === 'function'
+    ? (map as unknown as SceneryView)
     : null;
 }
 
@@ -119,6 +145,12 @@ export class SceneManager {
   /** Read-only ride-operations view supplied by Lane 3 (M4; never mutated). */
   private readonly operations: RideParticleView | null;
   private readonly rideBooths: RideBoothsMesh | null;
+  /** Read-only flat-ride view supplied by Lane 3 (M5; never mutated). */
+  private readonly flatRides: FlatRideView | null;
+  private readonly flatRideRenderer: FlatRideRenderer | null;
+  /** Scenery surface of `map` (non-null iff it implements SceneryView). */
+  private readonly sceneryView: SceneryView | null;
+  private readonly sceneryRenderer: SceneryRenderer | null;
   private readonly particles: ParticleSystem | null;
   /** Cached `map.revision` used to re-seed steam emitters when stalls change. */
   private lastPropRevision = -1;
@@ -151,12 +183,23 @@ export class SceneManager {
     coasterView?: CoasterRenderView,
     operations?: RideParticleView,
   );
+  /** M5 surface: adds the optional read-only flat-ride view (scenery comes
+   * from the map itself when it structurally implements `SceneryView`). */
+  constructor(
+    container: HTMLElement,
+    map: ParkMapContract,
+    guests?: GuestView,
+    coasterView?: CoasterRenderView,
+    operations?: RideParticleView,
+    flatRides?: FlatRideView,
+  );
   constructor(
     container: HTMLElement,
     map: WorldMapContract,
     guests?: GuestView,
     coasterView?: CoasterRenderView,
     operations?: RideParticleView,
+    flatRides?: FlatRideView,
   ) {
     this.container = container;
     this.map = map;
@@ -164,6 +207,8 @@ export class SceneManager {
     this.guests = guests ?? null;
     this.coasterView = coasterView ?? null;
     this.operations = operations ?? null;
+    this.flatRides = flatRides ?? null;
+    this.sceneryView = asSceneryView(map);
     this.reducedMotion = prefersReducedMotion();
 
     // REQUIRED by AGENTS.md §2 Lane 2: preserved drawing buffer for headless
@@ -208,6 +253,18 @@ export class SceneManager {
     // M2 stall steam alone, and stay out of M1-only scenes entirely.
     this.rideBooths = this.operations ? new RideBoothsMesh() : null;
     if (this.rideBooths) this.scene.add(this.rideBooths.group);
+
+    // Milestone 5 animated flat rides + procedural scenery (optional; all
+    // earlier milestone loops are unaffected).
+    this.flatRideRenderer = this.flatRides
+      ? new FlatRideRenderer(this.reducedMotion)
+      : null;
+    if (this.flatRideRenderer) this.scene.add(this.flatRideRenderer.group);
+
+    this.sceneryRenderer = this.sceneryView
+      ? new SceneryRenderer(this.reducedMotion)
+      : null;
+    if (this.sceneryRenderer) this.scene.add(this.sceneryRenderer.group);
 
     this.particles =
       this.operations || this.parkMap
@@ -258,6 +315,12 @@ export class SceneManager {
     if (this.coasterRenderer && this.coasterView) {
       this.coasterRenderer.refresh(this.coasterView, this.map, dt);
     }
+    if (this.flatRideRenderer && this.flatRides) {
+      this.flatRideRenderer.refresh(this.flatRides, dt);
+    }
+    if (this.sceneryRenderer && this.sceneryView) {
+      this.sceneryRenderer.refresh(this.sceneryView, this.map, dt);
+    }
     if (this.particles) this.particles.step(dt);
     this.terrain.animate(dt, this.reducedMotion);
     this.camera.update(dt);
@@ -302,6 +365,8 @@ export class SceneManager {
     if (this.guestRenderer) this.guestRenderer.dispose();
     if (this.coasterRenderer) this.coasterRenderer.dispose();
     if (this.rideBooths) this.rideBooths.dispose();
+    if (this.flatRideRenderer) this.flatRideRenderer.dispose();
+    if (this.sceneryRenderer) this.sceneryRenderer.dispose();
     if (this.particles) this.particles.dispose();
     // Release the sun's 2048² shadow render target explicitly (Claude review
     // note): scene.clear() drops the light but not its GPU-side shadow map.

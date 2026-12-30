@@ -19,6 +19,16 @@
  * closing and stalled-train recovery, and the read-only view consumed by the
  * Ride Inspector (Lane 3) and the particle renderer (Lane 2).
  *
+ * Milestone 5 additions (the final section, T5.0) are strictly additive and
+ * backward-compatible with M1–M4: the legacy M3/M4 `TrackPieceType` and
+ * `TRACK_PIECE_TYPES` remain the closed 7-piece palette used by existing
+ * exhaustive tables, while the extended track surface introduces the closed
+ * `TrackPieceKind` / `TRACK_SPECIAL_TYPES` / `TRACK_PIECE_KINDS` contract with
+ * `bank_left`, `bank_right`, `brakes` and `vertical_loop`, plus flat rides,
+ * scenery, bench rest, deterministic guest competition with the coaster,
+ * exact bank/loop traversal frames and physics gates. Concrete behaviour
+ * lands in T5.1/T5.2/T5.3.
+ *
  * Milestone 3 additions are strictly additive and backward-compatible: the M1
  * `ToolMode`/`ParkState`/`WorldMap` and M2 `BuildToolMode`/`ParkMap`/
  * `GuestManager` surfaces are unchanged. The M3 coaster surface (below the M2
@@ -133,7 +143,9 @@ export type SurfaceType = 'grass' | 'dirt' | 'water' | 'sand';
  * edit rules below), so existing placements stay valid and dry. A* pathfinding
  * (M2) walks connected 'path' and 'entrance' tiles. M4 adds non-walkable
  * `'ride-entrance'` and `'ride-exit'` booth occupancies (see `RideMap`); they
- * follow the same occupied-tile protection rules.
+ * follow the same occupied-tile protection rules. M5 adds non-walkable
+ * `'flat-ride'` footprint and `'scenery'` occupancies, which are likewise
+ * protected from overwrite and terrain edits.
  */
 export type OccupancyType =
   | 'empty'
@@ -143,7 +155,9 @@ export type OccupancyType =
   | 'exit'
   | 'track'
   | 'ride-entrance'
-  | 'ride-exit';
+  | 'ride-exit'
+  | 'flat-ride'
+  | 'scenery';
 
 /**
  * One terrain cell of the world map.
@@ -692,6 +706,17 @@ export interface GuestNeeds {
 }
 
 /**
+ * Deterministic M5 ride preference assigned to every guest by GuestManager
+ * (T5.1) without consuming PRNG draws, so M2–M4 PRNG streams stay identical:
+ *   guest id % 3 === 0 → 'coaster'
+ *   guest id % 3 === 1 → 'flat'
+ *   guest id % 3 === 2 → 'any'
+ * FlatRideManager only invites `'flat'`/`'any'` guests; CoasterOperations
+ * invites any remaining wandering guest (see the M5 competition contract).
+ */
+export type RideAffinity = 'coaster' | 'flat' | 'any';
+
+/**
  * Guest behavioural state machine. Transitions are deterministic per fixed
  * tick:
  * - 'entering'     spawned at the park entrance, stepping onto the path;
@@ -712,6 +737,12 @@ export interface GuestNeeds {
  * - 'boarding'     selected from the queue into the current boarding batch
  *                  (max 6) and waiting for the train to dispatch;
  * - 'riding'       boarded on the running train for the ride cycle.
+ *
+ * Milestone 5 bench states (GuestManager T5.1; only entered when a reachable
+ * bench scenery item exists, so M2–M4 standalone behaviour is preserved):
+ * - 'to-bench'     walking along a connected route to a bench's `serviceTile`;
+ * - 'using-bench'  stationary on that service tile while resting and
+ *                  recovering energy (SCENERY_BENCH_REST_SECONDS).
  */
 export type GuestState =
   | 'entering'
@@ -722,7 +753,9 @@ export type GuestState =
   | 'to-ride'
   | 'in-queue'
   | 'boarding'
-  | 'riding';
+  | 'riding'
+  | 'to-bench'
+  | 'using-bench';
 
 /**
  * One guest in the park. All fields are exposed read-only; `GuestManager` owns
@@ -764,8 +797,22 @@ export interface Guest {
   readonly boardingBatchId?: number | null;
   /** 0-based slot inside the boarding/riding batch (0..5); otherwise `null`. */
   readonly boardingSlot?: number | null;
-  /** Number of completed ride cycles for this guest (0 until the first completed ride). */
+  /** Number of completed ride cycles for this guest, coaster + flat rides (0 until the first completed ride). */
   readonly ridesCompleted?: number;
+
+  // --- Milestone 5 flat-ride / bench fields ---------------------------------
+  // Optional only so M2–M4 implementations keep compiling before T5.1; from
+  // T5.1 onward GuestManager ALWAYS populates every one of them (defaults
+  // `null` / `0` / `'any'`).
+
+  /** Flat-ride id the guest is walking to, queueing for, boarding or riding; otherwise `null`. */
+  readonly targetFlatRideId?: number | null;
+  /** Bench scenery id while `'to-bench'` / `'using-bench'`; otherwise `null`. */
+  readonly targetSceneryId?: number | null;
+  /** Number of completed flat-ride cycles for this guest (0 until the first flat ride). */
+  readonly flatRidesCompleted?: number;
+  /** Deterministic ride preference (see `RideAffinity`); defaults to `'any'`. */
+  readonly rideAffinity?: RideAffinity;
 }
 
 /**
@@ -923,13 +970,36 @@ export interface GuestManager extends GuestView {
 // -----------------------------------------------------------------------------
 
 /**
- * Shape of a track piece occupying one tile (docs/SPEC.md §3).
+ * Shape of a track piece occupying one tile (docs/SPEC.md §3, M5 T5.0).
+ *
+ * Legacy M3–M4 pieces (closed 7-member union `LegacyTrackPieceType`):
  * Straight: `station`, `flat`, `chain_lift`, `slope_up`, `slope_down`.
  * Turns: `turn_left` / `turn_right` rotate travel by ∓90° over the tile.
  * `chain_lift` is an ascending lift-hill straight (rises TRACK_SLOPE_RISE);
  * its chain enforces at least CHAIN_LIFT_MIN_SPEED while the lead car is on it.
+ *
+ * M5 track specials (`TrackSpecialType`):
+ *   • `bank_left` / `bank_right`: straight pieces (heading/height delta 0)
+ *     whose rail frame rolls by a smooth bank profile over the tile;
+ *   • `brakes`: straight piece that decelerates a faster train toward
+ *     `BRAKES_TARGET_SPEED` (3.0 m/s) without accelerating slower trains;
+ *   • `vertical_loop`: straight in plan (heading/height delta 0) whose
+ *     segment follows the locked vertical loop curve over the tile, with an
+ *     11.0 m/s entry-speed gate (below it the train stalls at the loop apex).
+ *
+ * LEGACY COMPATIBILITY (T5.0 gate): M4's `HudOverlay` has exhaustive
+ * `Record<TrackPieceType, ...>` tables and `ICONS[piece]` lookups that would
+ * fail to compile if `TrackPieceType` became an 11-member literal union before
+ * T5.3. Therefore `TrackPieceType` is kept as an open compatibility union
+ * (`LegacyTrackPieceType | (string & {})`) so every T4 exhaustive table keeps
+ * compiling unchanged, while the CLOSED M5 union is `TrackPieceKind`
+ * (`LegacyTrackPieceType | TrackSpecialType`, all 11 literals). T5.1
+ * implementations validate runtime inputs against `TRACK_PIECE_KINDS`; T5.3
+ * migrates `HudOverlay` labels/icons/palette from `TrackPieceType` /
+ * `COASTER_PIECE_TYPES` (legacy 7) to `TrackPieceKind` /
+ * `COASTER_PIECE_KINDS` (all 11) additively — no core runtime change needed.
  */
-export type TrackPieceType =
+export type LegacyTrackPieceType =
   | 'station'
   | 'flat'
   | 'chain_lift'
@@ -938,8 +1008,25 @@ export type TrackPieceType =
   | 'turn_left'
   | 'turn_right';
 
-/** Canonical palette / test order of track piece types (station first). */
-export const TRACK_PIECE_TYPES: readonly TrackPieceType[] = [
+/** M5 track special piece literals (closed 4-member union). */
+export type TrackSpecialType = 'bank_left' | 'bank_right' | 'brakes' | 'vertical_loop';
+
+/** Closed 11-member M5 track piece union (legacy 7 + specials 4). */
+export type TrackPieceKind = LegacyTrackPieceType | TrackSpecialType;
+
+/**
+ * Open legacy-compatible track piece type accepted by existing M3–M4 APIs.
+ * Values of `TrackPieceKind` (including all four specials) are assignable to
+ * `TrackPieceType`; callers should prefer `TrackPieceKind` for new code.
+ */
+export type TrackPieceType = LegacyTrackPieceType | (string & {});
+
+/**
+ * Legacy M3–M4 palette / test order of track piece types (station first,
+ * 7 entries). Kept unchanged so T4 palette/UI/tests compile; new code uses
+ * `TRACK_PIECE_KINDS`.
+ */
+export const TRACK_PIECE_TYPES: readonly LegacyTrackPieceType[] = [
   'station',
   'flat',
   'chain_lift',
@@ -947,6 +1034,20 @@ export const TRACK_PIECE_TYPES: readonly TrackPieceType[] = [
   'slope_down',
   'turn_left',
   'turn_right',
+];
+
+/** Canonical M5 order of track special piece types. */
+export const TRACK_SPECIAL_TYPES: readonly TrackSpecialType[] = [
+  'bank_left',
+  'bank_right',
+  'brakes',
+  'vertical_loop',
+];
+
+/** Canonical M5 order of all 11 track piece kinds (legacy 7, then specials 4). */
+export const TRACK_PIECE_KINDS: readonly TrackPieceKind[] = [
+  ...TRACK_PIECE_TYPES,
+  ...TRACK_SPECIAL_TYPES,
 ];
 
 /** Minimum vertical clearance above the highest terrain corner under a track tile (0.5 world units = 1 elevation level). */
@@ -973,7 +1074,7 @@ export const TRACK_GAUGE = 0.4;
  * other pieces are level. A closed circuit therefore requires equal numbers of
  * rising and falling pieces (sum of deltas around the loop = 0).
  */
-export const TRACK_HEIGHT_DELTA: Readonly<Record<TrackPieceType, number>> = {
+const TRACK_HEIGHT_DELTA_KINDS: Readonly<Record<TrackPieceKind, number>> = {
   station: 0,
   flat: 0,
   chain_lift: TRACK_SLOPE_RISE,
@@ -981,14 +1082,21 @@ export const TRACK_HEIGHT_DELTA: Readonly<Record<TrackPieceType, number>> = {
   slope_down: -TRACK_SLOPE_RISE,
   turn_left: 0,
   turn_right: 0,
+  bank_left: 0,
+  bank_right: 0,
+  brakes: 0,
+  vertical_loop: 0,
 };
+
+/** Exported legacy-compatible view of the exhaustive 11-kind height deltas. */
+export const TRACK_HEIGHT_DELTA: Readonly<Record<TrackPieceType, number>> = TRACK_HEIGHT_DELTA_KINDS;
 
 /**
  * Clockwise heading change in degrees from this piece's entry heading to its
  * exit heading. `turn_right` adds +90° (clockwise from above), `turn_left`
  * subtracts 90°, straight pieces add 0.
  */
-export const TRACK_EXIT_HEADING_DELTA: Readonly<Record<TrackPieceType, number>> = {
+const TRACK_EXIT_HEADING_DELTA_KINDS: Readonly<Record<TrackPieceKind, number>> = {
   station: 0,
   flat: 0,
   chain_lift: 0,
@@ -996,7 +1104,14 @@ export const TRACK_EXIT_HEADING_DELTA: Readonly<Record<TrackPieceType, number>> 
   slope_down: 0,
   turn_left: -90,
   turn_right: 90,
+  bank_left: 0,
+  bank_right: 0,
+  brakes: 0,
+  vertical_loop: 0,
 };
+
+/** Exported legacy-compatible view of the exhaustive 11-kind heading deltas. */
+export const TRACK_EXIT_HEADING_DELTA: Readonly<Record<TrackPieceType, number>> = TRACK_EXIT_HEADING_DELTA_KINDS;
 
 /**
  * One placed track piece occupying tile `(x, z)` and defining the path segment
@@ -1016,6 +1131,11 @@ export const TRACK_EXIT_HEADING_DELTA: Readonly<Record<TrackPieceType, number>> 
  *
  * The next node (if open) must sit at the exit-heading neighbour tile with
  * heading = exit heading and y = node.y + TRACK_HEIGHT_DELTA[node.type].
+ * M5 special pieces are straight in plan (exit heading = entry heading, exit
+ * tile = heading-neighbour tile, height delta 0):
+ *   - `bank_left` / `bank_right`: banked straight (see TrackSample.rollAngle);
+ *   - `brakes`: brake straight (physics target speed BRAKES_TARGET_SPEED);
+ *   - `vertical_loop`: vertical loop segment (see CoasterPath loop geometry).
  * Consumers MUST treat nodes as immutable read-only records.
  */
 export interface TrackNode {
@@ -1073,8 +1193,36 @@ export interface TrackSample {
   readonly lateralCurvature: number;
   /** Zero-based index of the owning TrackNode / piece segment. */
   readonly nodeIndex: number;
-  /** Piece type of the owning node. */
+  /** Piece type of the owning node (M5 specials included). */
   readonly pieceType: TrackPieceType;
+
+  // --- M5 frame fields -------------------------------------------------------
+  // Optional only so the M4 CoasterPath implementation keeps compiling before
+  // T5.1; from T5.1 onward CoasterPath ALWAYS populates all three. Consumers
+  // that omit them (M4 renderer) fall back to rollAngle = 0 and the M3 frame
+  // R = normalize(tangent × worldUp), U = R × tangent.
+
+  /**
+   * Rail roll angle in radians about the forward tangent (positive = bank to
+   * the RIGHT, i.e. right rail lower). 0 for every non-bank piece; for
+   * `bank_right`: `+TRACK_BANK_ANGLE * sin²(π u)`; for `bank_left`:
+   * `−TRACK_BANK_ANGLE * sin²(π u)`, where `u ∈ [0,1]` is the piece-local
+   * parameter (0 at node i centre, 1 at node i+1 centre).
+   */
+  readonly rollAngle?: number;
+  /**
+   * Final unit rail-right vector after bank/loop handling: rails run at
+   * `position ± right * (TRACK_GAUGE / 2)`, ties span along `right`, and a
+   * train car's local axes are (right, up, forward = tangent). For non-bank
+   * straight/turn pieces this is the rolled M3 base right
+   * `R0 = normalize(tangent × worldUp)`; for `vertical_loop` it is the
+   * constant loop-plane right `normalize(H × worldUp)` (H = loop entry heading)
+   * so the frame stays continuous through vertical tangents and is inverted at
+   * the loop top (up = right × tangent points world-down at the apex).
+   */
+  readonly right?: WorldPoint;
+  /** Final unit rail-up vector after bank/loop handling (`right × tangent`). */
+  readonly up?: WorldPoint;
 }
 
 /**
@@ -1103,6 +1251,77 @@ export interface TrackSample {
  * `curve.getPointAt(d / length)` (to floating-point rounding) when the
  * renderer configures the same points, curveType, tension and
  * `arcLengthDivisions`.
+ *
+ * -----------------------------------------------------------------------------
+ * M5 SPECIAL PIECES — TRAVERSAL GEOMETRY & PHYSICS/RENDER ALIGNMENT (locked)
+ * -----------------------------------------------------------------------------
+ * For any circuit containing NO special piece (`bank_left`, `bank_right`,
+ * `brakes`, `vertical_loop`), construction/sampling is bit-for-bit identical
+ * to the M3 rules above.
+ *
+ * For a circuit containing special pieces, keep the same node control points,
+ * same total divisions = 64 × n, same cumulative-table/`uToT`/`sampleAtDistance`
+ * mechanics, same `segmentLengths` / station ranges, and evaluate each piece
+ * segment i at local parameter `u = t*n − i ∈ [0,1]` (sample k = i*64 + j has
+ * `u = j/64`) as follows:
+ *
+ *  1. NON-LOOP PIECES (including `bank_left`, `bank_right`, `brakes`) use the
+ *     exact M3 uniform closed Catmull-Rom polynomial/derivatives for segment i
+ *     with the same control points, tangent, slopeAngle, verticalCurvature and
+ *     lateralCurvature. Bank pieces add only the roll frame below (roll does
+ *     NOT change the centreline or 1D longitudinal physics).
+ *
+ *  2. `vertical_loop` PIECE (node i type `vertical_loop`, entry tile centre
+ *     `P0 = (x + 0.5, y, z + 0.5)`, next node centre
+ *     `P1 = P0 + H` where `H` is the unit horizontal heading vector of node i,
+ *     `Y = (0,1,0)`, `r = VERTICAL_LOOP_RADIUS = 0.6`):
+ *
+ *       P(u) = P0 + H · (u + r · sin(2πu)) + Y · (r · (1 − cos(2πu)))
+ *
+ *     This is a real vertical loop: at u=0 it starts at P0 moving along +H; the
+ *     tangent rotates monotonically through +Y (u≈0.25), reverses horizontally
+ *     at the apex (u=0.5, height y + 2r = y + 1.2, tangent = −H), descends
+ *     through −Y (u≈0.75) and ends at P1 = P0 + H moving along +H (u=1).
+ *     The loop's horizontal excursion stays within [P0, P1] for r = 0.6.
+ *     Derivatives (used analytically, no finite differences):
+ *       P'(u)  = H · (1 + 2πr cos(2πu)) + Y · (2πr sin(2πu))
+ *       P''(u) = H · (−(2π)²r sin(2πu)) + Y · ((2π)²r cos(2πu))
+ *       speedParam = |P'|, T = P'/speedParam (unit tangent),
+ *       dT/ds = (P'' − T · (P''·T)) / speedParam².
+ *     Sample values for a loop segment:
+ *       • `tangent = T`; `slopeAngle = asin(clamp(T·Y, −1, 1))`;
+ *       • `lateralCurvature = 0`;
+ *       • `verticalCurvature` = signed planar curvature dθ/ds in the (H,Y)
+ *         plane = `(T·H)·(dT/ds·Y) − (T·Y)·(dT/ds·H)` (finite throughout,
+ *         including at vertical tangents; matches d(asin(T·Y))/ds on non-
+ *         vertical samples);
+ *       • `rollAngle = 0`;
+ *       • `right = normalize(H × Y)` (constant; equals the M3 right at entry);
+ *         `up = right × T` (so at the apex up = −Y, a real inverted loop;
+ *         car basis (right, up, forward) is continuous with no degeneracy).
+ *     The loop apex lies exactly at half the piece arc length, because
+ *     |P'(u)| = |P'(1−u)|: `apexDistance(i) = pieceStart(i) +
+ *     segmentLengths[i] / 2`, where `pieceStart(i) = Σ_{j<i} segmentLengths[j]`.
+ *
+ *  3. ROLL FRAME for `bank_left` / `bank_right` (and roll 0 otherwise):
+ *     base frame from the M3 tangent: `R0 = normalize(T × Y)`,
+ *     `U0 = R0 × T`; `φ = rollAngle` (positive = bank right):
+ *       right = R0·cosφ − U0·sinφ
+ *       up    = U0·cosφ + R0·sinφ
+ *     `bank_right`: φ(u) = +TRACK_BANK_ANGLE·sin²(πu);
+ *     `bank_left`:  φ(u) = −TRACK_BANK_ANGLE·sin²(πu);
+ *     all other pieces: φ = 0, right = R0, up = U0.
+ *
+ *  4. RENDER ALIGNMENT: for a circuit containing any special piece, Lane 2
+ *     MUST drive rails/cross-ties/train frames from the locked
+ *     `CoasterPath.sampleAtDistance` / `samples` positions + tangent + `right`
+ *     + `up` (rails at `position ± right·(TRACK_GAUGE/2)`, ties and car basis
+ *     from (right, up, tangent), train car orientation basis (R, U, −F)).
+ *     A single `THREE.CatmullRomCurve3` through the node centres is NOT a
+ *     valid centreline for a `vertical_loop`; for legacy-only circuits the M3
+ *     `CatmullRomCurve3` equivalence remains mandatory. Renderer support
+ *     columns still drop vertically along world −Y from the sample position to
+ *     the bilinear terrain height under (x, z).
  */
 export interface CoasterPath {
   /** Always true for a finished coaster circuit. */
@@ -1166,6 +1385,26 @@ export const TRAIN_CAR_SPACING = 0.5;
 
 /** Hard cap in simulated seconds for the deterministic rating calibration run. */
 export const RATINGS_SIM_MAX_SECONDS = 120;
+
+// --- M5 track-special geometry & physics constants (locked) -------------------
+
+/** Maximum roll angle of a bank piece at its midpoint, radians (30°). */
+export const TRACK_BANK_ANGLE = Math.PI / 6;
+
+/** Target speed held by a `brakes` piece in m/s (docs/TASKS_EXPANSION T5.1). */
+export const BRAKES_TARGET_SPEED = 3.0;
+
+/** Deceleration in m/s² applied by a `brakes` piece while speed > BRAKES_TARGET_SPEED. */
+export const BRAKES_DECEL = 6.0;
+
+/** Radius in world units of the vertical loop circle (loop segment height = 2r = 1.2). */
+export const VERTICAL_LOOP_RADIUS = 0.6;
+
+/** Apex height of a `vertical_loop` above its entry/exit node centreline (2 × radius). */
+export const VERTICAL_LOOP_APEX_HEIGHT = 2 * VERTICAL_LOOP_RADIUS;
+
+/** Minimum lead-car entry speed in m/s required to complete a `vertical_loop`. */
+export const VERTICAL_LOOP_MIN_ENTRY_SPEED = 11.0;
 
 // -----------------------------------------------------------------------------
 // Ratings, trains & coaster
@@ -1430,6 +1669,17 @@ export interface TrackPreview {
  *    all nodes and clears all their track occupancy.
  *  - Pure and headless: no economy/money changes in M3 (test runs and building
  *    are free; M4 adds ride operations), no randomness, no DOM/three.
+ *  - M5 special pieces (T5.1): `bank_left`, `bank_right`, `brakes` and
+ *    `vertical_loop` are accepted as valid straight pieces with exit heading =
+ *    entry heading, exit tile = heading-neighbour tile and height delta 0
+ *    (TRACK_HEIGHT_DELTA / TRACK_EXIT_HEADING_DELTA). They occupy their tile as
+ *    `'track'`, close circuits by the same exit-state rule, and introduce NO
+ *    new TrackPlacementError variants (a `vertical_loop` is never rejected for
+ *    speed at placement time; entry speed is a physics gate). The closed
+ *    `Coaster` retains the special nodes in travel order and its `path`
+ *    follows the locked M5 traversal geometry above. `TrackPreview.points`
+ *    remains the two node-centre schematic points; the renderer uses
+ *    CoasterPath for the actual loop/bank preview.
  *  - All returned nodes/previews are read-only snapshots; consumers must not
  *    mutate them or call the mutators except the Lane 3 app loop.
  */
@@ -1509,23 +1759,55 @@ export interface CoasterPhysicsOptions {
  *        - `station` on the departure pass (laps === 0): station launch drive
  *          holds `v ← max(v, STATION_LAUNCH_SPEED)` (no braking);
  *        - `chain_lift`: chain holds `v ← max(v, CHAIN_LIFT_MIN_SPEED)` (4.5 m/s);
- *        - `station` on the return pass (laps >= 1): brakes as in step 1.
+ *        - `brakes` (M5): if `v > BRAKES_TARGET_SPEED` (3.0 m/s), apply
+ *          `v ← max(BRAKES_TARGET_SPEED, v − BRAKES_DECEL * dt)` with
+ *          `BRAKES_DECEL = 6.0 m/s²`; a train already at or below 3.0 m/s is
+ *          NOT accelerated by brakes;
+ *        - `station` on the return pass (laps >= 1): brakes as in step 1;
+ *        - `bank_left` / `bank_right` (M5): no longitudinal override (the
+ *          centreline slopes/curvatures are the straight CR segment; roll is
+ *          render-frame only).
  *   4. Zero-speed outcomes:
  *        - `v <= 0` while over a station piece on the return pass → v = 0,
  *          state = 'completed' (station brakes to 0 m/s);
  *        - `v <= 0` anywhere else (outside station) → v = 0, state = 'stalled'
  *          (stall detection).
- *   5. Advance: s ← s + v * dt. Wrap modulo `path.length`; each wrap increments
- *      `laps`. On a return pass, if the lead car would cross the station
- *      range's `end` before reaching v = 0, the station end-stop clamps
- *      v = 0, s = stationEnd and state = 'completed'.
- *   6. Update stats from the new sample and speed:
+ *   5. `vertical_loop` entry gate (M5, deterministic):
+ *        - Detect entry when the lead car's sample is on a `vertical_loop`
+ *          piece and either it was not on that piece at the previous tick or
+ *          the advance in step 6 crosses into a loop piece. Record
+ *          `v_entry` = the speed carried into the loop (post-step-2/3 speed
+ *          for that tick).
+ *        - If `v_entry < VERTICAL_LOOP_MIN_ENTRY_SPEED` (11.0 m/s): the train
+ *          cannot complete the loop and is immediately stalled at the loop
+ *          apex: `s ← apex(i) = pieceStart(i) + segmentLengths[i] / 2`
+ *          (normalized modulo `length`), `v ← 0`, `acceleration ← 0`,
+ *          `state ← 'stalled'`, and step 6 advance is skipped. `laps` does not
+ *          increment; elapsedSeconds/stats update from this apex snapshot.
+ *        - If `v_entry >= 11.0`: the loop is traversed normally through its
+ *          locked curve. The loop apex height is 2r = 1.2 world units; the
+ *          gate is a hard `>= 11.0 m/s` rule (not an energy approximation).
+ *        - `calibrateRatings` uses the same stepper, so a sub-11 m/s loop
+ *          stalls at apex in the deterministic rating run as well. The
+ *          builder does NOT reject a loop at placement time (no new
+ *          TrackPlacementError variants; the speed gate is enforced on entry).
+ *   6. Advance: s ← s + v * dt. Wrap modulo `path.length`; each wrap increments
+ *      `laps`. If the advance crosses into a `vertical_loop` piece, apply the
+ *      step-5 entry gate with the speed used for this advance; below 11 m/s
+ *      clamp s to the loop apex and set stalled at the end of the tick. On a
+ *      return pass, if the lead car would cross the station range's `end`
+ *      before reaching v = 0, the station end-stop clamps v = 0, s =
+ *      stationEnd and state = 'completed'.
+ *   7. Update stats from the new sample and speed:
  *        - maxSpeed = max(maxSpeed, v);
  *        - maxDrop = max over the run of (highest Y visited so far − current Y);
  *        - airtime: when `GRAVITY * cos(slopeAngle) + v² * verticalCurvature < 0`
  *          add dt to airtimeSeconds (negative normal force over a crest);
  *        - maxLateralG = max(maxLateralG, v² * |lateralCurvature| / GRAVITY);
  *        - elapsedSeconds += dt; recompute carDistances.
+ *
+ * `CoasterTrain.acceleration` continues to report the step-1 net acceleration
+ * (before piece overrides), matching the M3 contract.
  *
  * The same fixed-step stepper is used to calibrate `Coaster.ratings` at closure
  * (a headless free test run until completed/stalled or RATINGS_SIM_MAX_SECONDS),
@@ -1578,8 +1860,15 @@ export interface CoasterView {
   getTrain(): CoasterTrain | null;
 }
 
-/** Coaster palette entries in dock order (station first; see TRACK_PIECE_TYPES). */
-export const COASTER_PIECE_TYPES: readonly TrackPieceType[] = TRACK_PIECE_TYPES;
+/**
+ * Legacy M3/M4 coaster palette entries in dock order (station first, 7 legacy
+ * pieces). Kept as the legacy collection so T4 `HudOverlay` compiles unchanged;
+ * M5 palette/UI (T5.3) migrates to `COASTER_PIECE_KINDS` (all 11).
+ */
+export const COASTER_PIECE_TYPES: readonly LegacyTrackPieceType[] = TRACK_PIECE_TYPES;
+
+/** M5 coaster palette entries in dock order (legacy 7 followed by specials 4). */
+export const COASTER_PIECE_KINDS: readonly TrackPieceKind[] = TRACK_PIECE_KINDS;
 
 /**
  * M3 coaster picker state, kept SEPARATE from the M2 `BuildToolMode` union so
@@ -2369,3 +2658,887 @@ export interface CoasterOperations extends RideInspectorView {
   /** Cold resets operations state, safely releasing ride-bound guests; map/economy untouched. */
   reset(): void;
 }
+
+// =============================================================================
+// Milestone 5 — Flat rides, scenery, benches & track specials (T5.0 contract)
+// =============================================================================
+//
+// This section is strictly additive and backward-compatible with M1–M4.
+// Concrete behaviour lands in T5.1 (`FlatRideManager.ts`, `WorldMap.ts`
+// extension, `GuestManager.ts`, `CoasterBuilder.ts`, `CoasterPhysics.ts`),
+// T5.2 (`FlatRideRenderer.ts`, `SceneryRenderer.ts`, `CoasterRenderer.ts`) and
+// T5.3 (`HudOverlay.ts`, `RideInspector.ts`, `main.ts`).
+//
+// -----------------------------------------------------------------------------
+// M5 OWNERSHIP, WIRING & FIXED-STEP ORDER (deterministic, no cyclic ownership)
+// -----------------------------------------------------------------------------
+// Construction (Lane 3 app loop):
+//
+//   const world     = new WorldMap();                    // ParkExpansionMap in T5.1
+//   const economy   = new EconomyManager();
+//   const guests    = new GuestManager(world, economy, { seed: 7 }); // FlatRideGuestManager in T5.1
+//   const builder   = new CoasterBuilder(world);
+//   const physics   = new CoasterPhysics();
+//   const operations = new CoasterOperations(world, economy, physics);
+//   operations.bindGuests(guests);                       // one-way: operations → guests
+//   const flatRides = new FlatRideManager(world, economy);
+//   flatRides.bindGuests(guests);                        // one-way: flatRides → guests
+//
+// Ownership:
+//   • WorldMap/ParkExpansionMap owns terrain, paths, stalls, track occupancy,
+//     coaster booths, scenery entities/occupancy, and flat-ride footprint
+//     reservations (`ParkExpansionMap.reserveTiles/releaseTiles`).
+//   • FlatRideManager owns flat-ride entities (placement layout, live queue,
+//     boarding/cycling state, prices, effective ratings) and flat-ride stats.
+//   • GuestManager owns guest records, movement, needs, PRNG and all guest
+//     state transitions; it holds NO reference to FlatRideManager or
+//     CoasterOperations. FlatRideManager/CoasterOperations issue commands
+//     through one-way references.
+//   • EconomyManager owns cash/ledger. Placement methods NEVER move money; the
+//     app loop checks `canAfford` and calls `spend(cost, 'build', label)` after
+//     a successful placement. Only FlatRideManager credits flat-ride fares
+//     (`earn(price, 'ride-ticket', FLAT_RIDE_TICKET_LABEL)`), once per boarded
+//     rider; only CoasterOperations credits coaster fares.
+//
+// Fixed simulation step while unpaused (dt = PHYSICS_DT = 0.016 s):
+//
+//   guests.tick(PHYSICS_DT);       // 1. move guests, needs, bench rest, bench selection
+//   flatRides.tick(PHYSICS_DT);    // 2. flat-ride cycles/queues/invites (claims affinity guests)
+//   operations.tick(PHYSICS_DT);   // 3. coaster queue/boarding/cycles/invites (remaining guests)
+//   physics.tick(PHYSICS_DT);      // 4. advance the dispatched coaster train
+//
+// M4 standalone app wiring (guests → operations → physics) remains valid when
+// no FlatRideManager is constructed. T5.3 main.ts inserts `flatRides.tick`
+// before `operations.tick` so the deterministic competition rule below holds.
+//
+// Deterministic guest competition with the coaster (no PRNG draws):
+//   • GuestManager (T5.1) assigns every guest `rideAffinity` from its id:
+//       id % 3 === 0 → 'coaster'; id % 3 === 1 → 'flat'; id % 3 === 2 → 'any'.
+//     This adds NO draw to the seeded PRNG stream, preserving M2–M4 sequences.
+//   • FlatRideManager invites only wandering guests with
+//     `rideAffinity !== 'coaster'`, `(ridesCompleted ?? 0) < 1`,
+//     `targetRideId === null`, `targetFlatRideId === null`, in creation order.
+//     A guest successfully sent enters `'to-ride'` targeting the flat ride, so
+//     CoasterOperations (later in the same tick) skips it.
+//   • CoasterOperations' existing invitation rule then invites remaining
+//     wandering guests (`targetRideId === null`, `ridesCompleted < 1`),
+//     including `'coaster'`/`'any'` guests and any flat-affinity guest left
+//     over because flat queues were full. Whichever manager claims a guest
+//     first owns that guest's `'to-ride'` visit; a guest completes at most one
+//     ride cycle per visit (`ridesCompleted` counts coaster + flat rides).
+//   • Flat rides iterate in ascending entity id; guests in creation order.
+//     Same map/economy/seed/options + ordered dt sequence → identical outcome.
+//
+// -----------------------------------------------------------------------------
+// M5 FLAT RIDE CONSTANTS (locked)
+// -----------------------------------------------------------------------------
+
+/** Flat-ride kinds buildable in Milestone 5. */
+export type FlatRideType = 'ferris_wheel' | 'swing_carousel' | 'drop_tower';
+
+/** Canonical HUD/test order of flat-ride kinds. */
+export const FLAT_RIDE_TYPES: readonly FlatRideType[] = [
+  'ferris_wheel',
+  'swing_carousel',
+  'drop_tower',
+];
+
+/** Every flat ride occupies a 2×2 structure footprint (4 tiles, anchor = NW tile). */
+export const FLAT_RIDE_FOOTPRINT_SIZE = 2;
+
+/**
+ * Whole-dollar build cost per flat ride. Placement methods never deduct cash;
+ * the app loop calls `economy.spend(FLAT_RIDE_BUILD_COSTS[type], 'build', ...)`
+ * only after a successful placement.
+ */
+export const FLAT_RIDE_BUILD_COSTS: Readonly<Record<FlatRideType, number>> = {
+  ferris_wheel: 1200,
+  swing_carousel: 900,
+  drop_tower: 1100,
+};
+
+/** Default whole-dollar ticket price per flat ride (editable via setTicketPrice). */
+export const FLAT_RIDE_DEFAULT_TICKET_PRICES: Readonly<Record<FlatRideType, number>> = {
+  ferris_wheel: 6,
+  swing_carousel: 5,
+  drop_tower: 6,
+};
+
+/** Minimum permitted ticket price in whole dollars. */
+export const FLAT_RIDE_TICKET_PRICE_MIN = 1;
+
+/** Maximum permitted ticket price in whole dollars. */
+export const FLAT_RIDE_TICKET_PRICE_MAX = 20;
+
+/** Maximum riders boarded per flat-ride cycle, keyed by type. */
+export const FLAT_RIDE_CAPACITIES: Readonly<Record<FlatRideType, number>> = {
+  ferris_wheel: 6,
+  swing_carousel: 8,
+  drop_tower: 4,
+};
+
+/** Hard FIFO queue capacity per flat ride, keyed by type. */
+export const FLAT_RIDE_QUEUE_CAPACITIES: Readonly<Record<FlatRideType, number>> = {
+  ferris_wheel: 10,
+  swing_carousel: 12,
+  drop_tower: 10,
+};
+
+/** Full ride-cycle duration in simulated seconds, keyed by type. */
+export const FLAT_RIDE_CYCLE_SECONDS: Readonly<Record<FlatRideType, number>> = {
+  ferris_wheel: 12,
+  swing_carousel: 8,
+  drop_tower: 10,
+};
+
+/** Seconds riders stage at the platform before boarding/starting the cycle (all types). */
+export const FLAT_RIDE_BOARDING_SECONDS = 1.0;
+
+/** Ledger label passed to `EconomyManager.earn(..., 'ride-ticket', label)` per flat-ride boarding. */
+export const FLAT_RIDE_TICKET_LABEL = 'Flat ride ticket';
+
+/** Flat-ride rider ratings in [0, 10] (same scale as CoasterRatings). */
+export interface FlatRideRatings {
+  readonly excitement: number;
+  readonly intensity: number;
+  readonly nausea: number;
+}
+
+/** Base (un-boosted) deterministic ratings per flat-ride kind. */
+export const FLAT_RIDE_BASE_RATINGS: Readonly<Record<FlatRideType, FlatRideRatings>> = {
+  ferris_wheel: { excitement: 4.5, intensity: 2.5, nausea: 1.5 },
+  swing_carousel: { excitement: 4.0, intensity: 3.0, nausea: 2.5 },
+  drop_tower: { excitement: 5.5, intensity: 5.0, nausea: 3.5 },
+};
+
+/** Flat-ride lifecycle phase. */
+export type FlatRidePhase = 'idle' | 'boarding' | 'cycling';
+
+/**
+ * One rotation's flat-ride layout offsets relative to the anchor tile
+ * `(x, z)` (the clicked tile). Offsets are added component-wise: tile
+ * `(x + dx, z + dz)`. All flat-ride types share this 2×2 layout:
+ *
+ *   rotation | footprint offsets           | entrance booth | exit booth | entrance access | exit access
+ *   ---------|-----------------------------|----------------|------------|-----------------|------------
+ *   0 (N)    | (0,0) (1,0) (0,1) (1,1)     | (0,0)          | (1,0)      | (0,-1)          | (1,-1)
+ *   90 (E)   | (0,0) (1,0) (0,1) (1,1)     | (1,0)          | (1,1)      | (2,0)           | (2,1)
+ *   180 (S)  | (0,0) (1,0) (0,1) (1,1)     | (1,1)          | (0,1)      | (1,2)           | (0,2)
+ *   270 (W)  | (0,0) (1,0) (0,1) (1,1)     | (0,1)          | (0,0)      | (-1,1)          | (-1,0)
+ *
+ * `footprint` is listed in row-major offset order: (0,0), (1,0), (0,1), (1,1).
+ * All four footprint tiles (including the two booth tiles) get occupancy
+ * `'flat-ride'`; the two access tiles are outside the footprint and must stay
+ * walkable path/entrance tiles. Both booths face `rotation` (access tile is
+ * one step in the rotation direction from the booth tile). Rotation 0 = north
+ * (−Z), 90 = east (+X), 180 = south (+Z), 270 = west (−X).
+ */
+export interface FlatRideLayoutOffsets {
+  readonly footprint: readonly GridPos[];
+  readonly entranceBooth: GridPos;
+  readonly exitBooth: GridPos;
+  readonly entranceAccess: GridPos;
+  readonly exitAccess: GridPos;
+}
+
+/** Locked per-rotation layout offsets for every flat ride type (shared 2×2). */
+export const FLAT_RIDE_LAYOUTS: Readonly<Record<BuildRotation, FlatRideLayoutOffsets>> = {
+  0: {
+    footprint: [
+      { x: 0, z: 0 },
+      { x: 1, z: 0 },
+      { x: 0, z: 1 },
+      { x: 1, z: 1 },
+    ],
+    entranceBooth: { x: 0, z: 0 },
+    exitBooth: { x: 1, z: 0 },
+    entranceAccess: { x: 0, z: -1 },
+    exitAccess: { x: 1, z: -1 },
+  },
+  90: {
+    footprint: [
+      { x: 0, z: 0 },
+      { x: 1, z: 0 },
+      { x: 0, z: 1 },
+      { x: 1, z: 1 },
+    ],
+    entranceBooth: { x: 1, z: 0 },
+    exitBooth: { x: 1, z: 1 },
+    entranceAccess: { x: 2, z: 0 },
+    exitAccess: { x: 2, z: 1 },
+  },
+  180: {
+    footprint: [
+      { x: 0, z: 0 },
+      { x: 1, z: 0 },
+      { x: 0, z: 1 },
+      { x: 1, z: 1 },
+    ],
+    entranceBooth: { x: 1, z: 1 },
+    exitBooth: { x: 0, z: 1 },
+    entranceAccess: { x: 1, z: 2 },
+    exitAccess: { x: 0, z: 2 },
+  },
+  270: {
+    footprint: [
+      { x: 0, z: 0 },
+      { x: 1, z: 0 },
+      { x: 0, z: 1 },
+      { x: 1, z: 1 },
+    ],
+    entranceBooth: { x: 0, z: 1 },
+    exitBooth: { x: 0, z: 0 },
+    entranceAccess: { x: -1, z: 1 },
+    exitAccess: { x: -1, z: 0 },
+  },
+};
+
+/**
+ * One placed flat ride, exposed as a LIVE read-only snapshot owned by
+ * `FlatRideManager`. Consumers must not mutate it or its arrays; fields reflect
+ * the state after the latest `tick()` / command.
+ *
+ * Placement rules: anchor `pos` is the 2×2 NW tile; all four `footprint` tiles
+ * must be in bounds, `occupancy === 'empty'` and dry (`surface !== 'water'`);
+ * `entranceAccess` and `exitAccess` must be in bounds, walkable
+ * (`'path'`/`'entrance'`) and connected to the park entrance through connected
+ * 4-neighbour walkable tiles. On placement all footprint tiles become
+ * `occupancy === 'flat-ride'` and are terrain/overwrite protected.
+ *
+ * `ratings` are base type ratings; `sceneryBoost` is computed from the map's
+ * scenery (see `SceneryView.getSceneryExcitementBoost(footprint)`);
+ * `effectiveRatings` copies base intensity/nausea and sets excitement to
+ * `round2(clamp(base.excitement + sceneryBoost, 0, 10))`. Post-ride needs use
+ * `effectiveRatings` at the moment the cycle completes.
+ */
+export interface FlatRideEntity {
+  /** 1-based creation id, monotonic per FlatRideManager instance (never reused). */
+  readonly id: number;
+  /** Ride kind. */
+  readonly type: FlatRideType;
+  /** Anchor tile (NW corner of the 2×2 footprint). */
+  readonly pos: GridPos;
+  /** Facing rotation (see FLAT_RIDE_LAYOUTS). */
+  readonly rotation: BuildRotation;
+  /** Four occupied footprint tiles row-major: (0,0),(1,0),(0,1),(1,1) offsets. */
+  readonly footprint: readonly GridPos[];
+  /** Entrance booth tile within `footprint` (kind 'entrance', rotation = ride rotation). */
+  readonly entrance: RideBooth;
+  /** Exit booth tile within `footprint` (kind 'exit', rotation = ride rotation). */
+  readonly exit: RideBooth;
+  /** Walkable tile outside the footprint adjacent to the entrance booth (queue entry). */
+  readonly entranceAccess: GridPos;
+  /** Walkable tile outside the footprint adjacent to the exit booth (post-ride landing). */
+  readonly exitAccess: GridPos;
+  /** Riders per cycle (`FLAT_RIDE_CAPACITIES[type]`). */
+  readonly capacity: number;
+  /** FIFO queue capacity (`FLAT_RIDE_QUEUE_CAPACITIES[type]`). */
+  readonly queueCapacity: number;
+  /** Full cycle duration in seconds (`FLAT_RIDE_CYCLE_SECONDS[type]`). */
+  readonly cycleSeconds: number;
+  /** Platform staging duration in seconds (`FLAT_RIDE_BOARDING_SECONDS`). */
+  readonly boardingSeconds: number;
+  /** Current whole-dollar ticket price in [FLAT_RIDE_TICKET_PRICE_MIN, FLAT_RIDE_TICKET_PRICE_MAX]. */
+  readonly ticketPrice: number;
+  /** Base ratings (un-boosted). */
+  readonly ratings: FlatRideRatings;
+  /** Current scenery excitement boost in [0, 1] (rounded to 2 decimals). */
+  readonly sceneryBoost: number;
+  /** Ratings after scenery boost (excitement boosted/clamped/rounded; intensity/nausea copied). */
+  readonly effectiveRatings: FlatRideRatings;
+  /** Current lifecycle phase. */
+  readonly phase: FlatRidePhase;
+  /** Remaining seconds in `'cycling'`; 0 when idle/boarding. */
+  readonly cycleTimer: number;
+  /** Remaining seconds in `'boarding'`; 0 otherwise. */
+  readonly boardingTimer: number;
+  /** Current FIFO queue guest ids, front at index 0 (read-only live view). */
+  readonly queue: readonly number[];
+  /** Current boarding batch id, or null when not boarding. */
+  readonly boardingBatchId: number | null;
+  /** Staged boarding guest ids in slot order (read-only live view). */
+  readonly boardingGuestIds: readonly number[];
+  /** Current riding batch id, or null when not cycling. */
+  readonly ridingBatchId: number | null;
+  /** Riding guest ids in slot order (read-only live view). */
+  readonly ridingGuestIds: readonly number[];
+}
+
+/** Aggregate flat-ride statistics (whole dollars for revenue). */
+export interface FlatRideStats {
+  /** Total guests successfully boarded (equals fares credited). */
+  readonly boardings: number;
+  /** Total completed flat-ride cycles. */
+  readonly completedCycles: number;
+  /** Total guests that completed a flat-ride cycle (post-ride needs applied). */
+  readonly ridersCompleted: number;
+  /** Total boarded guests released early by remove/reset without post-ride bonus. */
+  readonly abortedRiders: number;
+  /** Total whole-dollar ticket revenue credited. */
+  readonly revenue: number;
+  /** Riders on the most recently completed cycle (0 before any completion). */
+  readonly lastCycleRiders: number;
+  /** Nominal duration (`cycleSeconds`) of the most recently completed cycle (0 before any). */
+  readonly lastCycleDurationSeconds: number;
+}
+
+/**
+ * World-space facility positions for one flat ride, computed through
+ * `ParkExpansionMap.tileToWorld` (mean terrain elevation per tile).
+ * `center` is the component-wise arithmetic mean of the four `tileToWorld`
+ * positions of the footprint tiles (in footprint row-major order).
+ * Read-only input for Lane 2's `FlatRideRenderer` booths/animation origins.
+ */
+export interface FlatRideFacilityPosition {
+  readonly flatRideId: number;
+  readonly type: FlatRideType;
+  readonly center: WorldPoint;
+  readonly rotation: BuildRotation;
+  readonly entrance: WorldPoint;
+  readonly exit: WorldPoint;
+  readonly entranceAccess: WorldPoint;
+  readonly exitAccess: WorldPoint;
+}
+
+// -----------------------------------------------------------------------------
+// M5 SCENERY CONSTANTS, ENTITIES & STATS (locked)
+// -----------------------------------------------------------------------------
+
+/** Scenery kinds buildable in Milestone 5. */
+export type SceneryType = 'tree_pine' | 'tree_oak' | 'fountain' | 'bench' | 'lamp';
+
+/** Canonical HUD/test order of scenery kinds. */
+export const SCENERY_TYPES: readonly SceneryType[] = [
+  'tree_pine',
+  'tree_oak',
+  'fountain',
+  'bench',
+  'lamp',
+];
+
+/** Whole-dollar build cost per scenery item (charged by the app loop after placement). */
+export const SCENERY_BUILD_COSTS: Readonly<Record<SceneryType, number>> = {
+  tree_pine: 40,
+  tree_oak: 50,
+  fountain: 200,
+  bench: 75,
+  lamp: 80,
+};
+
+/** Excitement bonus contributed by ONE nearby scenery item (0.1 rating points). */
+export const SCENERY_EXCITEMENT_BONUS_PER_ITEM = 0.1;
+
+/** Maximum total scenery excitement bonus (1.0 = 10 nearby items). */
+export const SCENERY_EXCITEMENT_BONUS_MAX = 1.0;
+
+/**
+ * Scenery influence radius in tiles/world units (4.0). A scenery item counts
+ * for an anchor tile when the Euclidean distance between tile indices
+ * `Math.hypot(scenery.pos.x − tile.x, scenery.pos.z − tile.z) <= 4.0`.
+ * (Tile centres are offset by the same integer amount, so world-centre
+ * distance equals tile-index distance.)
+ */
+export const SCENERY_EXCITEMENT_RADIUS = 4;
+
+/**
+ * Scenery excitement boost for an arbitrary set of anchor tiles: each scenery
+ * entity is counted at most once if it lies within SCENERY_EXCITEMENT_RADIUS
+ * of ANY anchor tile; result is
+ * `min(1.0, round2(count * SCENERY_EXCITEMENT_BONUS_PER_ITEM))`.
+ * Flat rides pass their 4 footprint tiles; coasters may pass their node tiles.
+ */
+export const SCENERY_BOOST_FORMULA = 'min(1.0, round2(count * 0.1))' as const;
+
+/** Guest energy level below which wandering guests seek a reachable bench (0.4). */
+export const SCENERY_BENCH_ENERGY_THRESHOLD = 0.4;
+
+/** Seconds a guest rests on a bench before resuming wandering (3.0 s). */
+export const SCENERY_BENCH_REST_SECONDS = 3.0;
+
+/** Energy recovered per second while resting on a bench (0.1/s; clamped to [0,1]). */
+export const SCENERY_BENCH_ENERGY_RECOVERY_PER_SECOND = 0.1;
+
+/**
+ * One placed scenery item. Footprint is exactly one tile (`pos`) with
+ * `occupancy === 'scenery'`, non-walkable and protected from overwrite/terrain
+ * edits. Rotation uses `BuildRotation`; for `bench` it selects the front
+ * `serviceTile` exactly like a stall's `serviceTile`:
+ *   0° → (x, z−1); 90° → (x+1, z); 180° → (x, z+1); 270° → (x−1, z).
+ * For bench placement the service tile must be in bounds, walkable and
+ * connected to the entrance; for all other types rotation is purely visual
+ * and `serviceTile` is null. Consumers must treat entities read-only.
+ */
+export interface SceneryEntity {
+  /** 1-based creation id, monotonic per ParkExpansionMap instance (placement order). */
+  readonly id: number;
+  /** Scenery kind. */
+  readonly type: SceneryType;
+  /** Occupied 1×1 tile. */
+  readonly pos: GridPos;
+  /** Facing/visual rotation. */
+  readonly rotation: BuildRotation;
+  /** Walkable front tile for benches, otherwise null. */
+  readonly serviceTile: GridPos | null;
+  /** Excitement bonus contribution (SCENERY_EXCITEMENT_BONUS_PER_ITEM = 0.1). */
+  readonly excitementBonus: number;
+}
+
+/** Aggregate scenery counts exposed to Lane 2/3 (read-only snapshot). */
+export interface SceneryStats {
+  /** Total placed scenery items. */
+  readonly total: number;
+  /** Counts per scenery type (all five keys present, 0 when none). */
+  readonly counts: Readonly<Record<SceneryType, number>>;
+}
+
+// -----------------------------------------------------------------------------
+// M5 GUEST COMMANDS (implemented by GuestManager in T5.1)
+// -----------------------------------------------------------------------------
+
+/**
+ * Additive M5 guest-manager contract. `GuestManager` (T5.1) implements this
+ * extended interface; M2–M4 consumers only need `GuestManager`.
+ *
+ * M5 Guest fields (`targetFlatRideId`, `targetSceneryId`, `flatRidesCompleted`,
+ * `rideAffinity`) are always populated from T5.1 onward with defaults
+ * `null`, `null`, `0` and the deterministic id%3 affinity.
+ *
+ * Bench behaviour in `GuestManager.tick(dt)` (only when scenery exists):
+ *   • Needs drift continues in every state with the M2 rates.
+ *   • A wandering guest with `energy < SCENERY_BENCH_ENERGY_THRESHOLD`,
+ *     `targetSceneryId === null`, not in any ride state, and no active bench
+ *     cooldown picks a reachable bench (ascending scenery id among benches
+ *     with a route from the guest tile to `serviceTile`; first reachable id
+ *     wins on tie) and enters `'to-bench'` along the A* route.
+ *   • On arrival at `serviceTile` it enters `'using-bench'` for
+ *     `SCENERY_BENCH_REST_SECONDS`; each tick energy becomes
+ *     `clamp01(energy + SCENERY_BENCH_ENERGY_RECOVERY_PER_SECOND * dt)` in
+ *     addition to the normal drift. When the rest timer ends it returns to
+ *     `'wandering'`, clears `targetSceneryId`, and sets an internal bench
+ *     cooldown (8 s) before seeking another bench.
+ *   • If the target bench is cleared/unreachable the guest cancels to
+ *     `'wandering'` (targetSceneryId null) without teleporting. Standalone
+ *     maps with no scenery expose identical M2–M4 behaviour.
+ *
+ * Flat-ride states reuse the existing `'to-ride'`, `'in-queue'`, `'boarding'`
+ * and `'riding'` states with `targetFlatRideId` set and `targetRideId === null`;
+ * guest movement/queue/ride fields (`queuePosition`, `boardingBatchId`,
+ * `boardingSlot`) apply to whichever ride kind is targeted. Flat-ride commands
+ * below NEVER accept/modify coaster-bound guests (`targetRideId !== null`), and
+ * M4 `RideGuestManager` commands ONLY accept coaster-bound guests.
+ * `ridesCompleted` counts completed coaster AND flat-ride cycles;
+ * `flatRidesCompleted` counts flat-ride cycles only.
+ */
+export interface FlatRideGuestManager extends RideGuestManager {
+  /**
+   * Commands a guest in `'entering'` or `'wandering'` with
+   * `targetRideId === null` and `targetFlatRideId === null` to walk to
+   * `entranceAccess` for `flatRideId`. On success: clears `targetStallId` and
+   * `targetSceneryId`, sets `state = 'to-ride'`, `targetFlatRideId = flatRideId`,
+   * assigns a deterministic A* route over connected walkable tiles (route
+   * failure or guest already on `entranceAccess` as in sendGuestToRide; true
+   * iff entered `'to-ride'`). Returns false with no mutation otherwise.
+   */
+  sendGuestToFlatRide(guestId: number, flatRideId: number, entranceAccess: GridPos): boolean;
+
+  /**
+   * Enqueues an arrived `'to-ride'` guest targeting `flatRideId` at
+   * `queuePosition`: requires route finished at the access tile. On success:
+   * `state = 'in-queue'`, `queuePosition = queuePosition`,
+   * `targetFlatRideId = flatRideId`, position/tile fixed at access centre.
+   */
+  enqueueFlatRideGuest(guestId: number, flatRideId: number, queuePosition: number): boolean;
+
+  /**
+   * Moves an `'in-queue'` guest targeting `flatRideId` into the boarding batch:
+   * on success `state = 'boarding'`, `queuePosition = null`,
+   * `boardingBatchId = batchId`, `boardingSlot = slot`, position stays at
+   * access centre.
+   */
+  startBoardingFlatRideGuest(
+    guestId: number,
+    flatRideId: number,
+    batchId: number,
+    slot: number,
+  ): boolean;
+
+  /**
+   * Boards a staging `'boarding'` guest targeting `flatRideId` when its batch
+   * dispatches: requires matching `boardingBatchId === batchId`. On success
+   * `state = 'riding'`, keeps batch id/slot, position stays at access centre.
+   * Fare crediting is done by FlatRideManager exactly once per success.
+   */
+  boardFlatRideGuest(guestId: number, flatRideId: number, batchId: number): boolean;
+
+  /**
+   * Completes a flat-ride cycle for a `'riding'` guest targeting `flatRideId`
+   * and releases it at `exitAccess` with the locked post-ride needs formula
+   * (identical constants to coasters, using the supplied effective ratings):
+   *   happiness ← clamp01(happiness + RIDE_HAPPINESS_BASE
+   *                        + RIDE_HAPPINESS_PER_EXCITEMENT * ratings.excitement / 10)
+   *   nausea    ← clamp01(nausea + RIDE_NAUSEA_PER_RATING * ratings.nausea / 10)
+   *   hunger    ← clamp01(hunger + RIDE_HUNGER_DELTA)
+   *   thirst    ← clamp01(thirst + RIDE_THIRST_DELTA)
+   *   energy    ← clamp01(energy − RIDE_ENERGY_COST)
+   * Increments `ridesCompleted` and `flatRidesCompleted` by 1; sets
+   * `state = 'wandering'`, clears all ride fields (`targetRideId`,
+   * `targetFlatRideId`, `queuePosition`, `boardingBatchId`, `boardingSlot`)
+   * and `targetStallId`/`targetSceneryId`, tile/position at `exitAccess`
+   * centre, empty path. Returns true iff transitioned; false when wrong
+   * state/ride or `exitAccess` not walkable (guest unchanged).
+   */
+  completeFlatRideGuest(
+    guestId: number,
+    flatRideId: number,
+    exitAccess: GridPos,
+    ratings: FlatRideRatings,
+  ): boolean;
+
+  /**
+   * Safely releases ANY flat-ride-bound guest (`targetFlatRideId === rideId`
+   * in `'to-ride'`, `'in-queue'`, `'boarding'` or `'riding'`) back to
+   * `'wandering'` with no post-ride bonus. Landing tile = `landingTile` if in
+   * bounds and walkable, else guest's current tile if walkable, else park
+   * entrance tile. Clears all ride fields and targetStallId/targetSceneryId,
+   * empty path, tile/position at landing tile centre; needs and
+   * ridesCompleted/flatRidesCompleted unchanged; guest stays active. Returns
+   * true iff released; false (no mutation) for unknown guest, non-flat-bound
+   * guest, or different flatRideId.
+   */
+  releaseFlatRideGuest(guestId: number, flatRideId: number, landingTile: GridPos): boolean;
+}
+
+// -----------------------------------------------------------------------------
+// M5 READ-ONLY VIEWS, MAP EXTENSION & MANAGER CONTRACTS
+// -----------------------------------------------------------------------------
+
+/**
+ * Read-only scenery view (implemented by `ParkExpansionMap`/WorldMap in T5.1)
+ * consumed by Lane 2's `SceneryRenderer`, Lane 3's build tools and
+ * FlatRideManager's boost computation. No mutators.
+ */
+export interface SceneryView {
+  /** All placed scenery in creation order (ascending id), live read-only view. */
+  getScenery(): readonly SceneryEntity[];
+  /** Scenery occupying tile (x, z), or null. */
+  getSceneryAt(x: number, z: number): SceneryEntity | null;
+  /** Scenery with the given id, or null. */
+  getSceneryById(id: number): SceneryEntity | null;
+  /** Aggregate counts snapshot. */
+  getSceneryStats(): SceneryStats;
+  /**
+   * Exact scenery excitement boost for a set of anchor tile coordinates (see
+   * SCENERY_BOOST_FORMULA): unique scenery ids within SCENERY_EXCITEMENT_RADIUS
+   * of any anchor tile, * 0.1, capped at 1.0, rounded to 2 decimals.
+   */
+  getSceneryExcitementBoost(tiles: readonly GridPos[]): number;
+}
+
+/** Reservation owner dimension for M5 placed objects. */
+export type ReservationKind = 'flat-ride' | 'scenery';
+
+/** Current reservation of one tile (read-only record). */
+export interface TileReservation {
+  readonly kind: ReservationKind;
+  readonly ownerId: number;
+  readonly pos: GridPos;
+}
+
+/**
+ * M5 extension of `RideMap`, implemented by `WorldMap` in T5.1.
+ *
+ * Tile reservation rules (generic footprint support used by FlatRideManager):
+ *  - `canReserveTiles(tiles)` is true iff every entry is an integer in-bounds
+ *    tile, there are no duplicate coordinates, and every tile currently has
+ *    `occupancy === 'empty'` and dry surface (`surface !== 'water'`).
+ *  - `reserveTiles(kind, ownerId, tiles)` atomically marks every tile
+ *    `occupancy = kind` (`'flat-ride'` or `'scenery'`), records the
+ *    `(kind, ownerId)` owner on each tile, bumps `revision` by exactly 1 and
+ *    returns true; otherwise no mutation/revision bump and false.
+ *  - `releaseTiles(kind, ownerId)` resets every tile currently owned by that
+ *    pair to `occupancy = 'empty'`, clears ownership, bumps `revision` by 1
+ *    and returns true iff at least one tile was released; else false/no bump.
+ *  - `getReservedTiles(kind, ownerId)` returns owned tiles in reservation
+ *    order (read-only snapshot); `getReservationAt(x, z)` returns the current
+ *    owner record or null.
+ *  - All new occupancies are non-walkable and protected from overwrite and
+ *    terrain edits by the existing occupied-tile rule; paths/stalls/track/
+ *    booths cannot be placed on them and vice versa.
+ *
+ * Scenery placement (map-owned, like stalls):
+ *  - `canPlaceScenery(x, z, type, rotation)` is true iff (x,z) is an integer
+ *    in-bounds empty dry tile and, when `type === 'bench'`, the front service
+ *    tile (see SceneryEntity rotation rule) is in bounds, walkable
+ *    ('path'/'entrance') and connected to the park entrance through connected
+ *    4-neighbour walkable tiles. Other scenery types need no access tile.
+ *  - `placeScenery` on a placeable request sets occupancy `'scenery'`, records
+ *    the reservation (kind `'scenery'`, ownerId = new entity id), registers an
+ *    immutable `SceneryEntity` (ascending 1-based id, copy of pos/serviceTile,
+ *    rotation, excitementBonus = 0.1), bumps `revision` by exactly 1 and
+ *    returns it. On failure returns null with no mutation/revision bump.
+ *  - `clearScenery(id)` removes the entity, resets its tile to `'empty'`,
+ *    bumps `revision` by 1 and returns true; unknown id returns false with no
+ *    mutation. Map revision bumps exactly once per successful
+ *    reserve/release/scenery place/clear.
+ *  - WorldMap/ParkExpansionMap NEVER moves money; the app loop checks
+ *    `canAfford(SCENERY_BUILD_COSTS[type])` and spends after success.
+ */
+export interface ParkExpansionMap extends RideMap, SceneryView {
+  /** True iff every tile is a unique integer in-bounds empty dry tile. */
+  canReserveTiles(tiles: readonly GridPos[]): boolean;
+  /** Atomically reserves tiles for (kind, ownerId); bumps revision once. */
+  reserveTiles(kind: ReservationKind, ownerId: number, tiles: readonly GridPos[]): boolean;
+  /** Releases every tile owned by (kind, ownerId); bumps revision once iff any released. */
+  releaseTiles(kind: ReservationKind, ownerId: number): boolean;
+  /** Owned tiles for (kind, ownerId) in reservation order (read-only). */
+  getReservedTiles(kind: ReservationKind, ownerId: number): readonly GridPos[];
+  /** Current reservation of tile (x, z), or null. */
+  getReservationAt(x: number, z: number): TileReservation | null;
+
+  /** True iff a scenery item can be placed at (x, z) facing `rotation`. */
+  canPlaceScenery(x: number, z: number, type: SceneryType, rotation: BuildRotation): boolean;
+  /** Places scenery, bumps revision once; returns entity or null with no mutation. */
+  placeScenery(
+    x: number,
+    z: number,
+    type: SceneryType,
+    rotation: BuildRotation,
+  ): SceneryEntity | null;
+  /** Removes scenery by id and frees its tile (bumps revision once iff removed). */
+  clearScenery(id: number): boolean;
+}
+
+/**
+ * Read-only flat-ride view for Lane 2's `FlatRideRenderer` and Lane 3's
+ * `RideInspector` / HUD. Exposes no mutators.
+ */
+export interface FlatRideView {
+  /** Aggregate flat-ride stats (live snapshot). */
+  readonly stats: FlatRideStats;
+  /** Flat ride with id, or null. */
+  getFlatRide(id: number): FlatRideEntity | null;
+  /** Flat ride whose footprint contains tile (x, z), or null. */
+  getFlatRideAt(x: number, z: number): FlatRideEntity | null;
+  /** All flat rides in creation order (ascending id), live read-only view. */
+  getFlatRides(): readonly FlatRideEntity[];
+  /** World-space facility positions in creation order (read-only). */
+  getFlatRideFacilities(): readonly FlatRideFacilityPosition[];
+}
+
+/** Alias emphasizing `FlatRideView` is the read-only inspector input. */
+export type FlatRideInspectorView = FlatRideView;
+
+/**
+ * Flat-ride manager contract. Concrete class (T5.1):
+ *
+ *   // src/core/rides/FlatRideManager.ts
+ *   import type {
+ *     FlatRideManager as FlatRideManagerContract,
+ *   } from '../types.ts';
+ *   export class FlatRideManager implements FlatRideManagerContract {
+ *     constructor(map: ParkExpansionMap, economy: EconomyManagerContract) { ... }
+ *   }
+ *
+ * Construction: `new FlatRideManager(world, economy)` then
+ * `flatRides.bindGuests(guests)` (one-way; accepted only while no flat ride
+ * has queued/boarding/riding/`'to-ride'` guests; returns false no mutation
+ * otherwise). GuestManager never references FlatRideManager.
+ *
+ * Placement (`canPlaceFlatRide` / `placeFlatRide`):
+ *   - Validates x/z integers in bounds, type in FLAT_RIDE_TYPES, rotation in
+ *     BUILD_ROTATIONS, all 4 footprint tiles empty+in-bounds+dry (via
+ *     FLAT_RIDE_LAYOUTS[rotation]), and both access tiles in bounds, walkable
+ *     and connected to the park entrance through connected 4-neighbour
+ *     walkable tiles.
+ *   - On success: id = next 1-based monotonic manager id; reserves the 4
+ *     footprint tiles via `map.reserveTiles('flat-ride', id, footprint)`
+ *     (occupancy `'flat-ride'`, revision +1); creates the live entity with
+ *     default price/capacities/ratings and `phase='idle'`, `cycleTimer=0`,
+ *     `boardingTimer=0`, empty queue/batches; computes `sceneryBoost` from
+ *     `map.getSceneryExcitementBoost(footprint)`; returns it. Placement NEVER
+ *     moves money. Failure returns null with no mutation/revision bump.
+ *   - `setTicketPrice(id, price)`: requires existing ride and integer price in
+ *     [FLAT_RIDE_TICKET_PRICE_MIN, FLAT_RIDE_TICKET_PRICE_MAX]; updates
+ *     `ticketPrice` for subsequent boardings and returns true, else false/no
+ *     mutation. (Fare is read when a boarding batch dispatches.)
+ *   - `removeFlatRide(id)`: if exists, releases every flat-ride-bound guest
+ *     for this ride via `releaseFlatRideGuest` (`'to-ride'` → current walkable
+ *     tile else entranceAccess if walkable else current/entrance;
+ *     `'in-queue'`/`'boarding'` → entranceAccess; `'riding'` → exitAccess,
+ *     `stats.abortedRiders += count`, no post-ride bonus/refund), clears live
+ *     batches, calls `map.releaseTiles('flat-ride', id)` (revision +1), removes
+ *     entity from the list, preserves cumulative stats and never reuses id;
+ *     returns true iff removed.
+ *
+ * Exact `tick(dt)` order (non-finite/non-positive dt ignored completely):
+ *   For each flat ride in ascending id order:
+ *     1. Advance current phase:
+ *        • `'boarding'`: decrement `boardingTimer` by dt. When <= 0, for each
+ *          staging guest in slot order call
+ *          `boardFlatRideGuest(g.id, ride.id, batchId)`; every true result
+ *          credits exactly ONE fare
+ *          `economy.earn(ticketPrice, 'ride-ticket', FLAT_RIDE_TICKET_LABEL)`,
+ *          increments `stats.boardings`/`stats.revenue`, and enters the riding
+ *          group. A rejected staging guest is released at `exitAccess` via
+ *          `releaseFlatRideGuest` without a fare and increments
+ *          `stats.abortedRiders`. Then phase='cycling',
+ *          `cycleTimer=cycleSeconds`, `boardingTimer=0`, clear staging/batch id
+ *          (`ridingBatchId = batchId`, `ridingGuestIds` in slot order).
+ *        • `'cycling'`: decrement `cycleTimer` by dt. When <= 0, for each riding
+ *          guest in slot order call
+ *          `completeFlatRideGuest(g.id, ride.id, ride.exitAccess,
+ *          ride.effectiveRatings)`; increment `stats.completedCycles`,
+ *          `stats.ridersCompleted` by successes, set `stats.lastCycleRiders`
+ *          and `stats.lastCycleDurationSeconds = ride.cycleSeconds`; clear
+ *          riding/batch id; phase='idle'; `cycleTimer=0`.
+ *     2. Enqueue arrived guests: scan `guests.getGuests()` in creation order;
+ *        for each `'to-ride'` guest with `targetFlatRideId === ride.id`,
+ *        `targetRideId === null`, and route finished at `entranceAccess`, while
+ *        `queue.length < queueCapacity`, call
+ *        `enqueueFlatRideGuest(id, ride.id, queue.length)` and push the id to
+ *        the queue tail.
+ *     3. If phase === `'idle'` and queue non-empty: take up to
+ *        `min(capacity, queue.length)` guests from the queue FRONT in FIFO
+ *        order; increment the ride's 1-based monotonic batch id; for each in
+ *        order call `startBoardingFlatRideGuest(id, ride.id, batchId, slot)`
+ *        (slot 0..n-1); set `boardingTimer = boardingSeconds`, phase =
+ *        `'boarding'`, `boardingBatchId = batchId`. Guests rejected by the
+ *        command are released at `exitAccess` without a fare and removed from
+ *        the queue.
+ *     4. Invite: pending = count of `'to-ride'` guests targeting `ride.id` +
+ *        `queue.length`. While pending < `queueCapacity`, scan guests in
+ *        creation order for eligible wandering guests (`state==='wandering'`,
+ *        `targetRideId===null`, `targetFlatRideId===null`, `targetStallId===null`,
+ *        `(ridesCompleted ?? 0) < RIDE_MAX_RIDES_PER_GUEST`, `rideAffinity !==
+ *        'coaster'`), call
+ *        `sendGuestToFlatRide(id, ride.id, ride.entranceAccess)`; on true
+ *        pending += 1. (No PRNG.)
+ *   After the loop, refresh every ride's `sceneryBoost`/`effectiveRatings`.
+ *   Flat rides never dispatch/board if no guests manager is bound (queues
+ *   remain empty; invitation/enqueue/board steps are no-ops).
+ *
+ * `reset()`: safely releases all flat-ride-bound guests for all rides (same
+ * landing rules), clears all queues/batches/entities, calls
+ * `map.releaseTiles('flat-ride', id)` for every ride (revision bumps), resets
+ * `stats` to zeros, next entity id = 1 and per-ride batch ids = 1. Leaves
+ * terrain/paths/stalls/track/booths/scenery and economy untouched.
+ *
+ * Determinism: pure fixed-tick state machine, no PRNG/clock/randomness;
+ * stable iteration order (ascending flat-ride id, guest creation order, FIFO
+ * queue order, slot order). Same initial map/economy/guests/options + ordered
+ * dt sequence → identical entities, guests, needs and ledger transactions.
+ */
+export interface FlatRideManager extends FlatRideView {
+  /** One-way binds/unbinds guests; accepted only while no flat ride has active guests. */
+  bindGuests(guests: FlatRideGuestManager | null): boolean;
+  /** True iff placeFlatRide(x,z,type,rotation) would succeed (pure, no mutation). */
+  canPlaceFlatRide(
+    x: number,
+    z: number,
+    type: FlatRideType,
+    rotation: BuildRotation,
+  ): boolean;
+  /** Places a flat ride (does NOT move money); returns entity or null with no mutation. */
+  placeFlatRide(
+    x: number,
+    z: number,
+    type: FlatRideType,
+    rotation: BuildRotation,
+  ): FlatRideEntity | null;
+  /** Safely removes a flat ride and frees its footprint; returns true iff removed. */
+  removeFlatRide(id: number): boolean;
+  /** Updates whole-dollar ticket price for subsequent boardings. */
+  setTicketPrice(id: number, price: number): boolean;
+  /** Advances flat-ride queues/boarding/cycles by dt (exact order above). */
+  tick(dt: number): void;
+  /** Cold resets flat-ride state, releasing guests/footprint reservations; map/economy untouched. */
+  reset(): void;
+}
+
+// -----------------------------------------------------------------------------
+// M5 HUD / build integration (additive; keeps M2–M4 HUD tables compiling)
+// -----------------------------------------------------------------------------
+
+/**
+ * Expanded M5 build-tool union: the M2 `BuildToolMode` plus all flat-ride and
+ * scenery types. Kept SEPARATE from `BuildToolMode` so existing M2/M4
+ * exhaustive `Record<BuildToolMode, ...>` tables compile unchanged; T5.3's
+ * HUD migrates to this union additively and adds Flat Rides / Scenery
+ * categories to the dock.
+ */
+export type ExpansionBuildToolMode = BuildToolMode | FlatRideType | SceneryType;
+
+/** Ordered dock tools for M5 (M2 tools then flat-ride kinds then scenery kinds). */
+export const EXPANSION_BUILD_TOOL_MODES: readonly ExpansionBuildToolMode[] = [
+  ...BUILD_TOOL_MODES,
+  ...FLAT_RIDE_TYPES,
+  ...SCENERY_TYPES,
+];
+
+/** Build cost per expanded tool (T5.3 UI single source of truth). */
+export const EXPANSION_BUILD_TOOL_COSTS: Readonly<Record<ExpansionBuildToolMode, number>> = {
+  ...BUILD_TOOL_COSTS,
+  ferris_wheel: FLAT_RIDE_BUILD_COSTS.ferris_wheel,
+  swing_carousel: FLAT_RIDE_BUILD_COSTS.swing_carousel,
+  drop_tower: FLAT_RIDE_BUILD_COSTS.drop_tower,
+  tree_pine: SCENERY_BUILD_COSTS.tree_pine,
+  tree_oak: SCENERY_BUILD_COSTS.tree_oak,
+  fountain: SCENERY_BUILD_COSTS.fountain,
+  bench: SCENERY_BUILD_COSTS.bench,
+  lamp: SCENERY_BUILD_COSTS.lamp,
+};
+
+/**
+ * M5 HUD aggregate state: the M3/M4 `CoasterParkState` plus flat-ride/scenery
+ * counts and flat-ride stats. Additive so M4 HUD compile/main keep working
+ * until T5.3 opts in.
+ */
+export interface ExpansionParkState extends CoasterParkState {
+  /** Number of placed flat rides. */
+  readonly flatRideCount: number;
+  /** Number of placed scenery items. */
+  readonly sceneryCount: number;
+  /** Cumulative flat-ride stats snapshot. */
+  readonly flatRideStats: FlatRideStats;
+}
+
+// -----------------------------------------------------------------------------
+// M5 usable layouts (examples; base level-3 terrain, PARK_ENTRANCE at (16,0))
+// -----------------------------------------------------------------------------
+//
+// Connected path column: place paths at (16, z) for z = 1..12 (all connected
+// to the entrance at (16,0)). On the default dry level-3 map:
+//
+//   // Flat rides all face east (rotation 90) toward the x = 16 path column:
+//   //   footprint x = anchor.x..anchor.x+1, z = anchor.z..anchor.z+1
+//   //   access tiles = (16, anchor.z) and (16, anchor.z+1) — both path tiles.
+//   flatRides.placeFlatRide(14, 2, 'ferris_wheel', 90);   // footprint (14,2)-(15,3)
+//   flatRides.placeFlatRide(14, 6, 'swing_carousel', 90); // footprint (14,6)-(15,7)
+//   flatRides.placeFlatRide(14, 10, 'drop_tower', 90);    // footprint (14,10)-(15,11)
+//
+//   // Scenery on empty tiles beside the path (r=90 booths are on the east edge;
+//   // scenery sits on the west/east flanks without touching footprints/access):
+//   world.placeScenery(17, 3, 'bench', 270);  // serviceTile (16,3) path ✓
+//   world.placeScenery(17, 4, 'tree_pine', 0);
+//   world.placeScenery(17, 5, 'lamp', 0);
+//   world.placeScenery(18, 7, 'tree_oak', 0);
+//   world.placeScenery(18, 8, 'fountain', 0);
+//
+//   // Example build charges (app loop, after successful placements):
+//   //   economy.spend(FLAT_RIDE_BUILD_COSTS['drop_tower'], 'build', 'Drop tower');
+//   //   economy.spend(SCENERY_BUILD_COSTS.bench, 'build', 'Bench');
+//   //   flatRides.setTicketPrice(rideId, 7);
+//
+// The M4 coaster ring at (10..12, 10..11) occupies nearby tiles; place flat
+// rides in non-overlapping rows (e.g. z=2..8) when combining with that ring.
+// All placement checks use exact occupancy/connectivity; any overlap with
+// occupied tiles or non-walkable access tiles returns null/false with no
+// mutation.
+//
+// For a `vertical_loop` to pass its 11.0 m/s entry gate, enter it after a
+// descent of at least `(11.0² − 4.5²) / (2·9.81) ≈ 5.13` world units from a
+// chain-lift exit at 4.5 m/s (a train slower than 11.0 m/s on entry stalls at
+// the loop apex by contract). `bank_left`/`bank_right`/`brakes` are straight
+// pieces with heading/height delta 0 and can be substituted directly for a
+// `flat` piece in any valid ring (e.g. replace the `flat` at (11,11) heading
+// 270 in the locked M4 6-piece ring with `brakes` to test 3.0 m/s braking).

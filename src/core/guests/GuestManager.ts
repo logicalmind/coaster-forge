@@ -21,6 +21,7 @@
  */
 import {
   ELEVATION_UNIT,
+  FLAT_RIDE_CAPACITIES,
   GUEST_DEFAULT_SEED,
   GUEST_MAX_COUNT,
   RIDE_BOARDING_CAPACITY,
@@ -30,16 +31,23 @@ import {
   RIDE_HUNGER_DELTA,
   RIDE_NAUSEA_PER_RATING,
   RIDE_THIRST_DELTA,
+  SCENERY_BENCH_ENERGY_RECOVERY_PER_SECOND,
+  SCENERY_BENCH_ENERGY_THRESHOLD,
+  SCENERY_BENCH_REST_SECONDS,
   TILE_SIZE,
   type BuildRotation,
   type CoasterRatings,
   type EconomyManager as EconomyManagerContract,
+  type FlatRideGuestManager as FlatRideGuestManagerContract,
+  type FlatRideRatings,
   type GridPos,
   type Guest,
   type GuestManagerOptions,
   type GuestState,
   type ParkMap,
-  type RideGuestManager as RideGuestManagerContract,
+  type RideAffinity,
+  type SceneryEntity,
+  type SceneryView,
   type StallEntity,
   type StallType,
 } from '../types.ts';
@@ -98,6 +106,12 @@ const HAPPINESS_DECAY_RATE = 0.004;
 
 const EPSILON = 1e-12;
 
+/** Internal bench cooldown after finishing a rest (seconds). */
+const BENCH_COOLDOWN_SECONDS = 8;
+
+/** Largest boarding slot index accepted for any flat ride (max capacity 8). */
+const MAX_FLAT_RIDE_SLOTS = Math.max(...Object.values(FLAT_RIDE_CAPACITIES));
+
 // -----------------------------------------------------------------------------
 // Internal mutable guest record (exposed through read-only `Guest` fields)
 // -----------------------------------------------------------------------------
@@ -119,10 +133,14 @@ interface InternalGuest {
   needs: MutableNeeds;
   targetStallId: number | null;
   targetRideId: number | null;
+  targetFlatRideId: number | null;
+  targetSceneryId: number | null;
   queuePosition: number | null;
   boardingBatchId: number | null;
   boardingSlot: number | null;
   ridesCompleted: number;
+  flatRidesCompleted: number;
+  rideAffinity: RideAffinity;
 
   /** Remaining path steps (excludes the current tile). */
   path: GridPos[];
@@ -132,6 +150,8 @@ interface InternalGuest {
 
   serviceTimer: number;
   stallCooldown: number;
+  benchRestTimer: number;
+  benchCooldown: number;
   elapsedInPark: number;
   maxVisitSeconds: number;
 }
@@ -149,6 +169,8 @@ const INTERNAL_GUEST_FIELDS = [
   'moveProgress',
   'serviceTimer',
   'stallCooldown',
+  'benchRestTimer',
+  'benchCooldown',
   'elapsedInPark',
   'maxVisitSeconds',
 ] as const;
@@ -188,6 +210,26 @@ function hasFiniteRatings(value: unknown): value is CoasterRatings {
   );
 }
 
+/** True when a ratings-like argument carries finite excitement/nausea values. */
+function hasFiniteRatingPair(value: unknown): value is { excitement: number; nausea: number } {
+  if (value === null || typeof value !== 'object') return false;
+  const ratings = value as { excitement?: unknown; nausea?: unknown };
+  return (
+    typeof ratings.excitement === 'number' &&
+    Number.isFinite(ratings.excitement) &&
+    typeof ratings.nausea === 'number' &&
+    Number.isFinite(ratings.nausea)
+  );
+}
+
+/** Deterministic M5 ride affinity from guest id, consuming no PRNG draws. */
+function affinityForId(id: number): RideAffinity {
+  const mod = id % 3;
+  if (mod === 0) return 'coaster';
+  if (mod === 1) return 'flat';
+  return 'any';
+}
+
 /** Clamps a need value to the contractual [0, 1] range. */
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -217,9 +259,11 @@ function headingBetween(from: GridPos, to: GridPos): BuildRotation {
  * Deterministic fixed-tick guest simulation implementing the `GuestManager`
  * contract. Construct with `new GuestManager(map, economy, options?)`.
  */
-export class GuestManager implements RideGuestManagerContract {
+export class GuestManager implements FlatRideGuestManagerContract {
   private readonly map: ParkMap;
   private readonly economy: EconomyManagerContract;
+  /** Optional scenery view when the map implements ParkExpansionMap (T5.1). */
+  private readonly scenery: SceneryView | null;
 
   /** Seed restored by reset() when no new seed is supplied. */
   private configuredSeed = GUEST_DEFAULT_SEED;
@@ -243,6 +287,13 @@ export class GuestManager implements RideGuestManagerContract {
   constructor(map: ParkMap, economy: EconomyManagerContract, options?: GuestManagerOptions) {
     this.map = map;
     this.economy = economy;
+    const candidate = map as Partial<SceneryView>;
+    this.scenery =
+      typeof candidate.getScenery === 'function' &&
+      typeof candidate.getSceneryById === 'function' &&
+      typeof candidate.getSceneryAt === 'function'
+        ? (candidate as SceneryView)
+        : null;
     this.configuredSeed = normalizeSeed(options?.seed, GUEST_DEFAULT_SEED);
     this.rngState = this.configuredSeed;
   }
@@ -289,13 +340,14 @@ export class GuestManager implements RideGuestManagerContract {
     const guest = this.findGuest(guestId);
     if (guest === null) return false;
     if (guest.state !== 'entering' && guest.state !== 'wandering') return false;
-    if (guest.targetRideId !== null) return false;
+    if (guest.targetRideId !== null || guest.targetFlatRideId !== null) return false;
     if (!this.isWalkableTile(entranceAccess)) return false;
 
     const path = findPath(this.map, guest.tile, entranceAccess);
     if (path === null) return false;
 
     guest.targetStallId = null;
+    guest.targetSceneryId = null;
     guest.serviceTimer = 0;
     guest.state = 'to-ride';
     guest.targetRideId = rideId;
@@ -408,10 +460,12 @@ export class GuestManager implements RideGuestManagerContract {
     guest.ridesCompleted += 1;
     guest.state = 'wandering';
     guest.targetRideId = null;
+    guest.targetFlatRideId = null;
     guest.queuePosition = null;
     guest.boardingBatchId = null;
     guest.boardingSlot = null;
     guest.targetStallId = null;
+    guest.targetSceneryId = null;
     guest.serviceTimer = 0;
     guest.path = [];
     guest.pathIndex = 0;
@@ -448,11 +502,199 @@ export class GuestManager implements RideGuestManagerContract {
 
     guest.state = 'wandering';
     guest.targetRideId = null;
+    guest.targetFlatRideId = null;
+    guest.queuePosition = null;
+    guest.boardingBatchId = null;
+    guest.boardingSlot = null;
+    guest.targetStallId = null;
+    guest.targetSceneryId = null;
+    guest.serviceTimer = 0;
+    guest.benchRestTimer = 0;
+    guest.path = [];
+    guest.pathIndex = 0;
+    guest.moveProgress = 0;
+    guest.tile.x = landingX;
+    guest.tile.z = landingZ;
+    this.placeAtTileCenter(guest, landingX, landingZ);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 5 — FlatRideGuestManager commands (one-way, called by manager)
+  // ---------------------------------------------------------------------------
+
+  sendGuestToFlatRide(guestId: number, flatRideId: number, entranceAccess: GridPos): boolean {
+    if (!isPositiveInt(guestId) || !isPositiveInt(flatRideId)) return false;
+    const guest = this.findGuest(guestId);
+    if (guest === null) return false;
+    if (guest.state !== 'entering' && guest.state !== 'wandering') return false;
+    if (guest.targetRideId !== null || guest.targetFlatRideId !== null) return false;
+    if (!this.isWalkableTile(entranceAccess)) return false;
+
+    const path = findPath(this.map, guest.tile, entranceAccess);
+    if (path === null) return false;
+
+    guest.targetStallId = null;
+    guest.targetSceneryId = null;
+    guest.serviceTimer = 0;
+    guest.benchRestTimer = 0;
+    guest.state = 'to-ride';
+    guest.targetFlatRideId = flatRideId;
+    guest.targetRideId = null;
+    guest.queuePosition = null;
+    guest.boardingBatchId = null;
+    guest.boardingSlot = null;
+    this.placeAtTileCenter(guest, guest.tile.x, guest.tile.z);
+    this.assignPath(guest, path);
+    return true;
+  }
+
+  enqueueFlatRideGuest(guestId: number, flatRideId: number, queuePosition: number): boolean {
+    if (!isPositiveInt(guestId) || !isPositiveInt(flatRideId)) return false;
+    if (!Number.isInteger(queuePosition) || queuePosition < 0) return false;
+    const guest = this.findGuest(guestId);
+    if (guest === null) return false;
+    if (guest.state !== 'to-ride') return false;
+    if (guest.targetFlatRideId !== flatRideId || guest.targetRideId !== null) return false;
+    if (guest.pathIndex < guest.path.length) return false;
+
+    guest.state = 'in-queue';
+    guest.queuePosition = queuePosition;
+    guest.targetFlatRideId = flatRideId;
+    guest.targetRideId = null;
+    guest.targetStallId = null;
+    guest.targetSceneryId = null;
+    guest.path = [];
+    guest.pathIndex = 0;
+    guest.moveProgress = 0;
+    this.placeAtTileCenter(guest, guest.tile.x, guest.tile.z);
+    return true;
+  }
+
+  startBoardingFlatRideGuest(
+    guestId: number,
+    flatRideId: number,
+    batchId: number,
+    slot: number,
+  ): boolean {
+    if (!isPositiveInt(guestId) || !isPositiveInt(flatRideId) || !isPositiveInt(batchId)) {
+      return false;
+    }
+    if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_FLAT_RIDE_SLOTS) return false;
+    const guest = this.findGuest(guestId);
+    if (guest === null) return false;
+    if (guest.state !== 'in-queue') return false;
+    if (guest.targetFlatRideId !== flatRideId || guest.targetRideId !== null) return false;
+
+    guest.state = 'boarding';
+    guest.queuePosition = null;
+    guest.boardingBatchId = batchId;
+    guest.boardingSlot = slot;
+    guest.targetStallId = null;
+    guest.targetSceneryId = null;
+    guest.path = [];
+    guest.pathIndex = 0;
+    guest.moveProgress = 0;
+    this.placeAtTileCenter(guest, guest.tile.x, guest.tile.z);
+    return true;
+  }
+
+  boardFlatRideGuest(guestId: number, flatRideId: number, batchId: number): boolean {
+    if (!isPositiveInt(guestId) || !isPositiveInt(flatRideId) || !isPositiveInt(batchId)) {
+      return false;
+    }
+    const guest = this.findGuest(guestId);
+    if (guest === null) return false;
+    if (guest.state !== 'boarding') return false;
+    if (guest.targetFlatRideId !== flatRideId || guest.targetRideId !== null) return false;
+    if (guest.boardingBatchId !== batchId) return false;
+
+    guest.state = 'riding';
+    guest.queuePosition = null;
+    guest.path = [];
+    guest.pathIndex = 0;
+    guest.moveProgress = 0;
+    this.placeAtTileCenter(guest, guest.tile.x, guest.tile.z);
+    return true;
+  }
+
+  completeFlatRideGuest(
+    guestId: number,
+    flatRideId: number,
+    exitAccess: GridPos,
+    ratings: FlatRideRatings,
+  ): boolean {
+    if (!isPositiveInt(guestId) || !isPositiveInt(flatRideId)) return false;
+    if (!this.isWalkableTile(exitAccess)) return false;
+    if (!hasFiniteRatingPair(ratings)) return false;
+    const guest = this.findGuest(guestId);
+    if (guest === null) return false;
+    if (guest.state !== 'riding') return false;
+    if (guest.targetFlatRideId !== flatRideId || guest.targetRideId !== null) return false;
+
+    const n = guest.needs;
+    n.happiness = clamp01(
+      n.happiness +
+        RIDE_HAPPINESS_BASE +
+        (RIDE_HAPPINESS_PER_EXCITEMENT * ratings.excitement) / 10,
+    );
+    n.nausea = clamp01(n.nausea + (RIDE_NAUSEA_PER_RATING * ratings.nausea) / 10);
+    n.hunger = clamp01(n.hunger + RIDE_HUNGER_DELTA);
+    n.thirst = clamp01(n.thirst + RIDE_THIRST_DELTA);
+    n.energy = clamp01(n.energy - RIDE_ENERGY_COST);
+
+    guest.ridesCompleted += 1;
+    guest.flatRidesCompleted += 1;
+    guest.state = 'wandering';
+    guest.targetRideId = null;
+    guest.targetFlatRideId = null;
+    guest.targetSceneryId = null;
     guest.queuePosition = null;
     guest.boardingBatchId = null;
     guest.boardingSlot = null;
     guest.targetStallId = null;
     guest.serviceTimer = 0;
+    guest.benchRestTimer = 0;
+    guest.path = [];
+    guest.pathIndex = 0;
+    guest.moveProgress = 0;
+    guest.tile.x = exitAccess.x;
+    guest.tile.z = exitAccess.z;
+    this.placeAtTileCenter(guest, exitAccess.x, exitAccess.z);
+    return true;
+  }
+
+  releaseFlatRideGuest(guestId: number, flatRideId: number, landingTile: GridPos): boolean {
+    if (!isPositiveInt(guestId) || !isPositiveInt(flatRideId)) return false;
+    const guest = this.findGuest(guestId);
+    if (guest === null) return false;
+    if (!isRideBoundState(guest.state)) return false;
+    if (guest.targetFlatRideId !== flatRideId || guest.targetRideId !== null) return false;
+
+    let landingX: number;
+    let landingZ: number;
+    if (this.isWalkableTile(landingTile)) {
+      landingX = landingTile.x;
+      landingZ = landingTile.z;
+    } else if (this.isWalkableTile(guest.tile)) {
+      landingX = guest.tile.x;
+      landingZ = guest.tile.z;
+    } else {
+      const entrance = this.map.getEntrance();
+      landingX = entrance.x;
+      landingZ = entrance.z;
+    }
+
+    guest.state = 'wandering';
+    guest.targetRideId = null;
+    guest.targetFlatRideId = null;
+    guest.targetSceneryId = null;
+    guest.queuePosition = null;
+    guest.boardingBatchId = null;
+    guest.boardingSlot = null;
+    guest.targetStallId = null;
+    guest.serviceTimer = 0;
+    guest.benchRestTimer = 0;
     guest.path = [];
     guest.pathIndex = 0;
     guest.moveProgress = 0;
@@ -632,15 +874,21 @@ export class GuestManager implements RideGuestManagerContract {
       needs,
       targetStallId: null,
       targetRideId: null,
+      targetFlatRideId: null,
+      targetSceneryId: null,
       queuePosition: null,
       boardingBatchId: null,
       boardingSlot: null,
       ridesCompleted: 0,
+      flatRidesCompleted: 0,
+      rideAffinity: affinityForId(id),
       path: spawnPath.slice(1),
       pathIndex: 0,
       moveProgress: 0,
       serviceTimer: 0,
       stallCooldown: 0,
+      benchRestTimer: 0,
+      benchCooldown: 0,
       elapsedInPark: 0,
       maxVisitSeconds,
     };
@@ -669,6 +917,9 @@ export class GuestManager implements RideGuestManagerContract {
     if (guest.stallCooldown > 0) {
       guest.stallCooldown = Math.max(0, guest.stallCooldown - dt);
     }
+    if (guest.benchCooldown > 0) {
+      guest.benchCooldown = Math.max(0, guest.benchCooldown - dt);
+    }
     this.updateNeeds(guest, dt);
 
     if (guest.state === 'using-stall') {
@@ -680,11 +931,32 @@ export class GuestManager implements RideGuestManagerContract {
       return;
     }
 
+    if (guest.state === 'using-bench') {
+      this.updateUsingBench(guest, dt);
+      return;
+    }
+
     if (guest.state === 'in-queue' || guest.state === 'boarding' || guest.state === 'riding') {
-      // Operations-owned states: stationary at the current tile centre, no
+      // Ride-owned states: stationary at the current tile centre, no
       // autonomous movement, stall visits or leaving.
       this.placeAtTileCenter(guest, guest.tile.x, guest.tile.z);
       return;
+    }
+
+    if (guest.state === 'to-bench') {
+      if (!this.benchTargetReachable(guest)) {
+        this.cancelBench(guest);
+        return;
+      }
+    }
+
+    if (
+      guest.state === 'wandering' &&
+      guest.targetSceneryId === null &&
+      guest.benchCooldown <= 0 &&
+      guest.needs.energy < SCENERY_BENCH_ENERGY_THRESHOLD
+    ) {
+      if (this.tryStartBench(guest)) return;
     }
 
     if (guest.pathIndex < guest.path.length) {
@@ -708,7 +980,116 @@ export class GuestManager implements RideGuestManagerContract {
         case 'to-ride':
           // Arrived at the ride entrance access tile; wait for operations.
           break;
+        case 'to-bench':
+          this.beginBenchRest(guest);
+          break;
       }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 5 — Bench rest behaviour
+  // ---------------------------------------------------------------------------
+
+  /** Finds a placed bench by id (only live bench scenery items). */
+  private findBench(id: number | null): SceneryEntity | null {
+    if (id === null || this.scenery === null) return null;
+    const entity = this.scenery.getSceneryById(id);
+    if (entity === null || entity.type !== 'bench' || entity.serviceTile === null) return null;
+    if (!this.isWalkableTile(entity.serviceTile)) return null;
+    return entity;
+  }
+
+  /** True while the target bench still exists and its service tile is reachable. */
+  private benchTargetReachable(guest: InternalGuest): boolean {
+    const bench = this.findBench(guest.targetSceneryId);
+    if (bench === null || bench.serviceTile === null) return false;
+    return findPath(this.map, guest.tile, bench.serviceTile) !== null;
+  }
+
+  /** Cancels a bench approach/rest without teleporting the guest elsewhere. */
+  private cancelBench(guest: InternalGuest): void {
+    guest.state = 'wandering';
+    guest.targetSceneryId = null;
+    guest.benchRestTimer = 0;
+    guest.path = [];
+    guest.pathIndex = 0;
+    guest.moveProgress = 0;
+    this.placeAtTileCenter(guest, guest.tile.x, guest.tile.z);
+  }
+
+  /**
+   * Picks the lowest-id reachable bench and enters `'to-bench'` (or
+   * `'using-bench'` when already on its service tile). Returns true on success.
+   */
+  private tryStartBench(guest: InternalGuest): boolean {
+    if (this.scenery === null) return false;
+    let chosen: SceneryEntity | null = null;
+    let chosenPath: GridPos[] | null = null;
+    for (const entity of this.scenery.getScenery()) {
+      if (entity.type !== 'bench' || entity.serviceTile === null) continue;
+      if (!this.isWalkableTile(entity.serviceTile)) continue;
+      const path = findPath(this.map, guest.tile, entity.serviceTile);
+      if (path === null) continue;
+      chosen = entity;
+      chosenPath = path;
+      break;
+    }
+    if (chosen === null || chosenPath === null) return false;
+
+    guest.state = 'to-bench';
+    guest.targetSceneryId = chosen.id;
+    guest.targetStallId = null;
+    guest.serviceTimer = 0;
+    guest.benchRestTimer = 0;
+    this.placeAtTileCenter(guest, guest.tile.x, guest.tile.z);
+    this.assignPath(guest, chosenPath);
+    if (chosenPath.length <= 1) {
+      this.beginBenchRest(guest);
+    }
+    return true;
+  }
+
+  /** Starts the 3-second bench rest on the bench's service tile. */
+  private beginBenchRest(guest: InternalGuest): void {
+    const bench = this.findBench(guest.targetSceneryId);
+    if (bench === null || bench.serviceTile === null) {
+      this.cancelBench(guest);
+      return;
+    }
+    const service = bench.serviceTile;
+    guest.state = 'using-bench';
+    guest.benchRestTimer = SCENERY_BENCH_REST_SECONDS;
+    guest.targetStallId = null;
+    guest.serviceTimer = 0;
+    guest.path = [];
+    guest.pathIndex = 0;
+    guest.moveProgress = 0;
+    guest.tile.x = service.x;
+    guest.tile.z = service.z;
+    this.placeAtTileCenter(guest, service.x, service.z);
+    guest.heading = headingBetween(service, bench.pos);
+  }
+
+  /** Advances an active bench rest: recover energy and count down the timer. */
+  private updateUsingBench(guest: InternalGuest, dt: number): void {
+    if (!this.benchTargetReachable(guest)) {
+      this.cancelBench(guest);
+      return;
+    }
+    guest.needs.energy = clamp01(
+      guest.needs.energy + SCENERY_BENCH_ENERGY_RECOVERY_PER_SECOND * dt,
+    );
+    guest.benchRestTimer -= dt;
+    this.placeAtTileCenter(guest, guest.tile.x, guest.tile.z);
+    if (guest.benchRestTimer <= 0) {
+      guest.benchRestTimer = 0;
+      guest.state = 'wandering';
+      guest.targetSceneryId = null;
+      guest.benchCooldown = BENCH_COOLDOWN_SECONDS;
+      guest.path = [];
+      guest.pathIndex = 0;
+      guest.moveProgress = 0;
     }
   }
 
@@ -797,6 +1178,15 @@ export class GuestManager implements RideGuestManagerContract {
     if (this.shouldLeave(guest)) {
       this.startLeaving(guest);
       return;
+    }
+
+    if (
+      guest.state === 'wandering' &&
+      guest.targetSceneryId === null &&
+      guest.benchCooldown <= 0 &&
+      guest.needs.energy < SCENERY_BENCH_ENERGY_THRESHOLD
+    ) {
+      if (this.tryStartBench(guest)) return;
     }
 
     if (guest.stallCooldown <= 0) {

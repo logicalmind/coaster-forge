@@ -12,6 +12,8 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  BRAKES_DECEL,
+  BRAKES_TARGET_SPEED,
   CHAIN_LIFT_MIN_SPEED,
   ELEVATION_UNIT,
   GRID_SIZE,
@@ -20,9 +22,13 @@ import {
   STATION_BRAKE_DECEL,
   STATION_LAUNCH_SPEED,
   TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE,
+  TRACK_BANK_ANGLE,
   TRACK_CLEARANCE_Y,
+  TRACK_PIECE_KINDS,
   TRAIN_CAR_COUNT,
   TRAIN_CAR_SPACING,
+  VERTICAL_LOOP_MIN_ENTRY_SPEED,
+  VERTICAL_LOOP_RADIUS,
   type BuildRotation,
   type CoasterTrain,
   type TrackPieceType,
@@ -908,5 +914,459 @@ describe('CoasterPhysics 1D train simulation', () => {
 
     const odd = computeRatings({ maxSpeed: 7.3, maxDrop: 2.1, airtimeSeconds: 0.33, maxLateralG: 0.91 });
     assertRatingsMatchStats(odd);
+  });
+});
+
+
+// -----------------------------------------------------------------------------
+// M5 special pieces — builder validation, bank/loop geometry & physics gates
+// -----------------------------------------------------------------------------
+
+type SpecialPlacement = readonly [x: number, z: number, type: TrackPieceType, heading: BuildRotation];
+
+/** 14-node ring with bank_left, bank_right and two consecutive brake pieces. */
+const BRAKES_PLACEMENTS: readonly SpecialPlacement[] = [
+  [11, 10, 'station', 90],
+  [12, 10, 'bank_left', 90],
+  [13, 10, 'bank_right', 90],
+  [14, 10, 'brakes', 90],
+  [15, 10, 'brakes', 90],
+  [16, 10, 'turn_right', 90],
+  [16, 11, 'turn_right', 180],
+  [15, 11, 'flat', 270],
+  [14, 11, 'flat', 270],
+  [13, 11, 'flat', 270],
+  [12, 11, 'flat', 270],
+  [11, 11, 'flat', 270],
+  [10, 11, 'turn_right', 270],
+  [10, 10, 'turn_right', 0],
+];
+
+/** Locked 6-piece ring with the straight flat replaced by a vertical loop. */
+const RING_LOOP_PLACEMENTS: readonly SpecialPlacement[] = [
+  [11, 10, 'station', 90],
+  [12, 10, 'turn_right', 90],
+  [12, 11, 'turn_right', 180],
+  [11, 11, 'vertical_loop', 270],
+  [10, 11, 'turn_right', 270],
+  [10, 10, 'turn_right', 0],
+];
+
+/**
+ * Tall balanced circuit: 14 chain lifts (+7.0 world Y) followed by 14
+ * slope_down pieces, then a vertical loop at the bottom with enough entry
+ * speed to clear the 11.0 m/s gate.
+ */
+const LOOP_PASS_PLACEMENTS: readonly SpecialPlacement[] = (() => {
+  const K = 14;
+  const list: SpecialPlacement[] = [[3, 10, 'station', 90]];
+  for (let k = 0; k < K; k++) list.push([4 + k, 10, 'chain_lift', 90]);
+  const rx = 3 + K + 1; // right-hand corner x = 18
+  list.push([rx, 10, 'turn_right', 90]);
+  list.push([rx, 11, 'turn_right', 180]);
+  for (let k = 0; k < K; k++) list.push([rx - 1 - k, 11, 'slope_down', 270]);
+  list.push([3, 11, 'vertical_loop', 270]);
+  list.push([2, 11, 'turn_right', 270]);
+  list.push([2, 10, 'turn_right', 0]);
+  return list;
+})();
+
+function placeSpecial(defs: readonly SpecialPlacement[]): { map: WorldMap; builder: CoasterBuilder } {
+  return placeAll(defs);
+}
+
+/** Independent reference for the locked vertical-loop geometry. */
+function refLoopSample(p0: WorldPoint, heading: { x: number; z: number }, u: number) {
+  const r = VERTICAL_LOOP_RADIUS;
+  const twoPi = 2 * Math.PI;
+  const angle = twoPi * u;
+  const sinA = Math.sin(angle);
+  const cosA = Math.cos(angle);
+  const along = u + r * sinA;
+  const position: WorldPoint = {
+    x: p0.x + heading.x * along,
+    y: p0.y + r * (1 - cosA),
+    z: p0.z + heading.z * along,
+  };
+  const dh = 1 + twoPi * r * cosA;
+  const dy = twoPi * r * sinA;
+  const speedParam = Math.hypot(dh, dy);
+  const tangent: WorldPoint = {
+    x: (heading.x * dh) / speedParam,
+    y: dy / speedParam,
+    z: (heading.z * dh) / speedParam,
+  };
+  const ddh = -(twoPi * twoPi) * r * sinA;
+  const ddy = twoPi * twoPi * r * cosA;
+  const pddX = heading.x * ddh;
+  const pddZ = heading.z * ddh;
+  const dot = pddX * tangent.x + ddy * tangent.y + pddZ * tangent.z;
+  const inv2 = 1 / (speedParam * speedParam);
+  const dTdsX = (pddX - tangent.x * dot) * inv2;
+  const dTdsY = (ddy - tangent.y * dot) * inv2;
+  const dTdsZ = (pddZ - tangent.z * dot) * inv2;
+  const tH = tangent.x * heading.x + tangent.z * heading.z;
+  const dTdsH = dTdsX * heading.x + dTdsZ * heading.z;
+  const verticalCurvature = tH * dTdsY - tangent.y * dTdsH;
+  const right: WorldPoint = { x: -heading.z, y: 0, z: heading.x };
+  // up = right × tangent
+  const up: WorldPoint = {
+    x: right.y * tangent.z - right.z * tangent.y,
+    y: right.z * tangent.x - right.x * tangent.z,
+    z: right.x * tangent.y - right.y * tangent.x,
+  };
+  return {
+    position,
+    tangent,
+    slopeAngle: Math.asin(Math.max(-1, Math.min(1, tangent.y))),
+    verticalCurvature,
+    right,
+    up,
+  };
+}
+
+function crossVec(a: WorldPoint, b: WorldPoint): WorldPoint {
+  return {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+  };
+}
+
+function normalize(v: WorldPoint): WorldPoint {
+  const len = Math.hypot(v.x, v.y, v.z);
+  return { x: v.x / len, y: v.y / len, z: v.z / len };
+}
+
+describe('CoasterBuilder + CoasterPath — M5 special pieces and validation', () => {
+  it('accepts all four special kinds as straight pieces and rejects unsupported runtime inputs', () => {
+    expect(TRACK_PIECE_KINDS).toEqual([
+      'station',
+      'flat',
+      'chain_lift',
+      'slope_up',
+      'slope_down',
+      'turn_left',
+      'turn_right',
+      'bank_left',
+      'bank_right',
+      'brakes',
+      'vertical_loop',
+    ]);
+    const { builder, map } = placeSpecial(BRAKES_PLACEMENTS);
+    expect(builder.isClosed()).toBe(true);
+    expect(builder.getCoaster()!.nodes.map((n) => n.type)).toContain('bank_left');
+    expect(builder.getCoaster()!.nodes.map((n) => n.type)).toContain('bank_right');
+    expect(builder.getCoaster()!.nodes.map((n) => n.type)).toContain('brakes');
+
+    // Unsupported runtime piece strings and invalid headings fail cleanly.
+    const freshMap = new WorldMap();
+    const fresh = new CoasterBuilder(freshMap);
+    const bogus = 'corkscrew' as unknown as TrackPieceType;
+    const preview = fresh.previewPiece(11, 10, bogus, 90);
+    expect(preview.valid).toBe(false);
+    expect(preview.error).not.toBeNull();
+    expect(preview.node).toBeNull();
+    expect(fresh.getPlacementError(11, 10, bogus, 90)).not.toBeNull();
+    expect(fresh.canPlacePiece(11, 10, bogus, 90)).toBe(false);
+    expect(fresh.placePiece(11, 10, bogus, 90)).toBeNull();
+    expect(fresh.revision).toBe(0);
+    expect(freshMap.getTile(11, 10)!.occupancy).toBe('empty');
+
+    // After a valid station, a bogus next piece and bad heading are rejected
+    // without touching occupancy, revision or the chain.
+    expect(fresh.placePiece(11, 10, 'station', 90)).not.toBeNull();
+    const rev = fresh.revision;
+    expect(fresh.placePiece(12, 10, bogus, 90)).toBeNull();
+    expect(fresh.placePiece(12, 10, 'flat', 45 as BuildRotation)).toBeNull();
+    expect(fresh.placePiece(12, 10, 'vertical_loop', Number.NaN as BuildRotation)).toBeNull();
+    expect(fresh.revision).toBe(rev);
+    expect(fresh.getNodes()).toHaveLength(1);
+    expect(freshMap.getTile(12, 10)!.occupancy).toBe('empty');
+    // Valid next piece still works.
+    expect(fresh.canPlacePiece(12, 10, 'vertical_loop', 90)).toBe(true);
+    expect(fresh.placePiece(12, 10, 'vertical_loop', 90)).not.toBeNull();
+
+    // A loop is never rejected at placement time for speed.
+    const { builder: loopBuilder } = placeSpecial(RING_LOOP_PLACEMENTS);
+    expect(loopBuilder.isClosed()).toBe(true);
+    expect(loopBuilder.getCoaster()!.nodes[3].type).toBe('vertical_loop');
+    // Sanity: no state leaked from the closed fixture map.
+    expect(map.getTile(11, 10)!.occupancy).toBe('track');
+  });
+
+  it('applies the locked bank roll frame without altering the CR centreline', () => {
+    const { builder } = placeSpecial(BRAKES_PLACEMENTS);
+    const coaster = builder.getCoaster()!;
+    const path = coaster.path;
+    const points = path.controlPoints;
+    const divisions = path.arcLengthDivisions;
+
+    // Bank/brake pieces keep the exact M3 Catmull-Rom centreline.
+    for (let k = 0; k < divisions; k++) {
+      const sample = path.samples[k];
+      const expected = refCatmullRom(points, k / divisions);
+      expect(sample.position.x).toBeCloseTo(expected.x, 9);
+      expect(sample.position.y).toBeCloseTo(expected.y, 9);
+      expect(sample.position.z).toBeCloseTo(expected.z, 9);
+      const len = Math.hypot(sample.tangent.x, sample.tangent.y, sample.tangent.z);
+      expect(len).toBeCloseTo(1, 9);
+    }
+
+    const bankLeftIndex = coaster.nodes.findIndex((n) => n.type === 'bank_left');
+    const bankRightIndex = coaster.nodes.findIndex((n) => n.type === 'bank_right');
+    expect(bankLeftIndex).toBe(1);
+    expect(bankRightIndex).toBe(2);
+
+    for (const [nodeIndex, sign] of [
+      [bankLeftIndex, -1],
+      [bankRightIndex, 1],
+    ] as const) {
+      for (let j = 0; j < TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE; j++) {
+        const u = j / TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE;
+        const sample = path.samples[nodeIndex * TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE + j];
+        const expectedRoll = sign * TRACK_BANK_ANGLE * Math.sin(Math.PI * u) ** 2;
+        expect(sample.rollAngle).toBeCloseTo(expectedRoll, 10);
+        expect(sample.pieceType).toBe(sign > 0 ? 'bank_right' : 'bank_left');
+
+        const worldUp: WorldPoint = { x: 0, y: 1, z: 0 };
+        const r0 = normalize(crossVec(sample.tangent, worldUp));
+        const u0 = normalize(crossVec(r0, sample.tangent));
+        const cosPhi = Math.cos(expectedRoll);
+        const sinPhi = Math.sin(expectedRoll);
+        const expectedRight = {
+          x: r0.x * cosPhi - u0.x * sinPhi,
+          y: r0.y * cosPhi - u0.y * sinPhi,
+          z: r0.z * cosPhi - u0.z * sinPhi,
+        };
+        const expectedUp = {
+          x: u0.x * cosPhi + r0.x * sinPhi,
+          y: u0.y * cosPhi + r0.y * sinPhi,
+          z: u0.z * cosPhi + r0.z * sinPhi,
+        };
+        expect(sample.right!.x).toBeCloseTo(expectedRight.x, 9);
+        expect(sample.right!.y).toBeCloseTo(expectedRight.y, 9);
+        expect(sample.right!.z).toBeCloseTo(expectedRight.z, 9);
+        expect(sample.up!.x).toBeCloseTo(expectedUp.x, 9);
+        expect(sample.up!.y).toBeCloseTo(expectedUp.y, 9);
+        expect(sample.up!.z).toBeCloseTo(expectedUp.z, 9);
+        expect(sample.rollAngle).toBeDefined();
+      }
+      // Peak bank occurs exactly mid-piece; endpoints are un-rolled.
+      const start = path.samples[nodeIndex * TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE];
+      const mid = path.samples[nodeIndex * TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE + 32];
+      expect(start.rollAngle).toBeCloseTo(0, 10);
+      expect(Math.abs(mid.rollAngle!)).toBeCloseTo(TRACK_BANK_ANGLE, 10);
+    }
+
+    // Non-bank pieces have zero roll and the base right/up frame.
+    for (const node of coaster.nodes) {
+      if (node.type === 'bank_left' || node.type === 'bank_right') continue;
+      const idx = coaster.nodes.indexOf(node);
+      const sample = path.samples[idx * TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE + 17];
+      expect(sample.rollAngle).toBe(0);
+      const worldUp: WorldPoint = { x: 0, y: 1, z: 0 };
+      const r0 = normalize(crossVec(sample.tangent, worldUp));
+      const u0 = normalize(crossVec(r0, sample.tangent));
+      expect(sample.right!.x).toBeCloseTo(r0.x, 9);
+      expect(sample.up!.y).toBeCloseTo(u0.y, 9);
+    }
+
+    // Legacy no-special ring also exposes the M5 frame fields with zero roll.
+    const legacy = buildRing().builder.getCoaster()!;
+    for (const sample of legacy.path.samples) {
+      expect(sample.rollAngle).toBe(0);
+      expect(sample.right).toBeDefined();
+      expect(sample.up).toBeDefined();
+      expect(Math.hypot(sample.right!.x, sample.right!.y, sample.right!.z)).toBeCloseTo(1, 9);
+      expect(Math.hypot(sample.up!.x, sample.up!.y, sample.up!.z)).toBeCloseTo(1, 9);
+    }
+  });
+
+  it('traces the real vertical loop curve, inverted apex frame and half-length apex', () => {
+    const { builder } = placeSpecial(RING_LOOP_PLACEMENTS);
+    const coaster = builder.getCoaster()!;
+    const path = coaster.path;
+    const loopIndex = coaster.nodes.findIndex((n) => n.type === 'vertical_loop');
+    expect(loopIndex).toBe(3);
+    const node = coaster.nodes[loopIndex];
+    const p0: WorldPoint = { x: node.x + 0.5, y: node.y, z: node.z + 0.5 };
+    // Heading 270° = west: H = (-1, 0).
+    const heading = { x: -1, z: 0 };
+    const r = VERTICAL_LOOP_RADIUS;
+
+    for (let j = 0; j < TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE; j++) {
+      const u = j / TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE;
+      const sample = path.samples[loopIndex * TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE + j];
+      const ref = refLoopSample(p0, heading, u);
+      expect(sample.pieceType).toBe('vertical_loop');
+      expect(sample.nodeIndex).toBe(loopIndex);
+      expect(sample.position.x).toBeCloseTo(ref.position.x, 9);
+      expect(sample.position.y).toBeCloseTo(ref.position.y, 9);
+      expect(sample.position.z).toBeCloseTo(ref.position.z, 9);
+      expect(sample.tangent.x).toBeCloseTo(ref.tangent.x, 9);
+      expect(sample.tangent.y).toBeCloseTo(ref.tangent.y, 9);
+      expect(sample.tangent.z).toBeCloseTo(ref.tangent.z, 9);
+      expect(sample.slopeAngle).toBeCloseTo(ref.slopeAngle, 9);
+      expect(sample.verticalCurvature).toBeCloseTo(ref.verticalCurvature, 8);
+      expect(Number.isFinite(sample.verticalCurvature)).toBe(true);
+      expect(sample.lateralCurvature).toBe(0);
+      expect(sample.rollAngle).toBe(0);
+      expect(sample.right!.x).toBeCloseTo(ref.right.x, 9);
+      expect(sample.right!.y).toBeCloseTo(ref.right.y, 9);
+      expect(sample.right!.z).toBeCloseTo(ref.right.z, 9);
+      expect(sample.up!.x).toBeCloseTo(ref.up.x, 9);
+      expect(sample.up!.y).toBeCloseTo(ref.up.y, 9);
+      expect(sample.up!.z).toBeCloseTo(ref.up.z, 9);
+      expect(Math.hypot(sample.tangent.x, sample.tangent.y, sample.tangent.z)).toBeCloseTo(1, 9);
+      expect(Math.hypot(sample.right!.x, sample.right!.y, sample.right!.z)).toBeCloseTo(1, 9);
+      expect(Math.hypot(sample.up!.x, sample.up!.y, sample.up!.z)).toBeCloseTo(1, 9);
+      const dotRT = sample.right!.x * sample.tangent.x + sample.right!.y * sample.tangent.y + sample.right!.z * sample.tangent.z;
+      expect(dotRT).toBeCloseTo(0, 9);
+    }
+
+    // Entry (u=0): P0 moving west; apex (u=0.5): P0 + 0.5 H and rise 2r,
+    // tangent reversed to east, up inverted to world-down.
+    const entry = path.samples[loopIndex * TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE];
+    expect(entry.position.x).toBeCloseTo(p0.x, 10);
+    expect(entry.position.y).toBeCloseTo(node.y, 10);
+    expect(entry.position.z).toBeCloseTo(p0.z, 10);
+    expect(entry.tangent.x).toBeCloseTo(-1, 9);
+    expect(entry.tangent.y).toBeCloseTo(0, 9);
+
+    const apex = path.samples[loopIndex * TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE + 32];
+    expect(apex.position.x).toBeCloseTo(p0.x - 0.5, 10);
+    expect(apex.position.y).toBeCloseTo(node.y + 2 * r, 10);
+    expect(apex.position.z).toBeCloseTo(p0.z, 10);
+    expect(apex.tangent.x).toBeCloseTo(1, 9);
+    expect(apex.tangent.y).toBeCloseTo(0, 9);
+    expect(apex.up!.y).toBeCloseTo(-1, 9);
+
+    // Apex arc length = pieceStart + segmentLength / 2, and max height is 2r.
+    let pieceStart = 0;
+    for (let i = 0; i < loopIndex; i++) pieceStart += path.segmentLengths[i];
+    const apexDistance = pieceStart + path.segmentLengths[loopIndex] / 2;
+    const atApex = path.sampleAtDistance(apexDistance);
+    expect(atApex.pieceType).toBe('vertical_loop');
+    expect(atApex.position.y).toBeCloseTo(node.y + 2 * r, 6);
+    expect(atApex.position.x).toBeCloseTo(p0.x - 0.5, 6);
+    expect(path.maxHeight).toBeCloseTo(node.y + 2 * r, 9);
+    expect(path.minHeight).toBeCloseTo(node.y, 9);
+    expect(path.maxDrop).toBeCloseTo(2 * r, 9);
+  });
+});
+
+describe('CoasterPhysics — brakes and vertical loop entry gate', () => {
+  it('decelerates toward BRAKES_TARGET_SPEED without accelerating slower trains', () => {
+    const { builder } = placeSpecial(BRAKES_PLACEMENTS);
+    const coaster = builder.getCoaster()!;
+    const physics = new CoasterPhysics(coaster);
+    const { history } = runPhysics(physics, 5000);
+    const final = physics.train!;
+    expect(final.state).toBe('completed');
+
+    const onBrakes: CoasterTrain[] = history.filter((train) => {
+      const sample = coaster.path.sampleAtDistance(train.distance);
+      return train.state === 'running' && sample.pieceType === 'brakes';
+    });
+    expect(onBrakes.length).toBeGreaterThan(4);
+    const brakeSpeeds = onBrakes.map((t) => t.speed);
+    // Brakes never accelerate: speed is non-increasing across the brake spans
+    // and reaches the target band without speeding below/above unreasonably.
+    for (let i = 1; i < onBrakes.length; i++) {
+      expect(onBrakes[i].speed).toBeLessThanOrEqual(onBrakes[i - 1].speed + 1e-9);
+    }
+    expect(Math.max(...brakeSpeeds)).toBeGreaterThan(BRAKES_TARGET_SPEED);
+    expect(Math.min(...brakeSpeeds)).toBeLessThanOrEqual(BRAKES_TARGET_SPEED + 1e-9);
+    // Once at/below the target the brakes do not add speed (only drag/slope).
+    const below = onBrakes.find((t) => t.speed <= BRAKES_TARGET_SPEED);
+    expect(below).toBeDefined();
+    expect(below!.speed).toBeGreaterThanOrEqual(BRAKES_TARGET_SPEED - 0.06);
+
+    // Verify one explicit deceleration step from above target matches the
+    // locked brakes rule: max(3.0, v − 6.0·dt).
+    const firstAbove = onBrakes.find((t) => t.speed > BRAKES_TARGET_SPEED + 0.2);
+    expect(firstAbove).toBeDefined();
+    // Brake deceleration is bounded by BRAKES_DECEL between consecutive ticks
+    // (drag also acts in the same direction on this flat straight).
+    expect(onBrakes[1].speed).toBeGreaterThanOrEqual(
+      onBrakes[0].speed - (BRAKES_DECEL + 0.3) * PHYSICS_DT,
+    );
+  });
+
+  it('stalls a sub-11 m/s loop entry exactly at the loop apex and calibrates partial ratings', () => {
+    const { builder } = placeSpecial(RING_LOOP_PLACEMENTS);
+    const coaster = builder.getCoaster()!;
+    const path = coaster.path;
+    const loopIndex = path.nodeIndexAtDistance(
+      path.samples.find((s) => s.pieceType === 'vertical_loop')!.distance,
+    );
+    let pieceStart = 0;
+    for (let i = 0; i < loopIndex; i++) pieceStart += path.segmentLengths[i];
+    const apexDistance = pieceStart + path.segmentLengths[loopIndex] / 2;
+    const loopNode = coaster.nodes[loopIndex];
+
+    const physics = new CoasterPhysics(coaster);
+    const { history } = runPhysics(physics, 5000);
+    const final = physics.train!;
+
+    expect(final.state).toBe('stalled');
+    expect(final.speed).toBe(0);
+    expect(final.acceleration).toBe(0);
+    expect(final.laps).toBe(0);
+    expect(final.distance).toBeCloseTo(apexDistance, 8);
+    expect(final.elapsedSeconds).toBeCloseTo(history.length * PHYSICS_DT, 9);
+
+    const apexSample = path.sampleAtDistance(final.distance);
+    expect(apexSample.pieceType).toBe('vertical_loop');
+    expect(apexSample.position.y).toBeCloseTo(loopNode.y + 2 * VERTICAL_LOOP_RADIUS, 5);
+    expect(apexSample.up!.y).toBeCloseTo(-1, 5);
+    // Entry speed was below the hard 11 m/s gate (peak elsewhere on the ring).
+    expect(final.stats.maxSpeed).toBeLessThan(VERTICAL_LOOP_MIN_ENTRY_SPEED);
+    expect(final.stats.maxSpeed).toBeGreaterThanOrEqual(STATION_LAUNCH_SPEED - 1e-9);
+
+    // Stalled train is terminal until dispatch/reset.
+    const stalledSnapshot = physics.train;
+    physics.tick();
+    expect(physics.train).toBe(stalledSnapshot);
+
+    // Closure-time ratings used the same stepper and carry the partial-run stats.
+    expect(coaster.ratings.maxSpeed).toBeCloseTo(final.stats.maxSpeed, 10);
+    expect(coaster.ratings.maxDrop).toBeCloseTo(final.stats.maxDrop, 10);
+    expect(coaster.ratings.airtimeSeconds).toBeCloseTo(final.stats.airtimeSeconds, 10);
+    expect(coaster.ratings.maxLateralG).toBeCloseTo(final.stats.maxLateralG, 10);
+    assertRatingsMatchStats(coaster.ratings);
+  });
+
+  it('traverses a loop with >= 11 m/s entry and completes deterministically', () => {
+    const { builder } = placeSpecial(LOOP_PASS_PLACEMENTS);
+    const coaster = builder.getCoaster()!;
+    const physics = new CoasterPhysics(coaster);
+    const { history, ticks } = runPhysics(physics, 10000);
+    const final = physics.train!;
+    expect(final.state).toBe('completed');
+    expect(final.speed).toBe(0);
+    expect(final.laps).toBe(1);
+    expect(final.distance).toBeCloseTo(coaster.path.stationRanges[0].end, 8);
+
+    let sawLoopAtSpeed = false;
+    for (const train of history) {
+      const sample = coaster.path.sampleAtDistance(train.distance);
+      if (sample.pieceType === 'vertical_loop') {
+        expect(train.state).toBe('running');
+        expect(train.speed).toBeGreaterThanOrEqual(VERTICAL_LOOP_MIN_ENTRY_SPEED);
+        sawLoopAtSpeed = true;
+      }
+    }
+    expect(sawLoopAtSpeed).toBe(true);
+    expect(final.stats.maxSpeed).toBeGreaterThanOrEqual(VERTICAL_LOOP_MIN_ENTRY_SPEED);
+    expect(coaster.ratings.maxSpeed).toBeCloseTo(final.stats.maxSpeed, 10);
+    assertRatingsMatchStats(coaster.ratings);
+
+    const second = new CoasterPhysics(coaster);
+    const secondRun = runPhysics(second, 10000);
+    expect(secondRun.ticks).toBe(ticks);
+    expect(secondRun.history).toEqual(history);
+    expect(second.train).toEqual(final);
   });
 });

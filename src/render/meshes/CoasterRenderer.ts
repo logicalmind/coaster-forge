@@ -29,6 +29,20 @@
  *    valid / red when invalid / accent-blue when it closes the circuit;
  *  - train: three oriented cars driven by the `CoasterTrain` snapshot.
  *
+ * M5 special pieces (bank_left / bank_right / brakes / vertical_loop):
+ *  - a CLOSED circuit whose nodes contain any special piece switches rails,
+ *    ties and supports OFF the legacy CatmullRomCurve3 and ONTO the exact
+ *    core `CoasterPath` (samples + `sampleAtDistance`), using the locked
+ *    `TrackSample.right` / `TrackSample.up` frame vectors so rails/ties/cars
+ *    stay continuous and correctly inverted through vertical-loop tangents
+ *    (the legacy F × up frame degenerates there);
+ *  - brake-zone ties are tinted via per-instance colors;
+ *  - legacy-only (no-special) closed circuits keep the exact M3 curve path,
+ *    and open chains always render the legacy open curve through node centres.
+ *  - the ghost preview visualises specials: bank pads tilt by the locked
+ *    bank angle around the heading, `vertical_loop` shows a translucent loop
+ *    ring with the locked radius, and `brakes` adds a dashed bar on the pad.
+ *
  * Resource hygiene: track geometry is rebuilt only when the chain, circuit or
  * terrain revision changes; every replaced geometry (and all persistent
  * geometries/materials) is disposed exactly once.
@@ -37,19 +51,25 @@
 import * as THREE from 'three';
 import type {
   Coaster,
+  CoasterPath,
   CoasterTrain,
   CoasterView,
   TrackNode,
   TrackPreview,
+  TrackSample,
+  TrackSpecialType,
   WorldMap as WorldMapContract,
 } from '../../core/types.ts';
 import {
   ELEVATION_UNIT,
   TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE,
+  TRACK_BANK_ANGLE,
   TRACK_CURVE_TENSION,
   TRACK_CURVE_TYPE,
   TRACK_GAUGE,
+  TRACK_SPECIAL_TYPES,
   TRAIN_CAR_COUNT,
+  VERTICAL_LOOP_RADIUS,
 } from '../../core/types.ts';
 
 /**
@@ -94,6 +114,15 @@ const SUPPORT_RADIUS = 0.05;
 const SUPPORT_MIN_HEIGHT = 0.15;
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
+const Z_AXIS = new THREE.Vector3(0, 0, 1);
+
+/** M5 special-piece membership for the closed-circuit sampling switch. */
+const SPECIAL_PIECE_TYPES: ReadonlySet<string> = new Set(TRACK_SPECIAL_TYPES);
+
+/** True iff any node of the circuit is an M5 special piece. */
+function usesSpecialPieces(nodes: readonly TrackNode[]): boolean {
+  return nodes.some((node) => SPECIAL_PIECE_TYPES.has(node.type as TrackSpecialType));
+}
 
 /** Heading (BuildRotation degrees) → unit forward vector on the XZ plane. */
 function headingVector(heading: number): { x: number; z: number } {
@@ -137,6 +166,43 @@ class RailOffsetCurve extends THREE.Curve<THREE.Vector3> {
   }
 }
 
+/**
+ * One rail centreline of a CLOSED M5 special-piece circuit: the exact core
+ * `CoasterPath` offset laterally by `side * TRACK_GAUGE / 2` along the locked
+ * `TrackSample.right` (falling back to the M3 `normalize(F × up)` frame when
+ * the optional fields are absent). `getPoint(t)` maps linearly through arc
+ * length (`sampleAtDistance(t * path.length)`), so TubeGeometry sampling is
+ * uniform in arc length and matches core positions exactly.
+ */
+class CorePathRailCurve extends THREE.Curve<THREE.Vector3> {
+  private readonly scratchRight = new THREE.Vector3();
+
+  constructor(
+    private readonly path: CoasterPath,
+    private readonly side: -1 | 1,
+  ) {
+    super();
+  }
+
+  override getPoint(t: number, optionalTarget = new THREE.Vector3()): THREE.Vector3 {
+    const sample = this.path.sampleAtDistance(t * this.path.length);
+    const point = optionalTarget.set(sample.position.x, sample.position.y, sample.position.z);
+    let right: THREE.Vector3;
+    if (sample.right) {
+      right = this.scratchRight.set(sample.right.x, sample.right.y, sample.right.z);
+      if (right.lengthSq() < 1e-12) return point;
+      right.normalize();
+    } else {
+      right = this.scratchRight
+        .set(sample.tangent.x, sample.tangent.y, sample.tangent.z)
+        .cross(Y_AXIS);
+      if (right.lengthSq() < 1e-12) return point;
+      right.normalize();
+    }
+    return point.addScaledVector(right, (this.side * TRACK_GAUGE) / 2);
+  }
+}
+
 /** Releasable GPU resources of one track build pass. */
 interface TrackBuild {
   railMeshes: THREE.Mesh[];
@@ -174,6 +240,7 @@ export class CoasterRenderer {
   private readonly vUp = new THREE.Vector3();
   private readonly vForward = new THREE.Vector3();
   private readonly vBack = new THREE.Vector3();
+  private readonly vPoint = new THREE.Vector3();
   private readonly basis = new THREE.Matrix4();
 
   constructor() {
@@ -201,6 +268,10 @@ export class CoasterRenderer {
 
     this.railMaterial = standard(COLOR_RAIL, { metalness: 0.35 });
     this.tieMaterial = standard(COLOR_TIE);
+    // White twin of `tieMaterial` for the M5 path-driven pass, where per-
+    // instance colors ARE the final tie color (instanceColor multiplies the
+    // material color in the shader).
+    this.tieTintedMaterial = standard(0xffffff);
     this.supportMaterial = standard(COLOR_SUPPORT);
     const carBodyMaterial = standard(COLOR_CAR_BODY);
     const carNoseMaterial = standard(COLOR_CAR_NOSE);
@@ -234,7 +305,26 @@ export class CoasterRenderer {
     this.ghostLine.name = 'coaster.ghost.line';
     this.ghostLine.visible = false;
     this.ghostLine.frustumCulled = false;
-    this.group.add(this.ghostPad, this.ghostLine);
+
+    // M5 ghost specials: translucent vertical-loop ring (locked radius,
+    // authored with entry heading north −Z, ring plane = heading × up) and a
+    // dashed brake bar parented to the pad so it tilts/positiones with it.
+    const loopRing = new THREE.TorusGeometry(VERTICAL_LOOP_RADIUS, RAIL_RADIUS * 1.7, 8, 32);
+    this.geometries.push(loopRing);
+    this.ghostLoop = new THREE.Mesh(loopRing, this.ghostMaterial);
+    this.ghostLoop.name = 'coaster.ghost.loop';
+    this.ghostLoop.visible = false;
+    this.ghostLoop.frustumCulled = false;
+
+    const brakeBareGeometry = new THREE.BoxGeometry(0.78, 0.05, 0.14);
+    this.geometries.push(brakeBareGeometry);
+    this.ghostBrakeBar = new THREE.Mesh(brakeBareGeometry, this.ghostMaterial);
+    this.ghostBrakeBar.name = 'coaster.ghost.brakes';
+    this.ghostBrakeBar.position.set(0, 0.03, 0);
+    this.ghostBrakeBar.visible = false;
+    this.ghostPad.add(this.ghostBrakeBar);
+
+    this.group.add(this.ghostPad, this.ghostLine, this.ghostLoop);
 
     // --- Train cars: body box + forward nose cone (faces local −Z) -----------
     // Body half-length 0.17 + TRAIN_CAR_SPACING 0.5 keep cars clear of each
@@ -265,9 +355,12 @@ export class CoasterRenderer {
 
   private readonly railMaterial: THREE.MeshStandardMaterial;
   private readonly tieMaterial: THREE.MeshStandardMaterial;
+  private readonly tieTintedMaterial: THREE.MeshStandardMaterial;
   private readonly supportMaterial: THREE.MeshStandardMaterial;
   private readonly ghostMaterial: THREE.MeshStandardMaterial;
   private readonly ghostLineMaterial: THREE.LineBasicMaterial;
+  private readonly ghostLoop: THREE.Mesh;
+  private readonly ghostBrakeBar: THREE.Mesh;
 
   // ---------------------------------------------------------------------------
   // Per-frame update
@@ -292,6 +385,7 @@ export class CoasterRenderer {
     const signature =
       `${coaster ? coaster.id : 'open'}:${nodes.length}:` +
       `${last ? `${last.x},${last.z},${last.y}:${last.heading}:${last.type}` : '-'}:` +
+      `${coaster && usesSpecialPieces(nodes) ? 'special' : 'legacy'}:` +
       `${map.revision}`;
 
     let rebuilt = false;
@@ -323,6 +417,15 @@ export class CoasterRenderer {
     // chain needs at least two nodes to define a segment.
     const closed = coaster !== null;
     if (nodes.length < (closed ? 3 : 2)) return;
+
+    // M5: closed circuits containing special pieces sample the EXACT core
+    // CoasterPath (banked/looped frames via TrackSample.right/up); legacy
+    // closed circuits keep the locked M3 CatmullRomCurve3 equivalence, and
+    // open chains always render the legacy open curve through node centres.
+    if (closed && coaster !== null && usesSpecialPieces(nodes)) {
+      this.rebuildTrackFromPath(coaster, map);
+      return;
+    }
 
     const points = nodes.map(
       (node) => new THREE.Vector3(node.x + 0.5, node.y, node.z + 0.5),
@@ -433,6 +536,136 @@ export class CoasterRenderer {
   }
 
   /**
+   * M5 build pass for closed circuits containing special pieces: rails, ties
+   * and supports are driven ENTIRELY by the locked core `CoasterPath`
+   * (`samples` / `sampleAtDistance`) with the `right`/`up` frame vectors, so
+   * banks tilt and vertical loops invert correctly where the legacy F × up
+   * frame degenerates. Brake-zone ties get a yellow per-instance tint.
+   */
+  private rebuildTrackFromPath(coaster: Coaster, map: WorldMapContract): void {
+    const path = coaster.path;
+    const divisions = path.arcLengthDivisions;
+    const length = path.length;
+
+    // --- Twin rails (exact core samples, offset along sample.right) ----------
+    for (const side of [-1, 1] as const) {
+      const curve = new CorePathRailCurve(path, side);
+      const geometry = new THREE.TubeGeometry(
+        curve,
+        divisions,
+        RAIL_RADIUS,
+        RAIL_RADIAL_SEGMENTS,
+        true,
+      );
+      const mesh = new THREE.Mesh(geometry, this.railMaterial);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      this.trackGroup.add(mesh);
+      this.build.railMeshes.push(mesh);
+    }
+
+    // --- Cross-ties from core samples (banked/looped frames) ------------------
+    const tieCount = Math.max(1, Math.floor(length / TIE_SPACING));
+    const tieGeometry = new THREE.BoxGeometry(TIE_LENGTH, TIE_HEIGHT, TIE_WIDTH);
+    const ties = new THREE.InstancedMesh(tieGeometry, this.tieTintedMaterial, tieCount);
+    ties.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+    ties.castShadow = true;
+    ties.receiveShadow = true;
+    ties.name = 'coaster.ties';
+    const brakeColor = new THREE.Color(0xfbbf24);
+    const tieColor = new THREE.Color(COLOR_TIE);
+    let tieN = 0;
+    for (let i = 0; i < tieCount; i++) {
+      const sample = path.sampleAtDistance(((i + 0.5) / tieCount) * length);
+      if (!this.setFrameFromSample(sample)) continue;
+      this.vPoint
+        .set(sample.position.x, sample.position.y, sample.position.z)
+        .addScaledVector(this.vUp, -TIE_DROP);
+      this.basis.setPosition(this.vPoint);
+      ties.setMatrixAt(tieN, this.basis);
+      // Brakes zone: bright yellow tie; everything else keeps the wood color.
+      ties.setColorAt(tieN, sample.pieceType === 'brakes' ? brakeColor : tieColor);
+      tieN++;
+    }
+    ties.count = tieN;
+    ties.visible = tieN > 0;
+    if (tieN > 0) {
+      ties.computeBoundingSphere();
+      if (ties.instanceColor) ties.instanceColor.needsUpdate = true;
+    }
+    this.build.tieMesh = ties;
+    this.trackGroup.add(ties);
+
+    // --- Terrain-grounded supports (core sample positions) ---------------------
+    const supportCount = Math.max(1, Math.floor(length / SUPPORT_SPACING));
+    const supportGeometry = new THREE.CylinderGeometry(
+      SUPPORT_RADIUS,
+      SUPPORT_RADIUS * 1.35,
+      1,
+      8,
+      1,
+    );
+    supportGeometry.translate(0, 0.5, 0); // pivot at the column base
+    const supports = new THREE.InstancedMesh(
+      supportGeometry,
+      this.supportMaterial,
+      supportCount,
+    );
+    supports.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+    supports.castShadow = true;
+    supports.receiveShadow = true;
+    supports.name = 'coaster.supports';
+    const dummy = new THREE.Object3D();
+    let supportN = 0;
+    for (let i = 0; i < supportCount; i++) {
+      const sample = path.sampleAtDistance(((i + 0.5) / supportCount) * length);
+      const baseY = terrainHeightAt(map, sample.position.x, sample.position.z);
+      const height = sample.position.y - TIE_DROP - baseY;
+      // Inside a loop the centreline passes below its own apex but never
+      // needs a column while at/below rail level; degenerate gaps are skipped
+      // by SUPPORT_MIN_HEIGHT exactly like the legacy pass.
+      if (height < SUPPORT_MIN_HEIGHT) continue;
+      dummy.position.set(sample.position.x, baseY, sample.position.z);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(1, height, 1);
+      dummy.updateMatrix();
+      supports.setMatrixAt(supportN++, dummy.matrix);
+    }
+    supports.count = supportN;
+    supports.visible = supportN > 0;
+    if (supportN > 0) supports.computeBoundingSphere();
+    this.build.supportMesh = supports;
+    this.trackGroup.add(supports);
+  }
+
+  /**
+   * Compose `this.basis` = (R, U, −F) from a core `TrackSample`: use the
+   * locked M5 `right`/`up` vectors when present (continuous through vertical
+   * loop tangents and inverted at the apex), else fall back to the M3 frame
+   * from the tangent alone. Returns false only for degenerate input.
+   */
+  private setFrameFromSample(sample: TrackSample): boolean {
+    this.vForward.set(sample.tangent.x, sample.tangent.y, sample.tangent.z).normalize();
+    if (this.vForward.lengthSq() < 1e-12) return false;
+    if (sample.right && sample.up) {
+      this.vRight.set(sample.right.x, sample.right.y, sample.right.z);
+      this.vUp.set(sample.up.x, sample.up.y, sample.up.z);
+      if (this.vRight.lengthSq() < 1e-12 || this.vUp.lengthSq() < 1e-12) return false;
+      this.vRight.normalize();
+      this.vUp.normalize();
+    } else {
+      this.vRight.crossVectors(this.vForward, Y_AXIS);
+      if (this.vRight.lengthSq() < 1e-10) return false;
+      this.vRight.normalize();
+      this.vUp.crossVectors(this.vRight, this.vForward).normalize();
+    }
+    this.vBack.copy(this.vForward).negate();
+    // Columns (X=R, Y=U, Z=−F) form a right-handed rotation; local −Z = F.
+    this.basis.makeBasis(this.vRight, this.vUp, this.vBack);
+    return true;
+  }
+
+  /**
    * Compose `this.basis` = (R, U, −F) from the contract frame
    * (F = tangent, R = norm(F × up), U = R × F). Returns false for a
    * (near-)vertical tangent where R degenerates; the caller skips the sample.
@@ -460,6 +693,8 @@ export class CoasterRenderer {
       if (this.ghostSignature !== 'none') {
         this.ghostPad.visible = false;
         this.ghostLine.visible = false;
+        this.ghostLoop.visible = false;
+        this.ghostBrakeBar.visible = false;
         this.ghostSignature = 'none';
       }
       return;
@@ -482,6 +717,34 @@ export class CoasterRenderer {
       this.ghostPad.visible = true;
       this.ghostPad.position.set(node.x + 0.5, node.y, node.z + 0.5);
 
+      // M5 special-piece ghost visuals.
+      const dir = headingVector(node.heading);
+      this.ghostBrakeBar.visible = node.type === 'brakes';
+      if (node.type === 'bank_left' || node.type === 'bank_right') {
+        // Tilt the pad about the heading axis by the locked bank angle
+        // (positive roll = bank RIGHT = right rail lower = rotate −φ about F).
+        this.vForward.set(dir.x, 0, dir.z).normalize();
+        this.ghostPad.quaternion.setFromAxisAngle(
+          this.vForward,
+          node.type === 'bank_right' ? -TRACK_BANK_ANGLE : TRACK_BANK_ANGLE,
+        );
+      } else {
+        this.ghostPad.quaternion.identity();
+      }
+      this.ghostLoop.visible = node.type === 'vertical_loop';
+      if (node.type === 'vertical_loop') {
+        // Ring lies in the vertical plane spanned by the heading and world up
+        // (torus default plane is XY with normal +Z → rotate Z onto loop right
+        // = normalize(H × up)).
+        this.vRight.set(dir.x, 0, dir.z).cross(Y_AXIS).normalize();
+        this.ghostLoop.quaternion.setFromUnitVectors(Z_AXIS, this.vRight);
+        this.ghostLoop.position.set(
+          node.x + 0.5,
+          node.y + VERTICAL_LOOP_RADIUS,
+          node.z + 0.5,
+        );
+      }
+
       // Guide segment: previous centre → candidate centre, or a stub along
       // the first piece's heading when only the candidate point exists.
       const positions = this.ghostLinePositions;
@@ -494,7 +757,6 @@ export class CoasterRenderer {
         positions[4] = node.y;
         positions[5] = node.z + 0.5;
       } else {
-        const dir = headingVector(node.heading);
         const cx = node.x + 0.5;
         const cz = node.z + 0.5;
         positions[0] = cx - dir.x * 0.5;
@@ -533,8 +795,9 @@ export class CoasterRenderer {
         continue;
       }
       const sample = path!.sampleAtDistance(train!.carDistances[k]);
-      this.vForward.set(sample.tangent.x, sample.tangent.y, sample.tangent.z);
-      if (!this.setFrame(this.vForward)) {
+      // M5: honour the locked right/up frame (continuous + inverted at loop
+      // apexes); legacy samples fall back to the tangent-only frame.
+      if (!this.setFrameFromSample(sample)) {
         car.visible = false;
         continue;
       }

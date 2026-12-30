@@ -16,6 +16,7 @@ import {
   TRACK_CLEARANCE_Y,
   TRACK_EXIT_HEADING_DELTA,
   TRACK_HEIGHT_DELTA,
+  TRACK_PIECE_KINDS,
   type BuildRotation,
   type Coaster,
   type CoasterBuilder as CoasterBuilderContract,
@@ -50,6 +51,16 @@ function headingVector(heading: BuildRotation): { readonly dx: number; readonly 
 function normalizeHeading(degrees: number): BuildRotation {
   const wrapped = ((degrees % 360) + 360) % 360;
   return wrapped as BuildRotation;
+}
+
+/** Runtime guard for the closed 11-member M5 track piece palette. */
+function isTrackPieceKind(value: unknown): value is TrackPieceType {
+  return typeof value === 'string' && (TRACK_PIECE_KINDS as readonly string[]).includes(value);
+}
+
+/** Runtime guard for the quarter-turn build headings. */
+function isBuildRotation(value: unknown): value is BuildRotation {
+  return value === 0 || value === 90 || value === 180 || value === 270;
 }
 
 /** True when (x, z) are integer tile indices inside the 32 × 32 map. */
@@ -247,6 +258,20 @@ export class CoasterBuilder implements CoasterBuilderContract {
     }
 
     const chainLength = this.nodes.length;
+    // Runtime input validation: unsupported piece strings and non-quarter-turn
+    // headings are rejected gracefully without touching the chain or map.
+    if (!isTrackPieceKind(type)) {
+      return {
+        error: chainLength === 0 ? 'must-start-with-station' : 'heading-mismatch',
+        node: null,
+        clearance: null,
+        closesCircuit: false,
+      };
+    }
+    if (!isBuildRotation(heading)) {
+      return { error: 'heading-mismatch', node: null, clearance: null, closesCircuit: false };
+    }
+
     const last = chainLength > 0 ? this.nodes[chainLength - 1] : null;
     const tileMaxY = maxTerrainCornerY(this.map, x, z);
     const clearanceThreshold = tileMaxY + TRACK_CLEARANCE_Y;

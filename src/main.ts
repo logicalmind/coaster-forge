@@ -1,31 +1,39 @@
 /**
  * CoasterForge — application entry point (Lane 3, T1.3; M2 build tools T2.3;
- * M3 coaster builder wiring T3.3; M4 ride operations wiring T4.3).
+ * M3 coaster builder wiring T3.3; M4 ride operations wiring T4.3; M5 park
+ * expansion wiring T5.3).
  *
  * Wires the lanes together:
- *   • `WorldMap` (src/core/grid)              — terrain + path/stall/track truth (Lane 1)
+ *   • `WorldMap` (src/core/grid)              — terrain + path/stall/track/scenery truth (Lane 1, T5.1)
  *   • `EconomyManager` (src/core/economy)     — cash ledger (Lane 1)
  *   • `GuestManager` (src/core/guests)        — deterministic guest sim (Lane 1)
- *   • `CoasterBuilder` / `CoasterPhysics`     — circuit chain + 1D physics (Lane 1, T3.1)
+ *   • `CoasterBuilder` / `CoasterPhysics`     — circuit chain + 1D physics (Lane 1, T3.1/T5.1)
  *   • `CoasterOperations` (src/core/coaster)  — M4 ride lifecycle: T4.1
  *     queue/boarding/riding, booth pairs, open/close (Lane 1)
- *   • `SceneManager` (src/render)             — WebGL diorama + camera + coaster view (Lane 2)
+ *   • `FlatRideManager` (src/core/rides)      — M5 flat-ride placement, queues,
+ *     boarding, cycles and revenue (Lane 1, T5.1)
+ *   • `SceneManager` (src/render)             — WebGL diorama + camera + coaster
+ *     + flat-ride/scenery views (Lane 2)
  *   • `HudOverlay` + `RideInspector` (src/ui) — frosted-glass HUD + floating ride card (Lane 3)
  *
  * Responsibilities owned here:
  *   • fixed-step simulation clock (sim time advances in PHYSICS_DT = 0.016 s
  *     steps scaled by the selected speed; `GuestManager.tick`,
- *     `CoasterOperations.tick` AND `CoasterPhysics.tick` each run once per
- *     fixed step — guests → operations → physics — with that constant;
- *     rendering uses the real frame delta);
+ *     `FlatRideManager.tick`, `CoasterOperations.tick` AND
+ *     `CoasterPhysics.tick` each run once per fixed step — guests →
+ *     flatRides → operations → physics — with that constant; rendering uses
+ *     the real frame delta);
  *   • input routing: WASD / right-drag pan, Q/E camera rotate, R build /
  *     booth rotation, wheel zoom, Ctrl+Z undo (gated to coaster mode), Esc
- *     cancels booth placement or exits coaster mode, and pointer tile picking
- *     (plus hover ghost previews) that dispatches the active HUD tool;
+ *     cancels booth placement, flat-ride selection or exits coaster mode, and
+ *     pointer tile picking (plus hover ghost previews) that dispatches the
+ *     active HUD tool — the Inspect tool also picks flat rides by tile for
+ *     inspection/pricing;
  *   • economy rules: check `EconomyManager.canAfford(cost)` BEFORE an edit or
  *     placement, then charge exactly the contract cost (`TERRAIN_EDIT_COST`,
- *     `BUILD_TOOL_COSTS`) only after the map reports success (M3 building and
- *     test runs are free — no money moves; M4 booths are free too);
+ *     `BUILD_TOOL_COSTS`, `FLAT_RIDE_BUILD_COSTS`, `SCENERY_BUILD_COSTS`)
+ *     only after the map/manager reports success (M3 building and test runs
+ *     are free — no money moves; M4 booths are free too);
  *   • coaster wiring: builder placement → closure detection →
  *     `physics.setCoaster(coaster)` (auto-dispatches the free test train) →
  *     `physics.tick(PHYSICS_DT)` per fixed step; undo/clear release the
@@ -38,6 +46,12 @@
  *     is stranded, and phase changes are announced once each through the
  *     polite live region. The M3 free test run is preserved only while the
  *     ride phase is 'closed'.
+ *   • flat rides + scenery (M5/T5.3): `flatRides` is constructed with the
+ *     locked `new FlatRideManager(park, economy)` contract and bound one-way
+ *     with `bindGuests(guests)`; flat rides and scenery are placed through
+ *     the categorized dock with the same affordability-then-charge rule;
+ *     selecting a flat ride with Inspect opens its inspector card (tile
+ *     pricing, ratings, totals, remove).
  */
 
 import { WorldMap } from './core/grid/WorldMap';
@@ -46,29 +60,41 @@ import { GuestManager } from './core/guests/GuestManager';
 import { CoasterBuilder } from './core/coaster/CoasterBuilder';
 import { CoasterOperations } from './core/coaster/CoasterOperations';
 import { CoasterPhysics } from './core/coaster/CoasterPhysics';
+import { FlatRideManager } from './core/rides/FlatRideManager';
 import { SceneManager } from './render/SceneManager';
 import {
   BUILD_ROTATIONS,
   BUILD_TOOL_COSTS,
+  FLAT_RIDE_BUILD_COSTS,
   PHYSICS_DT,
+  SCENERY_BUILD_COSTS,
   TERRAIN_EDIT_COST,
 } from './core/types';
 import type {
   BuildRotation,
-  BuildToolMode,
   CoasterView,
+  ExpansionBuildToolMode,
+  FlatRideType,
   GridPos,
-  RideMap,
+  ParkExpansionMap,
   RidePhase,
+  SceneryType,
   SimSpeed,
   StallType,
   TrackNode,
-  TrackPieceType,
+  TrackPieceKind,
   TrackPlacementError,
   TrackPreview,
   TrainState,
 } from './core/types';
-import { HudOverlay, describePlacementError, PIECE_LABELS } from './ui/HudOverlay';
+import {
+  HudOverlay,
+  describePlacementError,
+  describePieceLabel,
+  FLAT_RIDE_LABELS,
+  PIECE_LABELS,
+  SCENERY_LABELS,
+} from './ui/HudOverlay';
 import type { HudCoasterState } from './ui/HudOverlay';
 import { RideInspector } from './ui/RideInspector';
 
@@ -103,13 +129,16 @@ const FACING_NAMES: Record<BuildRotation, string> = {
 
 interface SelectionState {
   simSpeed: SimSpeed;
-  toolMode: BuildToolMode;
+  /** M5: closed expansion tool union (terrain/builds + flat rides + scenery). */
+  toolMode: ExpansionBuildToolMode;
   buildRotation: BuildRotation;
   elapsedSeconds: number;
   /** M3: coaster builder palette/tool active. */
   coasterActive: boolean;
-  /** M3: track piece type selected in the palette. */
-  coasterPiece: TrackPieceType;
+  /** M3/M5: track piece kind selected in the closed-union palette. */
+  coasterPiece: TrackPieceKind;
+  /** M5: flat ride selected by tile (Inspect tool), or null. */
+  selectedFlatRideId: number | null;
 }
 
 /**
@@ -138,9 +167,9 @@ function bootstrap(): void {
   // --- Lanes 1 & 2: simulation truth + renderer -----------------------------
   const world = new WorldMap();
   const economy = new EconomyManager();
-  // T3.1 widens WorldMap to the CoasterMap contract (track-tile occupancy);
-  // T4.1 (M4) adds the ride booth-pair occupancy surface → RideMap.
-  const park: RideMap = world;
+  // T3.1 widened WorldMap to CoasterMap; T4.1 to RideMap; T5.1 (M5) adds the
+  // ParkExpansionMap surface (tile reservations + scenery placement).
+  const park: ParkExpansionMap = world;
   const guests = new GuestManager(park, economy);
 
   // --- M3: coaster builder + deterministic 1D physics -----------------------
@@ -154,6 +183,14 @@ function bootstrap(): void {
   const operations = new CoasterOperations(park, economy, physics);
   operations.bindGuests(guests);
 
+  // --- M5: flat-ride manager (T5.3 wiring) -----------------------------------
+  // Locked contract: `new FlatRideManager(park, economy)` followed by the
+  // one-way `bindGuests(guests)` binding (flatRides → guests only). The
+  // manager never moves money: placement charges happen in the dispatch
+  // functions below, after `placeFlatRide` reports success.
+  const flatRides = new FlatRideManager(park, economy);
+  flatRides.bindGuests(guests);
+
   /** Latest hover ghost preview (null when nothing is hovered / inactive). */
   let hoverPreview: TrackPreview | null = null;
 
@@ -166,13 +203,16 @@ function bootstrap(): void {
   };
 
   // T4.2: the 5th argument is the read-only ride-operations particle view
-  // (queue / boarding / riding / booth markers); rendering stays read-only.
+  // (queue / boarding / riding / booth markers); T5.3 adds the 6th argument —
+  // the read-only flat-ride view (Lane 2's FlatRideRenderer consumes it);
+  // rendering stays read-only.
   const scene = new SceneManager(
     sceneRoot,
     park,
     guests,
     coasterView,
     operations,
+    flatRides,
   );
   const camera = scene.camera;
   const canvas = scene.canvas;
@@ -185,6 +225,7 @@ function bootstrap(): void {
     elapsedSeconds: 0,
     coasterActive: false,
     coasterPiece: 'station',
+    selectedFlatRideId: null,
   };
 
   /**
@@ -412,8 +453,10 @@ function bootstrap(): void {
       onToolSelected: (tool) => {
         selection.toolMode = tool;
         // Any tool switch takes the map pointer away from booth placement
-        // and the track builder.
+        // and the track builder; switching off Inspect also clears any
+        // flat-ride selection (the inspector returns to the coaster card).
         if (booth.active) exitBoothMode();
+        if (tool !== 'inspect') selection.selectedFlatRideId = null;
         if (selection.coasterActive) {
           selection.coasterActive = false;
           hoverPreview = null;
@@ -485,6 +528,40 @@ function bootstrap(): void {
     },
     onUndoTrack: () => handleUndo(),
     onClearTrack: () => handleClear(),
+    // --- M5: flat-ride inspector handlers (T5.3) -------------------------------
+    onFlatRidePriceRequested: (price) => {
+      const rideId = selection.selectedFlatRideId;
+      if (rideId === null) return;
+      if (flatRides.setTicketPrice(rideId, price)) {
+        hud.announce(`Ticket price set to $${price} per rider.`);
+      } else {
+        hud.announce(
+          'Could not change the ticket price — the ride may have been removed.',
+        );
+      }
+    },
+    onFlatRideRemove: () => {
+      const rideId = selection.selectedFlatRideId;
+      if (rideId === null) return;
+      const ride = flatRides.getFlatRide(rideId);
+      if (ride === null) {
+        selection.selectedFlatRideId = null;
+        return;
+      }
+      const label = FLAT_RIDE_LABELS[ride.type];
+      if (!flatRides.removeFlatRide(rideId)) {
+        hud.announce(`Could not remove the ${label}.`);
+        return;
+      }
+      selection.selectedFlatRideId = null;
+      hud.announce(
+        `${label} removed — queued guests released and the footprint freed.`,
+      );
+    },
+    onFlatRideClosed: () => {
+      // 'Show coaster' — return the card to the coaster view.
+      selection.selectedFlatRideId = null;
+    },
   });
 
   // --- Coaster chain ↔ physics binding ---------------------------------------
@@ -541,7 +618,7 @@ function bootstrap(): void {
     coasterIssue = null;
     syncCoasterToPhysics();
     hud.announce(
-      `Removed ${PIECE_LABELS[removed.type]} at ${removed.x}, ${removed.z}.`,
+      `Removed ${describePieceLabel(removed.type)} at ${removed.x}, ${removed.z}.`,
     );
   }
 
@@ -637,6 +714,86 @@ function bootstrap(): void {
   /** Current invalid-placement reason surfaced in the HUD guidance row. */
   let coasterIssue: TrackPlacementError | null = null;
 
+  // --- M5: flat rides + scenery dispatch (T5.3) ---------------------------------
+  // Same economy rule as every other tool: `canAfford` BEFORE the placement,
+  // charge exactly the contract cost only after the manager/map reports
+  // success. FlatRideManager places the 2×2 footprint + booths atomically;
+  // WorldMap.placeScenery places one decorative tile.
+
+  /** Inspect tool: pick a flat ride by tile and open its inspector card. */
+  function dispatchInspectAt(x: number, z: number): void {
+    const ride = flatRides.getFlatRideAt(x, z);
+    if (ride === null) {
+      // Nothing selected there — clear any stale selection so the card
+      // returns to the coaster view. Inspect never mutates the park.
+      selection.selectedFlatRideId = null;
+      return;
+    }
+    if (selection.selectedFlatRideId === ride.id) return;
+    selection.selectedFlatRideId = ride.id;
+    hud.announce(
+      `${FLAT_RIDE_LABELS[ride.type]} #${ride.id} selected — set its ticket price in the inspector.`,
+    );
+  }
+
+  function dispatchFlatRideAt(x: number, z: number, type: FlatRideType): void {
+    const cost = FLAT_RIDE_BUILD_COSTS[type];
+    const rotation = selection.buildRotation;
+    if (!flatRides.canPlaceFlatRide(x, z, type, rotation)) {
+      hud.announce(
+        `A ${FLAT_RIDE_LABELS[type]} needs a flat 2×2 footprint with connected path ` +
+          'access — try another spot or rotate with R.',
+      );
+      return;
+    }
+    if (!economy.canAfford(cost)) {
+      hud.announce(
+        `Not enough cash — a ${FLAT_RIDE_LABELS[type]} costs $${cost}.`,
+      );
+      return;
+    }
+    const ride = flatRides.placeFlatRide(x, z, type, rotation);
+    if (ride === null) {
+      // canPlaceFlatRide passed but placement still refused (defensive):
+      // no money moved, nothing to roll back.
+      hud.announce(
+        `Could not place the ${FLAT_RIDE_LABELS[type]} there — try another spot.`,
+      );
+      return;
+    }
+    if (
+      economy.spend(cost, 'build', `Build ${FLAT_RIDE_LABELS[type]}`)
+    ) {
+      hud.announce(
+        `${FLAT_RIDE_LABELS[type]} built at ${x}, ${z} facing ` +
+          `${FACING_NAMES[rotation]} for $${cost}. ` +
+          'Inspect it to set the ticket price.',
+      );
+    }
+  }
+
+  function dispatchSceneryAt(x: number, z: number, type: SceneryType): void {
+    const cost = SCENERY_BUILD_COSTS[type];
+    if (!economy.canAfford(cost)) {
+      hud.announce(
+        `Not enough cash — ${SCENERY_LABELS[type]} costs $${cost}.`,
+      );
+      return;
+    }
+    const placed = park.placeScenery(x, z, type, selection.buildRotation);
+    if (placed === null) {
+      hud.announce(
+        'Scenery needs an empty decorative tile — try another spot.',
+      );
+      return;
+    }
+    if (economy.spend(cost, 'build', `Place ${SCENERY_LABELS[type]}`)) {
+      hud.announce(
+        `${SCENERY_LABELS[type]} placed at ${x}, ${z} for $${cost}.`,
+      );
+    }
+  }
+
   /** Entry heading for the candidate piece: chain exit heading once open. */
   function candidateHeading(): BuildRotation {
     const hint = builder.getNextPlacement();
@@ -701,7 +858,12 @@ function bootstrap(): void {
       return;
     }
     const tool = selection.toolMode;
-    if (tool === 'inspect') return; // inspect never mutates
+    if (tool === 'inspect') {
+      // Inspect never mutates the park — it picks flat rides by tile so the
+      // inspector can show/price them (T5.3).
+      dispatchInspectAt(x, z);
+      return;
+    }
     if (tool === 'raise' || tool === 'lower') {
       dispatchTerrainTool(x, z, tool);
       return;
@@ -710,7 +872,19 @@ function bootstrap(): void {
       dispatchPathTool(x, z);
       return;
     }
-    dispatchStallTool(x, z, tool); // burger | drinks | restroom
+    if (tool === 'burger' || tool === 'drinks' || tool === 'restroom') {
+      dispatchStallTool(x, z, tool);
+      return;
+    }
+    if (
+      tool === 'ferris_wheel' ||
+      tool === 'swing_carousel' ||
+      tool === 'drop_tower'
+    ) {
+      dispatchFlatRideAt(x, z, tool);
+      return;
+    }
+    dispatchSceneryAt(x, z, tool); // tree_pine | tree_oak | fountain | bench | lamp
   }
 
   // --- Keyboard: WASD pan (held), Q/E camera rotate, R build rotate, --------
@@ -758,6 +932,12 @@ function bootstrap(): void {
         selection.coasterActive = false;
         hoverPreview = null;
         coasterIssue = null;
+        return;
+      }
+      if (selection.selectedFlatRideId !== null) {
+        // Esc also clears the flat-ride selection (card → coaster view).
+        selection.selectedFlatRideId = null;
+        announceAfterHud('Flat-ride selection cleared.');
       }
       return;
     }
@@ -931,9 +1111,12 @@ function bootstrap(): void {
       while (simAccumulator >= FIXED_STEP) {
         simAccumulator -= FIXED_STEP;
         selection.elapsedSeconds += FIXED_STEP;
-        // Locked M4 step order: guests → operations → physics, so a batch
-        // dispatched in operations.tick advances on the same fixed step.
+        // Locked M5 step order: guests → flatRides → operations → physics,
+        // so flat-ride cycles/invites claim affinity guests before the
+        // coaster tick, and a batch dispatched in any manager advances on
+        // the same fixed step (docs/TASKS_EXPANSION.md determinism rule).
         guests.tick(PHYSICS_DT);
+        flatRides.tick(PHYSICS_DT);
         operations.tick(PHYSICS_DT);
         physics.tick(PHYSICS_DT);
       }
@@ -976,11 +1159,27 @@ function bootstrap(): void {
     }
     // Floating inspector: read-only snapshot with change-cached DOM writes;
     // no live-region writes from here (announcements stay discrete, above).
+    // T5.3: the snapshot also carries the selected flat ride (or null) plus
+    // its aggregate stats; a stale id self-heals to the coaster card.
+    if (
+      selection.selectedFlatRideId !== null &&
+      flatRides.getFlatRide(selection.selectedFlatRideId) === null
+    ) {
+      selection.selectedFlatRideId = null;
+    }
+    const selectedFlatRide =
+      selection.selectedFlatRideId === null
+        ? null
+        : flatRides.getFlatRide(selection.selectedFlatRideId);
     inspector.update({
       view: operations,
       canOpen: operations.canOpen(),
       nodeCount: coasterNodeCount,
       booth,
+      flatRide: selectedFlatRide,
+      // The locked contract exposes flat-ride totals as one park-wide
+      // aggregate (`flatRides.stats`); there are no per-ride counters.
+      flatRideStats: flatRides.stats,
     });
     scene.update(frameDt);
 
