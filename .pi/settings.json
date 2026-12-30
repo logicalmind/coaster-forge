@@ -1,0 +1,9 @@
+{
+  "subagents": {
+    "defaultTimeoutMs": 300000,
+    "globalConcurrencyLimit": 3,
+    "parallel": {
+      "concurrency": 3
+    }
+  }
+}

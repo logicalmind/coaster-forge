@@ -1,0 +1,24 @@
+{
+  "globalConcurrencyLimit": 3,
+  "defaultTimeoutMs": 300000,
+  "parallel": {
+    "concurrency": 3
+  },
+  "agentOverrides": {
+    "worker1": {
+      "provider": "opencode-go",
+      "model": "deepseek-v4.1-flash",
+      "thinking": "high"
+    },
+    "worker2": {
+      "provider": "Splash-JJMac128",
+      "model": "QFN",
+      "thinking": "medium"
+    },
+    "worker3": {
+      "provider": "Splash-JJMac64",
+      "model": "Qwen4-35B-A3B",
+      "thinking": "low"
+    }
+  }
+}

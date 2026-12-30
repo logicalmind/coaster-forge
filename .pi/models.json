@@ -1,0 +1,67 @@
+{
+  "providers": {
+    "opencode-go": {
+      "baseUrl": "https://opencode.ai/zen/v1",
+      "api": "openai-completions",
+      "apiKey": "OPENCODE_GO_KEY",
+      "models": [
+        {
+          "id": "deepseek-v4.1-flash",
+          "name": "DeepSeek V4.1 Flash (OpenCode Go)",
+          "reasoning": true,
+          "input": ["text"],
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "contextWindow": 131072,
+          "maxTokens": 16384
+        }
+      ]
+    },
+    "Splash-JJMac128": {
+      "baseUrl": "http://JJMac128:8000/v1",
+      "api": "openai-completions",
+      "apiKey": "SPLASH_API_KEY",
+      "models": [
+        {
+          "id": "QFN",
+          "name": "QFN (Splash JJMac128)",
+          "reasoning": true,
+          "input": ["text"],
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "contextWindow": 262144,
+          "maxTokens": 32768
+        }
+      ]
+    },
+    "Splash-JJMac64": {
+      "baseUrl": "http://JJMac64:8000/v1",
+      "api": "openai-completions",
+      "apiKey": "SPLASH_API_KEY",
+      "models": [
+        {
+          "id": "Qwen4-35B-A3B",
+          "name": "Qwen4 35B A3B (Splash JJMac64)",
+          "reasoning": true,
+          "input": ["text"],
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "contextWindow": 131072,
+          "maxTokens": 16384
+        }
+      ]
+    }
+  }
+}
