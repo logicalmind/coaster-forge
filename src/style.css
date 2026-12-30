@@ -320,7 +320,8 @@ body {
    `hidden` attribute must win over the flex display rules below. */
 
 .hud button[hidden],
-.hud-coaster[hidden] {
+.hud-coaster[hidden],
+.hud-coaster-row[hidden] {
   display: none;
 }
 
@@ -1417,5 +1418,193 @@ body {
   /* M7: the objective pill gets its own wrapped row inside the dock. */
   .hud-group--objective {
     flex-basis: 100%;
+  }
+}
+/* --- M9 T9.3: builder tabs + Blueprints catalog row -------------------------
+   Two-tab structure inside the coaster panel ('Track pieces' palette vs the
+   one-click Blueprints ghost mode). The tab/blueprint buttons are native
+   aria-pressed toggles and inherit the shared .hud button styling above; only
+   the segmented tab row and the blueprint cost chips need extra rules. */
+
+.hud-coaster-tabs {
+  gap: 2px;
+}
+
+.hud-coaster-tabs button {
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 12px;
+}
+
+.hud-blueprint-row button .hud-coaster-chip {
+  margin-left: 6px;
+}
+
+/* --- M9 T9.3: Finances & Marketing native dialog ----------------------------
+   Frosted-glass `<dialog>` (showModal) with four labelled sections: admission
+   fee stepper, bank loan actions, the monthly cash-flow SVG chart (decorative
+   — its semantic table alternative is visually hidden) and the marketing
+   campaign cards. Responsive containment: the dialog scrolls internally and
+   the campaign cards collapse to one column on narrow viewports. */
+
+.cf-finance-modal {
+  width: min(640px, calc(100vw - 32px));
+}
+
+.cf-finance-section {
+  margin: 0 0 14px;
+  padding: 0;
+  border: 0;
+  min-inline-size: 0;
+}
+
+.cf-finance-section h3,
+.cf-finance-campaigns legend {
+  margin: 0 0 6px;
+  padding: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.cf-finance-note {
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+/* Admission fee stepper. */
+.cf-finance-fee-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.cf-finance-fee-value {
+  min-width: 72px;
+  text-align: center;
+  font-size: 18px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.cf-btn--step {
+  min-width: 56px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Bank loan. */
+.cf-finance-loan-readout {
+  margin: 0 0 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.cf-finance-loan-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Monthly cash-flow chart (decorative SVG + hidden semantic table). */
+.cf-finance-chart {
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.5);
+  padding: 8px;
+}
+
+.cf-finance-chart-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.cf-finance-chart-baseline {
+  stroke: rgba(148, 163, 184, 0.4);
+  stroke-width: 1;
+}
+
+.cf-finance-bar--income {
+  fill: #34d399;
+}
+
+.cf-finance-bar--expense {
+  fill: #f87171;
+}
+
+.cf-finance-chart-net {
+  fill: var(--text-primary);
+  font-size: 6.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.cf-finance-chart-month {
+  fill: var(--text-muted);
+  font-size: 6px;
+}
+
+/* Marketing campaigns. */
+.cf-finance-campaign-status {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.cf-finance-campaign-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.cf-finance-campaign-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  background: rgba(30, 41, 59, 0.55);
+}
+
+.cf-finance-campaign-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cf-finance-campaign-name {
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.cf-finance-campaign-effect {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  flex: 1;
+}
+
+.cf-finance-launch {
+  align-self: flex-start;
+  min-height: 36px;
+  padding: 6px 14px;
+  font-size: 12px;
+}
+
+.cf-finance-cancel {
+  border-color: rgba(248, 113, 113, 0.5);
+}
+
+@media (max-width: 640px) {
+  /* Campaign cards stack full-width on narrow viewports; the dialog already
+     scrolls internally (.cf-dialog overflow-y). */
+  .cf-finance-campaign-row {
+    grid-template-columns: 1fr;
   }
 }

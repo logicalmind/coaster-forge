@@ -2,13 +2,15 @@
  * CoasterForge — Frosted-glass HUD overlay (Lane 3, T1.3; M2 build tools T2.3;
  * M3 coaster builder dock T3.3; M4 ride operations T4.3; M5 park expansion
  * T5.3; M6 park rating badge & staff drawer toggle T6.3; M8 audio controls
- * T8.3).
+ * T8.3; M9 finances button + builder Blueprints tab T9.3).
  *
  * Builds and maintains the glass panels declared in `index.html`:
  *   • top bar  — Cash / Guests / Park Rating (0–999) stat chips + Pause / 1× /
  *                3× speed buttons + the Staff & Guest Thoughts drawer toggle
  *                (native disclosure button with `aria-expanded` / `aria-controls`;
  *                the drawer itself is owned by `src/ui/StaffPanel.ts`)
+ *                + M9 T9.3 Finances & Marketing dialog trigger (native
+ *                `<dialog>`, owned by `src/ui/FinanceModal.ts`)
  *                + M8 T8.3 audio controls: a native mute toggle and a native
  *                labeled master-volume `<input type="range">` (accent-colored,
  *                focus-visible). The group is revealed by `setAudioControls()`
@@ -26,6 +28,12 @@
  *                Brakes / vertical loop), next tile/heading guidance,
  *                invalid-placement status, circuit ratings, test-train state,
  *                and Undo / Clear / Run-test controls.
+ *                M9 T9.3 adds a two-tab structure — 'Track pieces' (the
+ *                palette above) and 'Blueprints' (one toggle button per
+ *                locked catalog blueprint with its exact estimated cost, plus
+ *                a rotate control exposing the R key) — with the guidance row
+ *                and chips repurposed for the live blueprint preview verdict
+ *                (cost, calibrated ratings, exact placement-error cause).
  *
  * The overlay is pure presentation: it owns no simulation truth. `main.ts`
  * feeds it a read-only `HudCoasterState` snapshot each frame via `update()`
@@ -53,9 +61,13 @@ import {
 } from '../core/types';
 import type {
   AudioEvent,
+  BlueprintId,
+  BlueprintPlacementError,
   BuildRotation,
+  CoasterBlueprint,
   CoasterParkState,
   CoasterPickerState,
+  CoasterRatings,
   ExpansionBuildToolMode,
   FlatRideType,
   ScenarioView,
@@ -127,6 +139,22 @@ export interface HudCoasterState
   /** M7 T7.3: true while the Research & development drawer is open. */
   readonly researchPanelOpen: boolean;
   /**
+   * M9 T9.3: which builder tab is active — 'pieces' shows the track-piece
+   * palette, 'blueprints' switches the builder into one-click blueprint ghost
+   * mode (hover preview + click placement, R rotates the ghost).
+   */
+  readonly builderTab: HudBuilderTab;
+  /** M9 T9.3: currently selected blueprint id, or null when none selected. */
+  readonly activeBlueprintId: BlueprintId | null;
+  /** M9 T9.3: current blueprint rotation (R cycles BUILD_ROTATIONS). */
+  readonly blueprintRotation: BuildRotation;
+  /**
+   * M9 T9.3: live preview status of the selected blueprint at the hover
+   * anchor (cost/ratings/validity/research gate), or null when blueprint mode
+   * is off or there is no hover anchor yet.
+   */
+  readonly blueprintStatus: HudBlueprintStatus | null;
+  /**
    * M8 T8.3: diagnostic snapshot of the audio events drained from
    * `SimulationEngine.drainAudioEvents()` this frame (the engine owns the
    * authoritative queue; the array is a read-only observation for tests and
@@ -156,6 +184,14 @@ export interface HudHandlers {
   onSaveRequested(): void;
   /** M7 T7.3: open the load-park dialog. */
   onLoadRequested(): void;
+  /** M9 T9.3: open the Finances & Marketing dialog (native `<dialog>`). */
+  onFinancesRequested(): void;
+  /** M9 T9.3: switch the coaster builder tab (palette ↔ blueprint ghost mode). */
+  onBuilderTabSelected(tab: HudBuilderTab): void;
+  /** M9 T9.3: select a blueprint in the Blueprints tab. */
+  onBlueprintSelected(id: BlueprintId): void;
+  /** M9 T9.3: rotate the blueprint ghost (R key or the dock rotate control). */
+  onBlueprintRotateRequested(): void;
   /** M3: undo the most recently placed track piece. */
   onUndoRequested(): void;
   /** M3: clear the whole coaster chain. */
@@ -303,6 +339,76 @@ export function describePlacementError(error: TrackPlacementError): string {
   return PLACEMENT_ERROR_MESSAGES[error];
 }
 
+/**
+ * M9 T9.3: human-readable status for each locked `BlueprintPlacementError`,
+ * shared by the Blueprints tab guidance row and main.ts click announcements
+ * (single source of truth — same pattern as `PLACEMENT_ERROR_MESSAGES`).
+ * `insufficient-funds` takes the exact catalog cost when supplied.
+ */
+export const BLUEPRINT_PLACEMENT_ERROR_MESSAGES: Readonly<
+  Record<BlueprintPlacementError, string>
+> = {
+  'invalid-blueprint': 'That blueprint is not in the catalog.',
+  'invalid-rotation': 'The blueprint rotation is invalid — press R to rotate it.',
+  'invalid-anchor': 'Hover a park tile to place the blueprint.',
+  'out-of-bounds':
+    'The blueprint footprint runs outside the park — pick a more central spot.',
+  'existing-track':
+    'There is already track here — blueprints never replace existing track. Clear or undo it first.',
+  'tile-occupied':
+    'Some blueprint tiles are occupied by paths, stalls or scenery — clear them first.',
+  water: 'The blueprint cannot be built over water.',
+  'terrain-clearance':
+    'Not enough clearance above the terrain for part of the blueprint.',
+  'research-locked':
+    'This blueprint needs track specials that are still locked behind R&D.',
+  'insufficient-funds':
+    'Not enough cash for this blueprint — check the Finances dialog for a loan.',
+};
+
+/**
+ * Map a locked blueprint placement error to its spoken/visible description.
+ * `cost` (the exact catalog/preview cost) enriches the `insufficient-funds`
+ * message so the player sees the precise price they cannot cover.
+ */
+export function describeBlueprintPlacementError(
+  error: BlueprintPlacementError,
+  cost?: number,
+): string {
+  if (error === 'insufficient-funds' && typeof cost === 'number' && Number.isFinite(cost)) {
+    return `Not enough cash — the blueprint costs $${Math.round(cost).toLocaleString('en-US')}.`;
+  }
+  return BLUEPRINT_PLACEMENT_ERROR_MESSAGES[error];
+}
+
+/**
+ * M9 T9.3: the coaster builder dock has two tabs — the M3/M5 track-piece
+ * palette and the M9 one-click Blueprints ghost mode.
+ */
+export type HudBuilderTab = 'pieces' | 'blueprints';
+
+/**
+ * M9 T9.3: live status of the selected blueprint (derived every frame by
+ * main.ts from `BlueprintCatalog.preview` at the current hover anchor):
+ * catalog facts (name/description/cost/ratings) + the preview verdict
+ * (valid/error/affordable/researchAvailable/rotation). `null` means blueprint
+ * mode is off or there is no hover anchor yet.
+ */
+export interface HudBlueprintStatus {
+  readonly blueprintId: BlueprintId;
+  readonly name: string;
+  readonly description: string;
+  /** Exact runtime piece cost (Σ BLUEPRINT_PIECE_COSTS over nodes). */
+  readonly cost: number;
+  /** Actual calibrated ratings for the rotated nodes, or null. */
+  readonly ratings: CoasterRatings | null;
+  readonly valid: boolean;
+  readonly error: BlueprintPlacementError | null;
+  readonly affordable: boolean;
+  readonly researchAvailable: boolean;
+  readonly rotation: BuildRotation;
+}
+
 /** Inline SVG icon set — procedural, decorative, hidden from assistive tech. */
 const ICONS = {
   coin: '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v10M15 9.5c-.7-1-1.8-1.5-3-1.5-1.7 0-3 .9-3 2.25S10.3 12.5 12 12.5s3 .9 3 2.25-1.3 2.25-3 2.25c-1.2 0-2.3-.5-3-1.5"/></svg>',
@@ -389,6 +495,11 @@ const ICONS = {
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h11l3 3v15H5Z"/><path d="M8 3v5h7V3"/><rect x="8" y="13" width="8" height="5"/></svg>',
   load:
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M12 16V9M8.5 12.5 12 9l3.5 3.5"/></svg>',
+  // --- M9 finances & marketing / blueprint controls (procedural, decorative) ---
+  finance:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9.5 12 4l9 5.5"/><path d="M5 10v7M9.5 10v7M14.5 10v7M19 10v7"/><path d="M3 20h18"/></svg>',
+  blueprint:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="2"/><path d="M3.5 9h17M9 3.5v17" stroke-width="1.2"/><path d="M12 16c2.5 0 2.5-4 5-4"/><circle cx="12" cy="16" r="1.2"/></svg>',
 } as const;
 
 function formatCash(cash: number): string {
@@ -440,6 +551,17 @@ export class HudOverlay {
   private readonly undoButton: HTMLButtonElement;
   private readonly clearButton: HTMLButtonElement;
   private readonly runTestButton: HTMLButtonElement;
+  // --- M9 T9.3 blueprint tab elements ------------------------------------------
+  /** The four locked catalog blueprints (from `BlueprintCatalog.blueprints`). */
+  private readonly blueprintDefs: readonly CoasterBlueprint[];
+  /** Builder tab toggle buttons ('pieces' / 'blueprints'). */
+  private readonly builderTabButtons: ReadonlyMap<HudBuilderTab, HTMLButtonElement>;
+  /** The M3/M5 track-piece palette row (hidden while the Blueprints tab is active). */
+  private readonly paletteRow: HTMLElement;
+  /** The M9 blueprint catalog row (hidden unless the Blueprints tab is active). */
+  private readonly blueprintRow: HTMLElement;
+  /** One toggle button per catalog blueprint id. */
+  private readonly blueprintButtons: ReadonlyMap<BlueprintId, HTMLButtonElement>;
 
   /** Rendered-value cache: DOM writes happen only on change. */
   private lastCash: number | null = null;
@@ -468,15 +590,25 @@ export class HudOverlay {
   private lastCoasterActive: boolean | null = null;
   private lastPiece: TrackPieceKind | null = null;
   private lastNodeCount: number | null = null;
-  private lastRatingsKey: string | null = null;
+  /** M9 T9.3: shared chips cache key (includes the active builder tab). */
+  private lastChipKey: string | null = null;
   private lastTrainKey: string | null = null;
   private lastHintKey: string | null = null;
+  /** M9 T9.3: change caches for the builder tab / blueprint controls. */
+  private lastBuilderTab: HudBuilderTab | null = null;
+  private lastBlueprintId: BlueprintId | null = null;
+  private lastBlueprintRotation: BuildRotation | null = null;
   /** True until the first update() so initial state is never announced. */
   private primed = false;
 
-  constructor(mount: HudMount, handlers: HudHandlers) {
+  constructor(
+    mount: HudMount,
+    handlers: HudHandlers,
+    blueprints: readonly CoasterBlueprint[] = [],
+  ) {
     this.mount = mount;
     this.handlers = handlers;
+    this.blueprintDefs = blueprints;
 
     const top = this.buildTopBar(mount.top);
     this.cashValue = top.cashValue;
@@ -507,6 +639,10 @@ export class HudOverlay {
     this.undoButton = panel.undoButton;
     this.clearButton = panel.clearButton;
     this.runTestButton = panel.runTestButton;
+    this.builderTabButtons = panel.builderTabButtons;
+    this.paletteRow = panel.paletteRow;
+    this.blueprintRow = panel.blueprintRow;
+    this.blueprintButtons = panel.blueprintButtons;
   }
 
   // --- Construction ---------------------------------------------------------
@@ -620,6 +756,24 @@ export class HudOverlay {
       listenerOptions,
     );
 
+    // M9 T9.3: Finances & Marketing dialog trigger (native `<dialog>` built
+    // by src/ui/FinanceModal.ts and owned by main.ts — like the scenario and
+    // load dialogs, the platform returns focus here when it closes).
+    const financesButton = document.createElement('button');
+    financesButton.type = 'button';
+    financesButton.id = 'finance-button';
+    financesButton.dataset.action = 'finances';
+    financesButton.title =
+      'Finances & marketing — admission fee, bank loan, monthly cash flow and campaigns';
+    financesButton.setAttribute('aria-haspopup', 'dialog');
+    financesButton.innerHTML =
+      ICONS.finance + '<span class="btn-label">Finances</span>';
+    financesButton.addEventListener(
+      'click',
+      () => this.handlers.onFinancesRequested(),
+      listenerOptions,
+    );
+
     const scenariosButton = document.createElement('button');
     scenariosButton.type = 'button';
     scenariosButton.id = 'scenarios-button';
@@ -664,7 +818,7 @@ export class HudOverlay {
     // drawer at #research-root) + scenario / save / load controls. The
     // separator before the research toggle is the one appended with the
     // speed group above (no duplicate).
-    bar.append(researchToggle);
+    bar.append(researchToggle, financesButton);
     bar.append(this.makeSeparator(), scenariosButton, saveButton, loadButton);
     bar.append(this.makeSeparator(), staffToggle);
 
@@ -955,6 +1109,10 @@ export class HudOverlay {
     undoButton: HTMLButtonElement;
     clearButton: HTMLButtonElement;
     runTestButton: HTMLButtonElement;
+    builderTabButtons: Map<HudBuilderTab, HTMLButtonElement>;
+    paletteRow: HTMLElement;
+    blueprintRow: HTMLElement;
+    blueprintButtons: Map<BlueprintId, HTMLButtonElement>;
   } {
     const panel = document.createElement('div');
     panel.className = 'hud-bar hud-coaster';
@@ -963,6 +1121,46 @@ export class HudOverlay {
     panel.setAttribute('aria-label', 'Coaster builder');
     panel.hidden = true;
     const listenerOptions = { signal: this.abort.signal };
+
+    // M9 T9.3: builder tab row — 'Track pieces' (the M3/M5 palette) vs.
+    // 'Blueprints' (one-click catalog ghost mode). Native toggle buttons with
+    // aria-pressed; main.ts routes the switch through onBuilderTabSelected.
+    const tabs = document.createElement('div');
+    tabs.className = 'hud-coaster-row hud-coaster-tabs';
+    tabs.setAttribute('role', 'group');
+    tabs.setAttribute('aria-label', 'Coaster builder mode');
+    const builderTabButtons = new Map<HudBuilderTab, HTMLButtonElement>();
+    const tabLabels: ReadonlyArray<{ tab: HudBuilderTab; label: string; title: string }> = [
+      {
+        tab: 'pieces',
+        label: 'Track pieces',
+        title: 'Place track piece by piece (M3/M5 palette)',
+      },
+      {
+        tab: 'blueprints',
+        label: 'Blueprints',
+        title: 'Stamp a pre-built coaster blueprint in one click',
+      },
+    ];
+    for (const entry of tabLabels) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.tab = entry.tab;
+      button.setAttribute('aria-pressed', String(entry.tab === 'pieces'));
+      button.title = entry.title;
+      button.textContent = entry.label;
+      button.addEventListener(
+        'click',
+        () => this.handlers.onBuilderTabSelected(entry.tab),
+        listenerOptions,
+      );
+      tabs.append(button);
+      builderTabButtons.set(entry.tab, button);
+    }
+    // No catalog → no Blueprints tab (graceful degradation for tests/tooling).
+    if (this.blueprintDefs.length === 0) {
+      builderTabButtons.get('blueprints')!.hidden = true;
+    }
 
     // Palette row: one native labelled toggle button per closed piece kind.
     const palette = document.createElement('div');
@@ -995,6 +1193,52 @@ export class HudOverlay {
       palette.append(button);
       pieceButtons.set(piece, button);
     }
+
+    // M9 T9.3: blueprint catalog row (hidden unless the Blueprints tab is
+    // active): one toggle button per locked catalog blueprint (name + exact
+    // estimated cost) plus a dedicated rotate control exposing the R
+    // keyboard alternate.
+    const blueprintRow = document.createElement('div');
+    blueprintRow.className = 'hud-coaster-row hud-blueprint-row';
+    blueprintRow.setAttribute('role', 'group');
+    blueprintRow.setAttribute('aria-label', 'Blueprint catalog');
+    blueprintRow.hidden = true;
+    const blueprintButtons = new Map<BlueprintId, HTMLButtonElement>();
+    for (const blueprint of this.blueprintDefs) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.blueprint = blueprint.id;
+      button.setAttribute('aria-pressed', 'false');
+      button.title = `${blueprint.description} — estimated $${blueprint.estimatedCost.toLocaleString('en-US')}`;
+      button.innerHTML = ICONS.blueprint;
+      const name = document.createElement('span');
+      name.className = 'btn-label';
+      name.textContent = blueprint.name;
+      const cost = document.createElement('span');
+      cost.className = 'hud-coaster-chip';
+      cost.textContent = `$${blueprint.estimatedCost.toLocaleString('en-US')}`;
+      button.append(name, cost);
+      button.addEventListener(
+        'click',
+        () => this.handlers.onBlueprintSelected(blueprint.id),
+        listenerOptions,
+      );
+      blueprintRow.append(button);
+      blueprintButtons.set(blueprint.id, button);
+    }
+    const blueprintRotate = document.createElement('button');
+    blueprintRotate.type = 'button';
+    blueprintRotate.dataset.action = 'blueprint-rotate';
+    blueprintRotate.setAttribute('aria-keyshortcuts', 'R');
+    blueprintRotate.title = 'Rotate the blueprint ghost (R)';
+    blueprintRotate.innerHTML =
+      ICONS.rotate + '<span class="btn-label">Rotate</span>';
+    blueprintRotate.addEventListener(
+      'click',
+      () => this.handlers.onBlueprintRotateRequested(),
+      listenerOptions,
+    );
+    blueprintRow.append(this.makeSeparator(), blueprintRotate);
 
     // Info row: guidance/status text + summary chips.
     const info = document.createElement('div');
@@ -1057,7 +1301,7 @@ export class HudOverlay {
     );
     actions.append(undo, clear, runTest);
 
-    panel.append(palette, info, actions);
+    panel.append(tabs, palette, blueprintRow, info, actions);
     // Insert the panel between the tool dock and the hint line.
     bottom.insertBefore(panel, bottom.querySelector('.hud-hint'));
 
@@ -1071,6 +1315,10 @@ export class HudOverlay {
       undoButton: undo,
       clearButton: clear,
       runTestButton: runTest,
+      builderTabButtons,
+      paletteRow: palette,
+      blueprintRow,
+      blueprintButtons,
     };
   }
 
@@ -1168,12 +1416,60 @@ export class HudOverlay {
       }
     }
 
+    // M9 T9.3: builder tab + blueprint catalog sync (change-cached).
+    for (const [tab, button] of this.builderTabButtons) {
+      const pressed = coasterActive && state.builderTab === tab;
+      const current = button.getAttribute('aria-pressed');
+      if (current !== String(pressed)) {
+        button.setAttribute('aria-pressed', String(pressed));
+      }
+    }
+    const showPalette = coasterActive && state.builderTab === 'pieces';
+    if (this.paletteRow.hidden !== !showPalette) {
+      this.paletteRow.hidden = !showPalette;
+    }
+    const showBlueprints = coasterActive && state.builderTab === 'blueprints';
+    if (this.blueprintRow.hidden !== !showBlueprints) {
+      this.blueprintRow.hidden = !showBlueprints;
+    }
+    for (const [id, button] of this.blueprintButtons) {
+      const pressed = showBlueprints && state.activeBlueprintId === id;
+      const current = button.getAttribute('aria-pressed');
+      if (current !== String(pressed)) {
+        button.setAttribute('aria-pressed', String(pressed));
+      }
+    }
+
     if (coasterActive) {
-      // Guidance row: invalid-placement status wins, then closure, then the
+      const blueprintTab = state.builderTab === 'blueprints';
+      // Guidance row: in blueprint mode the live preview verdict wins; in
+      // piece mode invalid-placement status wins, then closure, then the
       // next-tile/heading hint, then the start instruction.
       let guideText: string;
       let guideState: 'info' | 'error';
-      if (state.placementError !== null && !state.coasterClosed) {
+      if (blueprintTab) {
+        const status = state.blueprintStatus;
+        if (state.coasterClosed) {
+          guideText =
+            'Circuit closed — blueprints never replace existing track. Clear it to stamp another blueprint.';
+          guideState = 'info';
+        } else if (state.activeBlueprintId === null) {
+          guideText =
+            'Choose a blueprint below, then hover the park to preview it. R rotates; click a tile to build.';
+          guideState = 'info';
+        } else if (status === null) {
+          guideText =
+            'Hover the park to preview the blueprint. R rotates it; click a tile to build.';
+          guideState = 'info';
+        } else if (status.error !== null) {
+          guideText = describeBlueprintPlacementError(status.error, status.cost);
+          guideState = 'error';
+        } else {
+          const face = ROTATION_FACES[status.rotation];
+          guideText = `Ready to place — $${status.cost.toLocaleString('en-US')}, facing ${face.compass} ${status.rotation}°. Click a tile to build.`;
+          guideState = 'info';
+        }
+      } else if (state.placementError !== null && !state.coasterClosed) {
         guideText = describePlacementError(state.placementError);
         guideState = 'error';
       } else if (state.coasterClosed) {
@@ -1197,9 +1493,9 @@ export class HudOverlay {
         this.guideValue.dataset.state = guideState;
       }
 
+      // Undo/Clear stay driven by the chain length on both tabs.
       if (state.coasterNodeCount !== this.lastNodeCount) {
         this.lastNodeCount = state.coasterNodeCount;
-        this.piecesChip.textContent = `${state.coasterNodeCount} ${state.coasterNodeCount === 1 ? 'piece' : 'pieces'}`;
         this.undoButton.disabled = state.coasterNodeCount === 0;
         this.clearButton.disabled = state.coasterNodeCount === 0;
       }
@@ -1207,11 +1503,31 @@ export class HudOverlay {
       const ratingsKey = state.coasterRatings
         ? `${state.coasterRatings.excitement.toFixed(2)}|${state.coasterRatings.intensity.toFixed(2)}|${state.coasterRatings.nausea.toFixed(2)}`
         : '';
-      if (ratingsKey !== this.lastRatingsKey) {
-        this.lastRatingsKey = ratingsKey;
-        this.ratingsChip.textContent = state.coasterRatings
-          ? `Excitement ${state.coasterRatings.excitement.toFixed(1)} · Intensity ${state.coasterRatings.intensity.toFixed(1)} · Nausea ${state.coasterRatings.nausea.toFixed(1)}`
-          : 'No ratings yet';
+      // Summary chips — shared nodes across both tabs; the cache key includes
+      // the active tab so switching tabs always re-renders them.
+      const blueprintStatus = state.blueprintStatus;
+      const chipKey = blueprintTab
+        ? blueprintStatus === null
+          ? 'bp|none'
+          : `bp|${blueprintStatus.cost}|${blueprintStatus.ratings === null ? '-' : `${blueprintStatus.ratings.excitement.toFixed(2)}|${blueprintStatus.ratings.intensity.toFixed(2)}`}`
+        : `pieces|${state.coasterNodeCount}|${ratingsKey}`;
+      if (chipKey !== this.lastChipKey) {
+        this.lastChipKey = chipKey;
+        if (blueprintTab) {
+          this.piecesChip.textContent =
+            blueprintStatus === null
+              ? 'No hover yet'
+              : `Cost $${blueprintStatus.cost.toLocaleString('en-US')}`;
+          this.ratingsChip.textContent =
+            blueprintStatus === null || blueprintStatus.ratings === null
+              ? 'No ratings yet'
+              : `Excitement ${blueprintStatus.ratings.excitement.toFixed(1)} · Intensity ${blueprintStatus.ratings.intensity.toFixed(1)} · Nausea ${blueprintStatus.ratings.nausea.toFixed(1)}`;
+        } else {
+          this.piecesChip.textContent = `${state.coasterNodeCount} ${state.coasterNodeCount === 1 ? 'piece' : 'pieces'}`;
+          this.ratingsChip.textContent = state.coasterRatings
+            ? `Excitement ${state.coasterRatings.excitement.toFixed(1)} · Intensity ${state.coasterRatings.intensity.toFixed(1)} · Nausea ${state.coasterRatings.nausea.toFixed(1)}`
+            : 'No ratings yet';
+        }
       }
 
       const speedTenth = Math.round(state.trainSpeed * 10);
@@ -1296,6 +1612,36 @@ export class HudOverlay {
         );
       } else if (this.lastPiece !== null && state.coaster.pieceType !== this.lastPiece) {
         this.announce(`${PIECE_LABELS[state.coaster.pieceType]} selected.`);
+      } else if (
+        this.lastBuilderTab !== null &&
+        state.builderTab !== this.lastBuilderTab
+      ) {
+        this.announce(
+          state.builderTab === 'blueprints'
+            ? 'Blueprints tab. Choose a blueprint, press R to rotate, then click a tile to place it.'
+            : 'Track pieces tab.',
+        );
+      } else if (
+        state.activeBlueprintId !== null &&
+        state.activeBlueprintId !== this.lastBlueprintId
+      ) {
+        // First selection (last === null) announces too — the null guards on
+        // the branches above only suppress the priming frame.
+        const def = this.blueprintDefs.find(
+          (entry) => entry.id === state.activeBlueprintId,
+        );
+        this.announce(
+          def === undefined
+            ? 'Blueprint selected.'
+            : `${def.name} selected — estimated $${def.estimatedCost.toLocaleString('en-US')}. R rotates; click a tile to place.`,
+        );
+      } else if (
+        this.lastBlueprintRotation !== null &&
+        state.blueprintRotation !== this.lastBlueprintRotation
+      ) {
+        this.announce(
+          `Blueprint facing ${ROTATION_FACES[state.blueprintRotation].name}, ${state.blueprintRotation} degrees`,
+        );
       }
     }
     this.primed = true;
@@ -1304,6 +1650,9 @@ export class HudOverlay {
     this.lastRotation = state.buildRotation;
     this.lastCoasterActive = coasterActive;
     this.lastPiece = state.coaster.pieceType;
+    this.lastBuilderTab = state.builderTab;
+    this.lastBlueprintId = state.activeBlueprintId;
+    this.lastBlueprintRotation = state.blueprintRotation;
   }
 
   /** Push a discrete message to the polite live region (never per-frame). */

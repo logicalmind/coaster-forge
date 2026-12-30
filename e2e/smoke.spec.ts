@@ -50,6 +50,12 @@ test.describe('CoasterForge WebGL & HUD Smoke Tests', () => {
     await canvas.click({ position: { x: 640, y: 360 } });
     await page.waitForTimeout(150);
 
+    await page.locator('button[data-action="coaster"]').click();
+    const blueprintsTab = page.locator('button[data-tab="blueprints"]');
+    await expect(blueprintsTab).toBeVisible();
+    await blueprintsTab.click();
+    await expect(page.locator('button[data-blueprint]:visible')).toHaveCount(4);
+
     await page.screenshot({ path: 'e2e/last-render.png' });
     expect(pageErrors, `Uncaught page errors: ${pageErrors.join('; ')}`).toEqual([]);
     expect(consoleErrors, `Console errors: ${consoleErrors.join('; ')}`).toEqual([]);

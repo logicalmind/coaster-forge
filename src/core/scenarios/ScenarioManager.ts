@@ -255,6 +255,11 @@ export class ScenarioManager implements ScenarioManagerContract {
     r.guests.reset({ seed: definition.guestSeed });
     r.map.applyScenarioTerrain(heights);
     r.economy.reset(definition.startingCash);
+    // M9: no loan/campaign survives a scenario start/restart. When finance ===
+    // economy, reset() above already reset finance state; resetFinance() is
+    // idempotent.
+    r.finance?.resetFinance();
+    r.marketing?.reset();
     r.research.applyScenario(definition);
     r.clock?.setElapsedSeconds(0);
 

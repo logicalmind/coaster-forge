@@ -148,16 +148,25 @@ export class SimulationEngine implements SimulationEngineContract {
       c.clock.setElapsedSeconds(c.clock.getElapsedSeconds() + dt);
     }
 
-    // 2–8. Locked M5/M6/M7 manager order.
+    // 2. M9: expire campaigns before guests spawn/demand checks.
+    if (c.marketing !== undefined) c.marketing.tick(dt);
+
+    // 3–8. Locked M8 manager order (guests, flat rides, operations, staff,
+    // physics, research).
     c.guests.tick(dt);
     c.flatRides.tick(dt);
     c.operations.tick(dt);
     c.staff.tick(dt);
     c.physics.tick(dt);
     c.research.tick(dt);
+
+    // 9. M9: loan interest + monthly financial report rollover after wages/R&D.
+    if (c.finance !== undefined) c.finance.tick(dt);
+
+    // 10. Scenario objective / deadline evaluation.
     if (this.scenario !== null) this.scenario.tick(dt);
 
-    // 9. Capture every event produced by this fixed step.
+    // 11. Capture every event produced by this fixed step.
     this.collect();
   }
 

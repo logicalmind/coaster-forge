@@ -43,13 +43,40 @@
  *    bank angle around the heading, `vertical_loop` shows a translucent loop
  *    ring with the locked radius, and `brakes` adds a dashed bar on the pad.
  *
+ * M9 blueprint ghost (T9.2, `BlueprintGhostView`):
+ *  - `CoasterRenderView` OPTIONALLY extends
+ *    `Partial<Omit<BlueprintGhostView, keyof CoasterView>>`, so
+ *    a plain M3–M8 view keeps working unchanged and a Lane 3 view that also
+ *    implements the locked blueprint surface (structurally) is accepted as-is;
+ *    the renderer narrows at runtime via `typeof view.getBlueprintGhost ===
+ *    'function'` and renders the nullable `BlueprintGhost` only when present.
+ *  - The ghost is procedural: translucent footprint pads on every rotated
+ *    footprint tile (grounded at the exact bilinear terrain height; tiles
+ *    outside [0, GRID_SIZE)² are grounded at the CLAMPED map-edge height so
+ *    `out-of-bounds` failures visibly spill off the diorama edge), a closed
+ *    translucent rail through the rotated `worldPoints` (locked CR curve
+ *    parameters, matching the circuit that would be stamped), and a bounds
+ *    rectangle over `bounds` (minX..maxX+1 × minZ..maxZ+1 in tile space).
+ *  - Green when `valid`, red otherwise; the states are additionally
+ *    distinguishable by pulse speed/amplitude, and the station (node-0)
+ *    footprint tile is tinted brighter. While a blueprint ghost is visible the
+ *    loose single-piece ghost is suppressed (belt-and-braces on top of the
+ *    contract rule that `getPreview()` is null in blueprint mode); with no
+ *    ghost the M3–M8 loose-piece/coaster/train behaviour is unchanged.
+ *  - R-key rotation is Lane 3's job: the renderer just follows
+ *    `ghost.rotation`/`ghost.anchor` as they change per frame.
+ *
  * Resource hygiene: track geometry is rebuilt only when the chain, circuit or
- * terrain revision changes; every replaced geometry (and all persistent
- * geometries/materials) is disposed exactly once.
+ * terrain revision changes; the blueprint ghost is rebuilt only when its
+ * blueprint/rotation/anchor/validity/bounds/footprint or the terrain revision
+ * changes (or the map instance is swapped); every replaced geometry (and all
+ * persistent geometries/materials) is disposed exactly once.
  */
 
 import * as THREE from 'three';
 import type {
+  BlueprintGhost,
+  BlueprintGhostView,
   Coaster,
   CoasterPath,
   CoasterTrain,
@@ -78,8 +105,18 @@ import {
  * showing already-placed track while the circuit is still open (the contract's
  * `getCoaster()` is null until closure). `CoasterBuilder` structurally
  * satisfies `getNodes()`; Lane 3 supplies `getPreview()`/`getTrain()`.
+ *
+ * T9.2: OPTIONALLY extends the locked M9 blueprint surface via
+ * `Partial<Omit<BlueprintGhostView, keyof CoasterView>>`. Every blueprint
+ * member is optional, so an M3–M8 view literal satisfies this unchanged,
+ * while a Lane 3 `BlueprintGhostView & CoasterRenderView` object is accepted
+ * in place. The renderer narrows structurally at runtime
+ * (`typeof view.getBlueprintGhost === 'function'`) before consuming the ghost;
+ * otherwise the blueprint ghost layer stays dormant.
  */
-export interface CoasterRenderView extends CoasterView {
+export interface CoasterRenderView
+  extends CoasterView,
+    Partial<Omit<BlueprintGhostView, keyof CoasterView>> {
   /** Current builder chain in travel order (empty → [], closed → its nodes). */
   getNodes(): readonly TrackNode[];
 }
@@ -93,6 +130,7 @@ const COLOR_CAR_NOSE = 0xf8fafc;
 const COLOR_GHOST_VALID = 0x4ade80;
 const COLOR_GHOST_INVALID = 0xef4444;
 const COLOR_GHOST_CLOSES = 0x38bdf8;
+const COLOR_BLUEPRINT_BOUNDS = 0xf8fafc;
 
 // Dimensions -------------------------------------------------------------------
 /** Rail tube radius (world units). */
@@ -122,6 +160,13 @@ const SPECIAL_PIECE_TYPES: ReadonlySet<string> = new Set(TRACK_SPECIAL_TYPES);
 /** True iff any node of the circuit is an M5 special piece. */
 function usesSpecialPieces(nodes: readonly TrackNode[]): boolean {
   return nodes.some((node) => SPECIAL_PIECE_TYPES.has(node.type as TrackSpecialType));
+}
+
+/** Releasable GPU resources of one blueprint-ghost build pass. */
+interface BlueprintGhostBuild {
+  rail: THREE.Mesh | null;
+  pads: THREE.InstancedMesh | null;
+  boundsLine: THREE.Line | null;
 }
 
 /** Heading (BuildRotation degrees) → unit forward vector on the XZ plane. */
@@ -228,6 +273,14 @@ export class CoasterRenderer {
   private build: TrackBuild = { railMeshes: [], tieMesh: null, supportMesh: null };
   private coaster: Coaster | null = null;
 
+  /** Blueprint-ghost sub-group rebuilt when the ghost signature changes. */
+  private readonly blueprintGroup = new THREE.Group();
+  private blueprintBuild: BlueprintGhostBuild = { rail: null, pads: null, boundsLine: null };
+  /** Signature of the last blueprint-ghost state ('' = hidden / never shown). */
+  private blueprintSignature = '';
+  /** Last map INSTANCE used for the blueprint ghost (same swap guard as track). */
+  private blueprintSourceMap: WorldMapContract | null = null;
+
   /** Signature of the last built track state ('' forces the first build). */
   private signature = '';
   /** Last map INSTANCE seen (guards in-place park replacement at equal revision). */
@@ -328,6 +381,22 @@ export class CoasterRenderer {
 
     this.group.add(this.ghostPad, this.ghostLine, this.ghostLoop);
 
+    // --- M9 blueprint ghost (persistent group; meshes rebuilt on change) -----
+    this.blueprintGroup.name = 'coaster.blueprint-ghost';
+    this.blueprintGroup.visible = false;
+    this.group.add(this.blueprintGroup);
+    this.blueprintRailMaterial = standard(COLOR_GHOST_VALID, { transparent: 0.5 });
+    // White twin so per-instance colors ARE the final pad color (instanceColor
+    // multiplies the material color in the shader).
+    this.blueprintPadMaterial = standard(0xffffff, { transparent: 0.4 });
+    this.blueprintBoundsMaterial = new THREE.LineBasicMaterial({
+      color: COLOR_BLUEPRINT_BOUNDS,
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false,
+    });
+    this.materials.push(this.blueprintBoundsMaterial);
+
     // --- Train cars: body box + forward nose cone (faces local −Z) -----------
     // Body half-length 0.17 + TRAIN_CAR_SPACING 0.5 keep cars clear of each
     // other; the short nose bridges the inter-car gap without intersecting.
@@ -363,6 +432,9 @@ export class CoasterRenderer {
   private readonly ghostLineMaterial: THREE.LineBasicMaterial;
   private readonly ghostLoop: THREE.Mesh;
   private readonly ghostBrakeBar: THREE.Mesh;
+  private readonly blueprintRailMaterial: THREE.MeshStandardMaterial;
+  private readonly blueprintPadMaterial: THREE.MeshStandardMaterial;
+  private readonly blueprintBoundsMaterial: THREE.LineBasicMaterial;
 
   // ---------------------------------------------------------------------------
   // Per-frame update
@@ -401,9 +473,195 @@ export class CoasterRenderer {
       rebuilt = true;
     }
 
-    this.refreshGhost(view.getPreview());
+    this.refreshBlueprintGhost(this.resolveBlueprintGhost(view), map);
+    // While a blueprint ghost is on screen the loose single-piece ghost stays
+    // hidden (the contract already nulls `getPreview()` in blueprint mode;
+    // this also guards a non-conforming view that returns both).
+    const blueprintGhostActive = this.blueprintSignature !== '';
+    this.refreshGhost(blueprintGhostActive ? null : view.getPreview());
     this.refreshTrain(view.getTrain());
     return rebuilt;
+  }
+
+  // ---------------------------------------------------------------------------
+  // M9 blueprint ghost
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Structural narrowing of the (possibly blueprint-aware) coaster view onto
+   * the locked `BlueprintGhostView` surface. Returns `null` for a plain M3–M8
+   * view (no `getBlueprintGhost` method), for blueprint mode being off, or for
+   * no valid hover anchor — exactly the nullable contract of T9.0.
+   */
+  private resolveBlueprintGhost(view: CoasterRenderView): BlueprintGhost | null {
+    if (typeof view.getBlueprintGhost !== 'function') return null;
+    return view.getBlueprintGhost();
+  }
+
+  /**
+   * Re-sync the procedural blueprint ghost. Meshes rebuild only when the
+   * ghost signature (blueprint/rotation/anchor/validity/footprint/bounds) or
+   * the terrain revision / map instance changes; colour + pulse are cheap
+   * per-frame mutations so green↔red flips on hover stay allocation-free.
+   */
+  private refreshBlueprintGhost(
+    ghost: BlueprintGhost | null,
+    map: WorldMapContract,
+  ): void {
+    if (!ghost) {
+      if (this.blueprintSignature !== '') {
+        this.disposeBlueprintGhostBuild();
+        this.blueprintSignature = '';
+        this.blueprintSourceMap = null;
+        this.blueprintGroup.visible = false;
+      }
+      return;
+    }
+
+    const color = ghost.color === 'green' ? COLOR_GHOST_VALID : COLOR_GHOST_INVALID;
+    const anchor = ghost.anchor;
+    const bounds = ghost.bounds;
+    const lastPoint =
+      ghost.worldPoints.length > 0
+        ? ghost.worldPoints[ghost.worldPoints.length - 1]
+        : null;
+    const signature =
+      `${ghost.blueprintId}:${ghost.rotation}:${ghost.valid ? 'ok' : (ghost.error ?? 'x')}:` +
+      `${anchor.x},${anchor.z}:${ghost.footprint.length}:${ghost.worldPoints.length}:` +
+      `${lastPoint ? `${lastPoint.x.toFixed(2)},${lastPoint.y.toFixed(2)},${lastPoint.z.toFixed(2)}` : '-'}:` +
+      `${bounds ? `${bounds.minX},${bounds.minZ},${bounds.maxX},${bounds.maxZ}` : 'null'}:` +
+      `${map.revision}`;
+
+    if (signature !== this.blueprintSignature || map !== this.blueprintSourceMap) {
+      this.disposeBlueprintGhostBuild();
+      this.buildBlueprintGhost(ghost, map, color);
+      this.blueprintSignature = signature;
+      this.blueprintSourceMap = map;
+      this.blueprintGroup.visible = true;
+    }
+
+    // Distinguishable green/red states: the invalid ghost pulses faster and
+    // stronger, and sits slightly more opaque, than the calm valid ghost.
+    const pulse = ghost.valid
+      ? 0.45 + 0.12 * Math.sin(this.clock * 4.5)
+      : 0.6 + 0.2 * Math.sin(this.clock * 8.5);
+    this.blueprintRailMaterial.color.setHex(color);
+    this.blueprintRailMaterial.opacity = pulse;
+    this.blueprintPadMaterial.opacity = Math.min(1, pulse + 0.15);
+    this.blueprintBoundsMaterial.opacity = ghost.valid ? 0.4 : 0.75;
+    this.blueprintGroup.visible = true;
+  }
+
+  /**
+   * Construct the translucent footprint pads + rotated closed rail preview +
+   * bounds rectangle for one ghost state. All geometry is fresh and released
+   * by `disposeBlueprintGhostBuild` on the next change or on `dispose()`.
+   */
+  private buildBlueprintGhost(
+    ghost: BlueprintGhost,
+    map: WorldMapContract,
+    colorHex: number,
+  ): void {
+    const color = new THREE.Color(colorHex);
+    // The station (node-0 / anchor) tile is tinted toward white so the ghost
+    // orientation stays readable at a glance in both states.
+    const stationColor = color.clone().lerp(new THREE.Color(COLOR_CAR_NOSE), 0.55);
+
+    // --- Footprint pads on every rotated tile, terrain-grounded --------------
+    const footprint = ghost.footprint;
+    if (footprint.length > 0) {
+      const padGeometry = new THREE.BoxGeometry(0.92, 0.06, 0.92);
+      padGeometry.translate(0, 0.03, 0); // base sits on the terrain surface
+      const pads = new THREE.InstancedMesh(
+        padGeometry,
+        this.blueprintPadMaterial,
+        footprint.length,
+      );
+      pads.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+      pads.name = 'coaster.blueprint.footprint';
+      pads.frustumCulled = false;
+      const dummy = new THREE.Object3D();
+      for (let i = 0; i < footprint.length; i++) {
+        const tile = footprint[i];
+        // `terrainHeightAt` CLAMPS out-of-bounds tiles to the nearest map-edge
+        // terrain height, so `out-of-bounds` ghosts draw realistically just
+        // past the diorama rim instead of floating or throwing.
+        const groundY = terrainHeightAt(map, tile.x + 0.5, tile.z + 0.5);
+        dummy.position.set(tile.x + 0.5, groundY, tile.z + 0.5);
+        dummy.rotation.set(0, 0, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        pads.setMatrixAt(i, dummy.matrix);
+        pads.setColorAt(i, i === 0 ? stationColor : color);
+      }
+      if (pads.instanceColor) pads.instanceColor.needsUpdate = true;
+      pads.computeBoundingSphere();
+      this.blueprintBuild.pads = pads;
+      this.blueprintGroup.add(pads);
+    }
+
+    // --- Rotated closed rail preview through the preview worldPoints --------
+    const points: THREE.Vector3[] = [];
+    for (const point of ghost.worldPoints) {
+      if (
+        Number.isFinite(point.x) &&
+        Number.isFinite(point.y) &&
+        Number.isFinite(point.z)
+      ) {
+        points.push(new THREE.Vector3(point.x, point.y, point.z));
+      }
+    }
+    // A closed CR loop needs at least a triangle of control points; previews
+    // for structurally-invalid blueprints carry no worldPoints at all.
+    if (points.length >= 3) {
+      const curve = new THREE.CatmullRomCurve3(
+        points,
+        true,
+        TRACK_CURVE_TYPE,
+        TRACK_CURVE_TENSION,
+      );
+      curve.arcLengthDivisions =
+        TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE * points.length;
+      curve.updateArcLengths();
+      const railGeometry = new THREE.TubeGeometry(
+        curve,
+        curve.arcLengthDivisions,
+        RAIL_RADIUS * 1.8,
+        RAIL_RADIAL_SEGMENTS,
+        true,
+      );
+      const rail = new THREE.Mesh(railGeometry, this.blueprintRailMaterial);
+      rail.name = 'coaster.blueprint.rail';
+      rail.frustumCulled = false;
+      this.blueprintBuild.rail = rail;
+      this.blueprintGroup.add(rail);
+    }
+
+    // --- Bounds rectangle (tile-space minX..maxX+1 × minZ..maxZ+1) ----------
+    const bounds = ghost.bounds;
+    if (bounds) {
+      const corners: readonly [number, number][] = [
+        [bounds.minX, bounds.minZ],
+        [bounds.maxX + 1, bounds.minZ],
+        [bounds.maxX + 1, bounds.maxZ + 1],
+        [bounds.minX, bounds.maxZ + 1],
+      ];
+      const positions = new Float32Array(corners.length * 3);
+      for (let i = 0; i < corners.length; i++) {
+        const [cx, cz] = corners[i];
+        positions[i * 3] = cx;
+        // Terrain-clamped (may exceed the map rim for out-of-bounds footprints).
+        positions[i * 3 + 1] = terrainHeightAt(map, cx, cz) + 0.07;
+        positions[i * 3 + 2] = cz;
+      }
+      const boundsGeometry = new THREE.BufferGeometry();
+      boundsGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      const boundsLine = new THREE.LineLoop(boundsGeometry, this.blueprintBoundsMaterial);
+      boundsLine.name = 'coaster.blueprint.bounds';
+      boundsLine.frustumCulled = false;
+      this.blueprintBuild.boundsLine = boundsLine;
+      this.blueprintGroup.add(boundsLine);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -819,6 +1077,9 @@ export class CoasterRenderer {
 
   dispose(): void {
     this.disposeTrackBuild();
+    this.disposeBlueprintGhostBuild();
+    this.blueprintSignature = '';
+    this.blueprintSourceMap = null;
     this.group.clear();
     for (const geometry of this.geometries) geometry.dispose();
     for (const material of this.materials) material.dispose();
@@ -840,6 +1101,25 @@ export class CoasterRenderer {
       instanced.dispose();
     }
     this.build = { railMeshes: [], tieMesh: null, supportMesh: null };
+  }
+
+  /** Dispose + detach every mesh produced by the last blueprint-ghost build. */
+  private disposeBlueprintGhostBuild(): void {
+    const { rail, pads, boundsLine } = this.blueprintBuild;
+    if (rail) {
+      this.blueprintGroup.remove(rail);
+      rail.geometry.dispose();
+    }
+    if (pads) {
+      this.blueprintGroup.remove(pads);
+      pads.geometry.dispose();
+      pads.dispose();
+    }
+    if (boundsLine) {
+      this.blueprintGroup.remove(boundsLine);
+      boundsLine.geometry.dispose();
+    }
+    this.blueprintBuild = { rail: null, pads: null, boundsLine: null };
   }
 }
 

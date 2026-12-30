@@ -1,8 +1,9 @@
 /**
- * CoasterForge — EconomyManager (Milestone 1, T1.1)
+ * CoasterForge — EconomyManager (Milestone 1, T1.1; extended Milestone 9, T9.1)
  * =============================================================================
  * Whole-dollar park cash ledger implementing the `EconomyManager` contract in
- * `src/core/types.ts`.
+ * `src/core/types.ts` plus the additive M9 `SaveableFinanceManager` contract
+ * (park entry fee, bank loan, monthly interest and 12-month financial history).
  *
  * Rules:
  *  - Pure, headless TypeScript: no `three`, DOM, or render/ui imports.
@@ -17,29 +18,121 @@
  *  - `earn` never fails for valid amounts; invalid amounts are silently ignored.
  *  - Every successful spend/earn appends exactly one immutable Transaction with
  *    a 1-based, monotonically increasing id and the balance after the entry.
- *  - The manager itself never touches the WorldMap; the app loop checks
- *    affordability, applies the terrain edit, then calls `spend` (see the
- *    WorldMap contract docs in `src/core/types.ts`).
+ *  - M9 finance state is owned here (no second ledger): every successful
+ *    transaction is classified immediately into the open-month accumulator.
  */
 import {
+  FINANCE_MONTH_SECONDS,
+  FINANCIAL_HISTORY_MONTHS,
+  LOAN_DRAW_LABEL,
+  LOAN_INTEREST_LABEL,
+  LOAN_MAX,
+  LOAN_MONTHLY_INTEREST_RATE,
+  LOAN_REPAYMENT_LABEL,
+  LOAN_STEP,
+  PARK_ADMISSION_LABEL,
+  PARK_ENTRY_FEE_DEFAULT,
+  PARK_ENTRY_FEE_MAX,
+  PARK_ENTRY_FEE_MIN,
+  RESEARCH_FUNDING_LABEL,
   SAVE_GAME_MAX_TRANSACTIONS,
+  STAFF_WAGE_LABELS,
   STARTING_CASH,
   type EconomySnapshot,
+  type FinanceSnapshot,
+  type LedgerTransactionKind,
+  type LoanState,
+  type MonthlyFinancialReport,
   type SaveableEconomyManager,
+  type SaveableFinanceManager,
   type Transaction,
-  type TransactionKind,
 } from '../types.ts';
-import { validateEconomySnapshot } from '../sim/SaveValidation.ts';
+import { validateEconomySnapshot, validateFinanceSnapshot } from '../sim/SaveValidation.ts';
 
 /** Generic fallback labels used when a caller omits `label`. */
-const DEFAULT_LABELS: Record<TransactionKind, string> = {
+const DEFAULT_LABELS: Record<LedgerTransactionKind, string> = {
   'terrain-edit': 'Terrain edit',
   build: 'Construction',
   'ride-ticket': 'Ride ticket',
   'stall-sale': 'Stall sale',
   refund: 'Refund',
   grant: 'Grant',
+  admission: PARK_ADMISSION_LABEL,
+  'loan-draw': LOAN_DRAW_LABEL,
+  'loan-repayment': LOAN_REPAYMENT_LABEL,
+  'loan-interest': LOAN_INTEREST_LABEL,
+  marketing: 'Marketing',
 };
+
+/** Set of legacy `'build'` labels classified as monthly staff wages. */
+const STAFF_WAGE_LABEL_SET: ReadonlySet<string> = new Set([
+  STAFF_WAGE_LABELS.handyman,
+  STAFF_WAGE_LABELS.mechanic,
+]);
+
+/** Internal open-month accumulator (all values non-negative whole dollars). */
+interface MonthlyAccumulator {
+  rideIncome: number;
+  shopIncome: number;
+  admissionIncome: number;
+  staffWages: number;
+  loanInterest: number;
+  researchCost: number;
+  marketingCost: number;
+}
+
+function emptyAccumulator(): MonthlyAccumulator {
+  return {
+    rideIncome: 0,
+    shopIncome: 0,
+    admissionIncome: 0,
+    staffWages: 0,
+    loanInterest: 0,
+    researchCost: 0,
+    marketingCost: 0,
+  };
+}
+
+function reportFromAccumulator(a: MonthlyAccumulator): MonthlyFinancialReport {
+  const rideIncome = Math.floor(a.rideIncome);
+  const shopIncome = Math.floor(a.shopIncome);
+  const admissionIncome = Math.floor(a.admissionIncome);
+  const staffWages = Math.floor(a.staffWages);
+  const loanInterest = Math.floor(a.loanInterest);
+  const researchCost = Math.floor(a.researchCost);
+  const marketingCost = Math.floor(a.marketingCost);
+  return Object.freeze({
+    rideIncome,
+    shopIncome,
+    admissionIncome,
+    staffWages,
+    loanInterest,
+    researchCost,
+    marketingCost,
+    netProfit: Math.floor(
+      rideIncome +
+        shopIncome +
+        admissionIncome -
+        staffWages -
+        loanInterest -
+        researchCost -
+        marketingCost,
+    ),
+  });
+}
+
+function cloneReport(report: MonthlyFinancialReport): MonthlyFinancialReport {
+  return Object.freeze({
+    rideIncome: report.rideIncome,
+    shopIncome: report.shopIncome,
+    admissionIncome: report.admissionIncome,
+    staffWages: report.staffWages,
+    loanInterest: report.loanInterest,
+    researchCost: report.researchCost,
+    marketingCost: report.marketingCost,
+    netProfit: report.netProfit,
+  });
+}
 
 /**
  * Normalises a raw dollar amount to a whole non-negative integer.
@@ -52,16 +145,17 @@ function normalizeAmount(amount: number): number | null {
 }
 
 /** Picks the caller's label when it has visible text, else a kind default. */
-function resolveLabel(label: string | undefined, kind: TransactionKind): string {
+function resolveLabel(label: string | undefined, kind: LedgerTransactionKind): string {
   if (typeof label === 'string' && label.trim().length > 0) return label;
   return DEFAULT_LABELS[kind] ?? 'Transaction';
 }
 
 /**
- * Authoritative park-cash ledger. Implements the `EconomyManager` contract
- * declared in `src/core/types.ts`.
+ * Authoritative park-cash ledger + M9 finance state. Implements
+ * `SaveableEconomyManager` and `SaveableFinanceManager` without a second cash
+ * ledger.
  */
-export class EconomyManager implements SaveableEconomyManager {
+export class EconomyManager implements SaveableEconomyManager, SaveableFinanceManager {
   private _cash = STARTING_CASH;
   private _startingCash = STARTING_CASH;
   private _totalSpent = 0;
@@ -69,6 +163,14 @@ export class EconomyManager implements SaveableEconomyManager {
   /** Next transaction id; 1-based and monotonically increasing per session. */
   private _nextId = 1;
   private readonly _ledger: Transaction[] = [];
+
+  // --- M9 finance state -----------------------------------------------------
+  private _parkEntryFee = PARK_ENTRY_FEE_DEFAULT;
+  private _loanPrincipal = 0;
+  private _monthTimer = 0;
+  private _monthsElapsed = 0;
+  private _currentMonth: MonthlyAccumulator = emptyAccumulator();
+  private readonly _history: MonthlyFinancialReport[] = [];
 
   constructor() {
     // Field initialisers already reflect the initial state; nothing to do.
@@ -100,6 +202,41 @@ export class EconomyManager implements SaveableEconomyManager {
   }
 
   // ---------------------------------------------------------------------------
+  // M9 FinanceView reads
+  // ---------------------------------------------------------------------------
+
+  /** Current admission fee in whole dollars (0..100; default 0). */
+  get parkEntryFee(): number {
+    return this._parkEntryFee;
+  }
+
+  /** Fresh frozen loan snapshot. */
+  get loan(): LoanState {
+    return this.getLoanState();
+  }
+
+  /** Fresh frozen array of completed monthly reports oldest → newest (max 12). */
+  get financialHistory(): readonly MonthlyFinancialReport[] {
+    return this.getFinancialHistory();
+  }
+
+  getLoanState(): LoanState {
+    return Object.freeze({
+      principal: this._loanPrincipal,
+      maxLoan: LOAN_MAX,
+      monthlyInterestRate: LOAN_MONTHLY_INTEREST_RATE,
+    });
+  }
+
+  getFinancialHistory(): readonly MonthlyFinancialReport[] {
+    return Object.freeze(this._history.map((report) => cloneReport(report)));
+  }
+
+  getCurrentMonthReport(): MonthlyFinancialReport {
+    return reportFromAccumulator(this._currentMonth);
+  }
+
+  // ---------------------------------------------------------------------------
   // Affordability & ledger mutations
   // ---------------------------------------------------------------------------
 
@@ -116,7 +253,11 @@ export class EconomyManager implements SaveableEconomyManager {
    * @param label   optional description; defaults to a kind-based generic label
    * @returns true when charged (balance reduced, one Transaction appended)
    */
-  spend(amount: number, kind: TransactionKind = 'build', label?: string): boolean {
+  spend(
+    amount: number,
+    kind: LedgerTransactionKind = 'build',
+    label?: string,
+  ): boolean {
     const normalized = normalizeAmount(amount);
     // Reject invalid amounts, zero-dollar no-ops and unaffordable requests
     // before touching any state.
@@ -124,7 +265,8 @@ export class EconomyManager implements SaveableEconomyManager {
 
     this._cash -= normalized;
     this._totalSpent += normalized;
-    this.appendTransaction(kind, -normalized, resolveLabel(label, kind));
+    const resolved = resolveLabel(label, kind);
+    this.appendTransaction(kind, -normalized, resolved);
     return true;
   }
 
@@ -134,13 +276,14 @@ export class EconomyManager implements SaveableEconomyManager {
    * @param kind    ledger category, defaults to 'grant'
    * @param label   optional description
    */
-  earn(amount: number, kind: TransactionKind = 'grant', label?: string): void {
+  earn(amount: number, kind: LedgerTransactionKind = 'grant', label?: string): void {
     const normalized = normalizeAmount(amount);
     if (normalized === null || normalized === 0) return;
 
     this._cash += normalized;
     this._totalEarned += normalized;
-    this.appendTransaction(kind, normalized, resolveLabel(label, kind));
+    const resolved = resolveLabel(label, kind);
+    this.appendTransaction(kind, normalized, resolved);
   }
 
   /** Chronological ledger snapshot (same order as `transactions`). */
@@ -152,8 +295,7 @@ export class EconomyManager implements SaveableEconomyManager {
   /**
    * Restores initial state with the given starting cash (default
    * STARTING_CASH). The ledger is emptied, totals reset to zero and
-   * transaction ids restart at 1. Invalid starting cash (negative / NaN /
-   * infinite) falls back to STARTING_CASH; fractional values are floored.
+   * transaction ids restart at 1. Finance state is reset to defaults too (M9).
    */
   reset(startingCash: number = STARTING_CASH): void {
     const normalized = normalizeAmount(startingCash);
@@ -165,10 +307,119 @@ export class EconomyManager implements SaveableEconomyManager {
     // Clear in place so previously obtained `transactions` references observe
     // the reset as well.
     this._ledger.length = 0;
+    this.resetFinance();
   }
 
   // ---------------------------------------------------------------------------
-  // Milestone 7 — snapshot save/load
+  // M9 FinanceManager mutators
+  // ---------------------------------------------------------------------------
+
+  /** Sets the admission fee; true iff finite integer in [0, PARK_ENTRY_FEE_MAX]. */
+  setParkEntryFee(fee: number): boolean {
+    if (
+      typeof fee !== 'number' ||
+      !Number.isFinite(fee) ||
+      !Number.isInteger(fee) ||
+      fee < PARK_ENTRY_FEE_MIN ||
+      fee > PARK_ENTRY_FEE_MAX
+    ) {
+      return false;
+    }
+    this._parkEntryFee = fee;
+    return true;
+  }
+
+  /** True iff `amount` is a positive multiple of `LOAN_STEP` fitting under `LOAN_MAX`. */
+  canBorrowLoan(amount: number): boolean {
+    return (
+      typeof amount === 'number' &&
+      Number.isInteger(amount) &&
+      amount > 0 &&
+      amount % LOAN_STEP === 0 &&
+      this._loanPrincipal + amount <= LOAN_MAX
+    );
+  }
+
+  /** Borrows `amount` (adds principal + `'loan-draw'` ledger credit); false with no mutation. */
+  borrowLoan(amount: number): boolean {
+    if (!this.canBorrowLoan(amount)) return false;
+    this._loanPrincipal += amount;
+    this.earn(amount, 'loan-draw', LOAN_DRAW_LABEL);
+    return true;
+  }
+
+  /** True iff `amount` is a positive multiple of `LOAN_STEP` <= principal and cash >= amount. */
+  canRepayLoan(amount: number): boolean {
+    return (
+      typeof amount === 'number' &&
+      Number.isInteger(amount) &&
+      amount > 0 &&
+      amount % LOAN_STEP === 0 &&
+      amount <= this._loanPrincipal &&
+      this.canAfford(amount)
+    );
+  }
+
+  /** Repays `amount` principal (`'loan-repayment'` ledger debit); false with no mutation. */
+  repayLoan(amount: number): boolean {
+    if (!this.canRepayLoan(amount)) return false;
+    if (!this.spend(amount, 'loan-repayment', LOAN_REPAYMENT_LABEL)) return false;
+    this._loanPrincipal -= amount;
+    return true;
+  }
+
+  /**
+   * Charges one entering guest's admission fee once (`earn(fee,'admission',
+   * PARK_ADMISSION_LABEL)`); returns credited amount (0 = no fee, no entry).
+   * `feeOverride` is used when finite integer >= 0, else `parkEntryFee`.
+   */
+  collectAdmissionFee(feeOverride?: number): number {
+    let effective = this._parkEntryFee;
+    if (
+      typeof feeOverride === 'number' &&
+      Number.isFinite(feeOverride) &&
+      Number.isInteger(feeOverride) &&
+      feeOverride >= 0
+    ) {
+      effective = feeOverride;
+    }
+    if (effective <= 0) return 0;
+    this.earn(effective, 'admission', PARK_ADMISSION_LABEL);
+    return effective;
+  }
+
+  /** Advances month timer, charges monthly interest and rolls the 12-month ring buffer. */
+  tick(dt: number): void {
+    if (typeof dt !== 'number' || !Number.isFinite(dt) || dt <= 0) return;
+    this._monthTimer += dt;
+    while (this._monthTimer >= FINANCE_MONTH_SECONDS) {
+      this._monthTimer -= FINANCE_MONTH_SECONDS;
+      this._monthsElapsed += 1;
+
+      const interest = Math.floor(this._loanPrincipal * LOAN_MONTHLY_INTEREST_RATE);
+      if (interest > 0 && this.canAfford(interest)) {
+        this.spend(interest, 'loan-interest', LOAN_INTEREST_LABEL);
+      }
+
+      const closing = reportFromAccumulator(this._currentMonth);
+      if (this._history.length >= FINANCIAL_HISTORY_MONTHS) this._history.shift();
+      this._history.push(closing);
+      this._currentMonth = emptyAccumulator();
+    }
+  }
+
+  /** Resets finance-only state to defaults (fee 0, principal 0, timers/history empty). */
+  resetFinance(): void {
+    this._parkEntryFee = PARK_ENTRY_FEE_DEFAULT;
+    this._loanPrincipal = 0;
+    this._monthTimer = 0;
+    this._monthsElapsed = 0;
+    this._currentMonth = emptyAccumulator();
+    this._history.length = 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 7/9 — snapshot save/load
   // ---------------------------------------------------------------------------
 
   /**
@@ -228,8 +479,75 @@ export class EconomyManager implements SaveableEconomyManager {
     return true;
   }
 
-  /** Appends one frozen ledger entry capturing the post-transaction balance. */
-  private appendTransaction(kind: TransactionKind, amount: number, label: string): void {
+  /** Independent plain snapshot of finance state (for optional save section). */
+  exportFinanceSnapshot(): FinanceSnapshot {
+    const current = reportFromAccumulator(this._currentMonth);
+    const history = this._history.map((report) => ({
+      rideIncome: report.rideIncome,
+      shopIncome: report.shopIncome,
+      admissionIncome: report.admissionIncome,
+      staffWages: report.staffWages,
+      loanInterest: report.loanInterest,
+      researchCost: report.researchCost,
+      marketingCost: report.marketingCost,
+      netProfit: report.netProfit,
+    }));
+    return {
+      parkEntryFee: this._parkEntryFee,
+      loanPrincipal: this._loanPrincipal,
+      monthTimer: this._monthTimer,
+      monthsElapsed: this._monthsElapsed,
+      currentMonth: {
+        rideIncome: current.rideIncome,
+        shopIncome: current.shopIncome,
+        admissionIncome: current.admissionIncome,
+        staffWages: current.staffWages,
+        loanInterest: current.loanInterest,
+        researchCost: current.researchCost,
+        marketingCost: current.marketingCost,
+        netProfit: current.netProfit,
+      },
+      history,
+    };
+  }
+
+  /** Validates and atomically restores finance state; false with no mutation on invalid input. */
+  importFinanceSnapshot(snapshot: FinanceSnapshot): boolean {
+    const issue = validateFinanceSnapshot(snapshot);
+    if (issue !== null) return false;
+    const snap = snapshot as FinanceSnapshot;
+
+    this._parkEntryFee = snap.parkEntryFee;
+    this._loanPrincipal = snap.loanPrincipal;
+    this._monthTimer = snap.monthTimer;
+    this._monthsElapsed = snap.monthsElapsed;
+    this._currentMonth = {
+      rideIncome: snap.currentMonth.rideIncome,
+      shopIncome: snap.currentMonth.shopIncome,
+      admissionIncome: snap.currentMonth.admissionIncome,
+      staffWages: snap.currentMonth.staffWages,
+      loanInterest: snap.currentMonth.loanInterest,
+      researchCost: snap.currentMonth.researchCost,
+      marketingCost: snap.currentMonth.marketingCost,
+    };
+    this._history.length = 0;
+    for (const report of snap.history) {
+      this._history.push(cloneReport(report));
+    }
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internals
+  // ---------------------------------------------------------------------------
+
+  /** Appends one frozen ledger entry and classifies it into the open month. */
+  private appendTransaction(
+    kind: LedgerTransactionKind,
+    amount: number,
+    label: string,
+  ): void {
+    this.classifyTransaction(kind, amount, label);
     const entry: Transaction = Object.freeze({
       id: this._nextId++,
       kind,
@@ -238,5 +556,30 @@ export class EconomyManager implements SaveableEconomyManager {
       label,
     });
     this._ledger.push(entry);
+  }
+
+  /** Immediately classifies one successful transaction into the open month. */
+  private classifyTransaction(
+    kind: LedgerTransactionKind,
+    amount: number,
+    label: string,
+  ): void {
+    const m = this._currentMonth;
+    if (amount > 0) {
+      if (kind === 'ride-ticket') m.rideIncome += amount;
+      else if (kind === 'stall-sale') m.shopIncome += amount;
+      else if (kind === 'admission') m.admissionIncome += amount;
+      return;
+    }
+    if (amount >= 0) return;
+    const magnitude = -amount;
+    if (kind === 'build') {
+      if (STAFF_WAGE_LABEL_SET.has(label)) m.staffWages += magnitude;
+      else if (label === RESEARCH_FUNDING_LABEL) m.researchCost += magnitude;
+    } else if (kind === 'loan-interest') {
+      m.loanInterest += magnitude;
+    } else if (kind === 'marketing') {
+      m.marketingCost += magnitude;
+    }
   }
 }

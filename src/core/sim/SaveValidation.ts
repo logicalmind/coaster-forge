@@ -18,11 +18,19 @@
 import {
   CORNER_LATTICE_SIZE,
   ELEVATION_UNIT,
+  FINANCE_MONTH_SECONDS,
+  FINANCIAL_HISTORY_MONTHS,
   FLAT_RIDE_LAYOUTS,
   FLAT_RIDE_TICKET_PRICE_MAX,
   FLAT_RIDE_TICKET_PRICE_MIN,
   FLAT_RIDE_TYPES,
   GRID_SIZE,
+  LOAN_MAX,
+  LOAN_STEP,
+  MARKETING_CAMPAIGN_DURATIONS,
+  MARKETING_CAMPAIGN_TYPES,
+  PARK_ENTRY_FEE_MAX,
+  PARK_ENTRY_FEE_MIN,
   MAX_ELEVATION,
   MIN_ELEVATION,
   PARK_ENTRANCE,
@@ -58,8 +66,12 @@ import {
   type CoasterBuilderSnapshot,
   type CoasterOperationsSnapshot,
   type EconomySnapshot,
+  type FinanceSnapshot,
   type FlatRideManagerSnapshot,
   type FlatRideType,
+  type MarketingCampaignType,
+  type MarketingSnapshot,
+  type MonthlyFinancialReport,
   type ParkMap,
   type ResearchCategory,
   type ResearchState,
@@ -101,6 +113,11 @@ const TRANSACTION_KINDS = [
   'stall-sale',
   'refund',
   'grant',
+  'admission',
+  'loan-draw',
+  'loan-repayment',
+  'loan-interest',
+  'marketing',
 ] as const;
 
 const LOSE_REASONS = ['deadline', 'park_rating'] as const;
@@ -1360,6 +1377,194 @@ export function validateEconomySnapshot(raw: unknown): SaveIssue | null {
 }
 
 // -----------------------------------------------------------------------------
+// M9 FinanceSnapshot schema + semantic
+// -----------------------------------------------------------------------------
+
+const FINANCE_KEYS = [
+  'parkEntryFee',
+  'loanPrincipal',
+  'monthTimer',
+  'monthsElapsed',
+  'currentMonth',
+  'history',
+] as const;
+const REPORT_KEYS = [
+  'rideIncome',
+  'shopIncome',
+  'admissionIncome',
+  'staffWages',
+  'loanInterest',
+  'researchCost',
+  'marketingCost',
+  'netProfit',
+] as const;
+const REPORT_NON_NEGATIVE_KEYS = [
+  'rideIncome',
+  'shopIncome',
+  'admissionIncome',
+  'staffWages',
+  'loanInterest',
+  'researchCost',
+  'marketingCost',
+] as const;
+
+function checkMonthlyReportSchema(raw: unknown, label: string): SaveIssue | null {
+  if (!isPlainRecord(raw) || !hasExactKeys(raw, REPORT_KEYS)) {
+    return schema(`${label} must be a monthly report object`);
+  }
+  for (const key of REPORT_KEYS) {
+    if (!isFiniteNumber(raw[key])) return schema(`${label} amounts must be finite numbers`);
+  }
+  return null;
+}
+
+export function checkFinanceSnapshotSchema(raw: unknown): SaveIssue | null {
+  if (!isPlainRecord(raw)) return schema('finance snapshot must be an object');
+  if (!hasExactKeys(raw, FINANCE_KEYS)) return schema('finance snapshot has invalid keys');
+  if (!isFiniteNumber(raw.parkEntryFee)) return schema('finance parkEntryFee must be finite');
+  if (!isFiniteNumber(raw.loanPrincipal)) return schema('finance loanPrincipal must be finite');
+  if (!isFiniteNumber(raw.monthTimer)) return schema('finance monthTimer must be finite');
+  if (!isFiniteNumber(raw.monthsElapsed)) return schema('finance monthsElapsed must be finite');
+  const currentIssue = checkMonthlyReportSchema(raw.currentMonth, 'finance.currentMonth');
+  if (currentIssue !== null) return currentIssue;
+  if (
+    !Array.isArray(raw.history) ||
+    raw.history.length > FINANCIAL_HISTORY_MONTHS
+  ) {
+    return schema('finance history must be a bounded array');
+  }
+  for (let i = 0; i < raw.history.length; i++) {
+    const itemIssue = checkMonthlyReportSchema(raw.history[i], 'finance.history item');
+    if (itemIssue !== null) return itemIssue;
+  }
+  return null;
+}
+
+function checkMonthlyReportSemantic(raw: MonthlyFinancialReport, label: string): SaveIssue | null {
+  for (const key of REPORT_NON_NEGATIVE_KEYS) {
+    const value = raw[key];
+    if (!Number.isSafeInteger(value) || value < 0) {
+      return state(`${label} ${key} must be a non-negative integer`);
+    }
+  }
+  if (!isInteger(raw.netProfit) || !Number.isSafeInteger(raw.netProfit)) {
+    return state(`${label} netProfit must be an integer`);
+  }
+  const expected =
+    raw.rideIncome +
+    raw.shopIncome +
+    raw.admissionIncome -
+    raw.staffWages -
+    raw.loanInterest -
+    raw.researchCost -
+    raw.marketingCost;
+  if (raw.netProfit !== expected) {
+    return state(`${label} netProfit does not match its income/expense buckets`);
+  }
+  return null;
+}
+
+export function checkFinanceSnapshotSemantic(raw: FinanceSnapshot): SaveIssue | null {
+  if (
+    !isInteger(raw.parkEntryFee) ||
+    raw.parkEntryFee < PARK_ENTRY_FEE_MIN ||
+    raw.parkEntryFee > PARK_ENTRY_FEE_MAX
+  ) {
+    return state('finance parkEntryFee is out of range');
+  }
+  if (
+    !isInteger(raw.loanPrincipal) ||
+    raw.loanPrincipal < 0 ||
+    raw.loanPrincipal > LOAN_MAX ||
+    raw.loanPrincipal % LOAN_STEP !== 0
+  ) {
+    return state('finance loanPrincipal is invalid');
+  }
+  if (
+    !isFiniteNumber(raw.monthTimer) ||
+    raw.monthTimer < 0 ||
+    raw.monthTimer >= FINANCE_MONTH_SECONDS
+  ) {
+    return state('finance monthTimer is out of range');
+  }
+  if (!isInteger(raw.monthsElapsed) || raw.monthsElapsed < 0) {
+    return state('finance monthsElapsed is invalid');
+  }
+  const currentIssue = checkMonthlyReportSemantic(raw.currentMonth, 'finance.currentMonth');
+  if (currentIssue !== null) return currentIssue;
+  if (raw.history.length > FINANCIAL_HISTORY_MONTHS) {
+    return state('finance history is too long');
+  }
+  for (let i = 0; i < raw.history.length; i++) {
+    const itemIssue = checkMonthlyReportSemantic(raw.history[i], 'finance history');
+    if (itemIssue !== null) return itemIssue;
+  }
+  return null;
+}
+
+export function validateFinanceSnapshot(raw: unknown): SaveIssue | null {
+  const schemaIssue = checkFinanceSnapshotSchema(raw);
+  if (schemaIssue !== null) return schemaIssue;
+  return checkFinanceSnapshotSemantic(raw as FinanceSnapshot);
+}
+
+// -----------------------------------------------------------------------------
+// M9 MarketingSnapshot schema + semantic
+// -----------------------------------------------------------------------------
+
+const MARKETING_KEYS = ['activeCampaign'] as const;
+const ACTIVE_CAMPAIGN_KEYS = ['type', 'durationSeconds', 'remainingSeconds'] as const;
+
+function isCampaignType(value: unknown): value is MarketingCampaignType {
+  return (
+    typeof value === 'string' &&
+    (MARKETING_CAMPAIGN_TYPES as readonly string[]).includes(value)
+  );
+}
+
+export function checkMarketingSnapshotSchema(raw: unknown): SaveIssue | null {
+  if (!isPlainRecord(raw)) return schema('marketing snapshot must be an object');
+  if (!hasExactKeys(raw, MARKETING_KEYS)) return schema('marketing snapshot has invalid keys');
+  const campaign = raw.activeCampaign;
+  if (campaign === null) return null;
+  if (!isPlainRecord(campaign) || !hasExactKeys(campaign, ACTIVE_CAMPAIGN_KEYS)) {
+    return schema('marketing activeCampaign has invalid keys');
+  }
+  if (!isCampaignType(campaign.type)) {
+    return schema('marketing activeCampaign type is invalid');
+  }
+  if (!isFiniteNumber(campaign.durationSeconds) || !isFiniteNumber(campaign.remainingSeconds)) {
+    return schema('marketing campaign timings must be finite numbers');
+  }
+  return null;
+}
+
+export function checkMarketingSnapshotSemantic(raw: MarketingSnapshot): SaveIssue | null {
+  const campaign = raw.activeCampaign;
+  if (campaign === null) return null;
+  if (!isCampaignType(campaign.type)) {
+    return state('marketing campaign type is invalid');
+  }
+  if (campaign.durationSeconds !== MARKETING_CAMPAIGN_DURATIONS[campaign.type]) {
+    return state('marketing campaign duration does not match its type');
+  }
+  if (
+    !isFiniteNumber(campaign.remainingSeconds) ||
+    campaign.remainingSeconds < 0 ||
+    campaign.remainingSeconds > campaign.durationSeconds
+  ) {
+    return state('marketing campaign remainingSeconds is out of range');
+  }
+  return null;
+}
+
+export function validateMarketingSnapshot(raw: unknown): SaveIssue | null {
+  const schemaIssue = checkMarketingSnapshotSchema(raw);
+  if (schemaIssue !== null) return schemaIssue;
+  return checkMarketingSnapshotSemantic(raw as MarketingSnapshot);
+}
+
+// -----------------------------------------------------------------------------
 // ResearchState schema + semantic
 // -----------------------------------------------------------------------------
 
@@ -1614,6 +1819,19 @@ const TOP_KEYS = [
   'research',
   'parkElapsedSeconds',
 ] as const;
+const TOP_OPTIONAL_KEYS = ['finance', 'marketing'] as const;
+
+function hasValidSaveKeys(raw: Record<string, unknown>): boolean {
+  const allowed = new Set<string>([...TOP_KEYS, ...TOP_OPTIONAL_KEYS]);
+  const own = Object.keys(raw);
+  for (const key of own) {
+    if (!allowed.has(key)) return false;
+  }
+  for (const key of TOP_KEYS) {
+    if (!hasOwn.call(raw, key)) return false;
+  }
+  return true;
+}
 
 export interface SaveValidationResult {
   readonly ok: boolean;
@@ -1634,7 +1852,7 @@ function failure(problem: SaveIssue): SaveValidationResult {
 export function validateSerializedSave(raw: unknown): SaveValidationResult {
   let phase: 'top' | 'schema' | 'semantic' = 'top';
   try {
-    if (!isPlainRecord(raw) || !hasExactKeys(raw, TOP_KEYS)) {
+    if (!isPlainRecord(raw) || !hasValidSaveKeys(raw)) {
       return failure(schema('save payload must be an object with the exact save keys'));
     }
     if (raw.format !== SAVE_GAME_FORMAT) {
@@ -1656,6 +1874,12 @@ export function validateSerializedSave(raw: unknown): SaveValidationResult {
       () => checkEconomySnapshotSchema(raw.economy),
       () => checkResearchSnapshotSchema(raw.research),
     ];
+    if (hasOwn.call(raw, 'finance')) {
+      schemaChecks.push(() => checkFinanceSnapshotSchema(raw.finance));
+    }
+    if (hasOwn.call(raw, 'marketing')) {
+      schemaChecks.push(() => checkMarketingSnapshotSchema(raw.marketing));
+    }
     for (const check of schemaChecks) {
       const result = check();
       if (result !== null) return failure(result);
@@ -1690,6 +1914,15 @@ export function validateSerializedSave(raw: unknown): SaveValidationResult {
 
     const researchIssue = checkResearchSnapshotSemantic(save.research);
     if (researchIssue !== null) return failure(researchIssue);
+
+    if (save.finance !== undefined) {
+      const financeIssue = checkFinanceSnapshotSemantic(save.finance);
+      if (financeIssue !== null) return failure(financeIssue);
+    }
+    if (save.marketing !== undefined) {
+      const marketingIssue = checkMarketingSnapshotSemantic(save.marketing);
+      if (marketingIssue !== null) return failure(marketingIssue);
+    }
 
     const scenarioIssue = checkScenarioSnapshotSemantic(save.scenario);
     if (scenarioIssue !== null) return failure(scenarioIssue);

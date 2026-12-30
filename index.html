@@ -15,11 +15,14 @@
     <div id="app">
       <!-- Frosted top bar: Cash / Guests / Park Rating (0–999, plain text,
            never a live region) stats + Pause / 1× / 3× speed buttons + the M7
-           Research toggle, Scenarios / Save / Load controls + the M6
-           Staff & Guest Thoughts disclosure toggle (aria-controls
+           Research toggle, M9 Finances & Marketing dialog trigger (#finance-
+           button, aria-haspopup="dialog"), Scenarios / Save / Load controls
+           + the M6 Staff & Guest Thoughts disclosure toggle (aria-controls
            "staff-drawer") + the M8 T8.3 audio group (native mute toggle +
            labeled master-volume range; hidden until Web Audio is supported).
-           Populated by src/ui/HudOverlay.ts. -->
+           Populated by src/ui/HudOverlay.ts. The M9 Finances dialog itself is
+           a native <dialog> appended to <body> by src/ui/FinanceModal.ts
+           (showModal; focus returns to #finance-button on close). -->
       <header id="hud-top" class="hud hud--top"></header>
 
       <!-- WebGL diorama canvas is mounted here by SceneManager (src/render/). -->
@@ -29,10 +32,12 @@
            Raise / Lower), Park builds (Path $15, Burger / Drinks / Restroom
            $300), Flat rides (Ferris wheel / Swing carousel / Drop tower) and
            Scenery (pine / oak / fountain / bench / lamp) — plus the M3 Coaster
-           builder toggle with its track-piece palette (including the M5 Bank
-           L/R, Brakes and Loop specials), the build orientation indicator
-           (R rotates flat rides, benches and scenery too) and the M7 scenario
-           objective pill (scenario name, live goal chips, deadline clock).
+           builder toggle with its M9 two-tab structure ('Track pieces' palette
+           including the M5 Bank L/R, Brakes and Loop specials, and the M9
+           'Blueprints' tab with the four catalog blueprints + rotate control),
+           the build orientation indicator (R rotates flat rides, benches,
+           scenery and the blueprint ghost too) and the M7 scenario objective
+           pill (scenario name, live goal chips, deadline clock).
            Populated by src/ui/HudOverlay.ts. -->
       <footer id="hud-bottom" class="hud hud--bottom"></footer>
 

@@ -22,6 +22,7 @@
 import {
   ELEVATION_UNIT,
   FLAT_RIDE_CAPACITIES,
+  PARK_ADMISSION_LABEL,
   GUEST_DEFAULT_SEED,
   GUEST_LITTER_CHANCE_PER_SECOND,
   GUEST_MAX_COUNT,
@@ -44,6 +45,8 @@ import {
   type BuildRotation,
   type CoasterRatings,
   type EconomyManager as EconomyManagerContract,
+  type FinanceManager,
+  type FinanceView,
   type FlatRideRatings,
   type GridPos,
   type Guest,
@@ -54,11 +57,12 @@ import {
   type GuestThoughtSource,
   type LitterItem,
   type LitterType,
+  type MarketingGuestManager as MarketingGuestManagerContract,
+  type MarketingView,
   type ParkMap,
   type RideAffinity,
   type SceneryEntity,
   type SceneryView,
-  type StaffGuestManager as StaffGuestManagerContract,
   type StallEntity,
   type StallType,
 } from '../types.ts';
@@ -285,11 +289,14 @@ function headingBetween(from: GridPos, to: GridPos): BuildRotation {
  * Deterministic fixed-tick guest simulation implementing the `GuestManager`
  * contract. Construct with `new GuestManager(map, economy, options?)`.
  */
-export class GuestManager implements StaffGuestManagerContract {
+export class GuestManager implements MarketingGuestManagerContract {
   private readonly map: ParkMap;
   private readonly economy: EconomyManagerContract;
   /** Optional scenery view when the map implements ParkExpansionMap (T5.1). */
   private readonly scenery: SceneryView | null;
+  /** Optional M9 one-way marketing/finance views (never serialized). */
+  private marketingView: MarketingView | null = null;
+  private financeView: FinanceView | null = null;
 
   /** Seed restored by reset() when no new seed is supplied. */
   private configuredSeed = GUEST_DEFAULT_SEED;
@@ -338,6 +345,24 @@ export class GuestManager implements StaffGuestManagerContract {
     this.rngState = this.configuredSeed;
     this.trashRngState = deriveStreamSeed(this.configuredSeed, TRASH_SEED_SALT);
     this.vomitRngState = deriveStreamSeed(this.configuredSeed, VOMIT_SEED_SALT);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 9 — one-way marketing/finance bindings
+  // ---------------------------------------------------------------------------
+
+  /** Binds (or clears with null) the read-only marketing view; survives reset(). */
+  bindMarketing(marketing: MarketingView | null): boolean {
+    if (marketing !== null && typeof marketing !== 'object') return false;
+    this.marketingView = marketing;
+    return true;
+  }
+
+  /** Binds (or clears with null) the read-only finance view; survives reset(). */
+  bindFinance(finance: FinanceView | null): boolean {
+    if (finance !== null && typeof finance !== 'object') return false;
+    this.financeView = finance;
+    return true;
   }
 
   // ---------------------------------------------------------------------------
@@ -972,7 +997,7 @@ export class GuestManager implements StaffGuestManagerContract {
         this.spawnTimer = 0;
         return;
       }
-      this.spawnTimer += SPAWN_INTERVAL_SECONDS;
+      this.spawnTimer += SPAWN_INTERVAL_SECONDS / this.getSpawnMultiplier();
     }
     if (this.guests.length >= GUEST_MAX_COUNT && this.spawnTimer < 0) {
       this.spawnTimer = 0;
@@ -1035,6 +1060,7 @@ export class GuestManager implements StaffGuestManagerContract {
     hideInternalGuestFields(guest);
     this.placeAtTileCenter(guest, entrance.x, entrance.z);
     this.guests.push(guest);
+    this.chargeAdmission();
     return true;
   }
 
@@ -1378,6 +1404,10 @@ export class GuestManager implements StaffGuestManagerContract {
     const stalls = this.map.getStalls();
     if (stalls.length === 0) return null;
 
+    const demandMultiplier = this.getDemandMultiplier();
+    const urgentThreshold = STALL_NEED_THRESHOLD / demandMultiplier;
+    const browseChance = Math.min(1, STALL_BROWSE_CHANCE * demandMultiplier);
+
     let best: StallCandidate | null = null;
     for (const stall of stalls) {
       const service = stall.serviceTile;
@@ -1391,8 +1421,8 @@ export class GuestManager implements StaffGuestManagerContract {
     }
     if (best === null) return null;
 
-    if (best.need >= STALL_NEED_THRESHOLD) return best;
-    return this.nextRandom() < STALL_BROWSE_CHANCE ? best : null;
+    if (best.need >= urgentThreshold) return best;
+    return this.nextRandom() < browseChance ? best : null;
   }
 
   private isBetterStall(
@@ -1452,11 +1482,10 @@ export class GuestManager implements StaffGuestManagerContract {
     const stall = guest.targetStallId !== null ? this.findStall(guest.targetStallId) : null;
     if (stall !== null) {
       this.applyStallEffect(guest, stall.type);
-      this.economy.earn(
-        STALL_SALE_PRICES[stall.type],
-        'stall-sale',
-        STALL_SALE_LABELS[stall.type],
-      );
+      const price = this.stallSalePrice(stall.type);
+      if (price > 0) {
+        this.economy.earn(price, 'stall-sale', STALL_SALE_LABELS[stall.type]);
+      }
       if (stall.type === 'burger') {
         this.appendThought(guest.id, 'That burger hit the spot!', 'positive', 'stall');
       } else if (stall.type === 'drinks') {
@@ -1473,6 +1502,82 @@ export class GuestManager implements StaffGuestManagerContract {
     guest.path = [];
     guest.pathIndex = 0;
     guest.moveProgress = 0;
+  }
+
+  private getSpawnMultiplier(): number {
+    const view = this.marketingView;
+    if (view === null) return 1;
+    let value: unknown;
+    if (typeof view.getSpawnMultiplier === 'function') {
+      value = view.getSpawnMultiplier();
+    } else if (view.modifiers && typeof view.modifiers.spawnMultiplier === 'number') {
+      value = view.modifiers.spawnMultiplier;
+    }
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 1;
+  }
+
+  private getDemandMultiplier(): number {
+    const view = this.marketingView;
+    if (view === null) return 1;
+    let value: unknown;
+    if (typeof view.getDemandMultiplier === 'function') {
+      value = view.getDemandMultiplier();
+    } else if (view.modifiers && typeof view.modifiers.demandMultiplier === 'number') {
+      value = view.modifiers.demandMultiplier;
+    }
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 1;
+  }
+
+  private getAdmissionMultiplier(): number {
+    const view = this.marketingView;
+    if (view === null) return 1;
+    let value: unknown;
+    if (typeof view.getAdmissionMultiplier === 'function') {
+      value = view.getAdmissionMultiplier();
+    } else if (view.modifiers && typeof view.modifiers.admissionMultiplier === 'number') {
+      value = view.modifiers.admissionMultiplier;
+    }
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 1;
+  }
+
+  private getShopPriceMultiplier(): number {
+    const view = this.marketingView;
+    if (view === null) return 1;
+    let value: unknown;
+    if (typeof view.getShopPriceMultiplier === 'function') {
+      value = view.getShopPriceMultiplier();
+    } else if (view.modifiers && typeof view.modifiers.shopPriceMultiplier === 'number') {
+      value = view.modifiers.shopPriceMultiplier;
+    }
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 1;
+  }
+
+  /** Whole-dollar sale price for a completed stall service (M9 modifier aware). */
+  private stallSalePrice(type: StallType): number {
+    const base = STALL_SALE_PRICES[type];
+    if (type === 'restroom') return base;
+    const multiplier = this.getShopPriceMultiplier();
+    return Math.max(0, Math.floor(base * multiplier));
+  }
+
+  /** Charges exactly one admission fee for a successfully spawned guest. */
+  private chargeAdmission(): void {
+    const finance = this.financeView;
+    if (finance === null) return;
+    const rawFee = finance.parkEntryFee;
+    const fee =
+      typeof rawFee === 'number' && Number.isFinite(rawFee)
+        ? Math.max(0, Math.floor(rawFee * this.getAdmissionMultiplier()))
+        : 0;
+    const withCollector = finance as FinanceView & {
+      collectAdmissionFee?: (feeOverride?: number) => number;
+    };
+    if (typeof withCollector.collectAdmissionFee === 'function') {
+      withCollector.collectAdmissionFee(fee);
+    } else if (fee > 0) {
+      const ledger = this.economy as unknown as FinanceManager;
+      ledger.earn(fee, 'admission', PARK_ADMISSION_LABEL);
+    }
   }
 
   private applyStallEffect(guest: InternalGuest, type: StallType): void {

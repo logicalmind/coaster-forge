@@ -120,6 +120,8 @@ import { CoasterPhysics } from './core/coaster/CoasterPhysics';
 import { FlatRideManager } from './core/rides/FlatRideManager';
 import { StaffManager } from './core/staff/StaffManager';
 import { ResearchManager } from './core/economy/ResearchManager';
+import { MarketingManager } from './core/economy/MarketingManager';
+import { BlueprintCatalog } from './core/coaster/BlueprintCatalog';
 import { ScenarioManager } from './core/scenarios/ScenarioManager';
 import { SaveLoadManager } from './core/sim/SaveLoadManager';
 import { SimulationEngine } from './core/sim/SimulationEngine';
@@ -130,6 +132,10 @@ import {
   BUILD_TOOL_COSTS,
   DEFAULT_SCENARIO_ID,
   FLAT_RIDE_BUILD_COSTS,
+  MARKETING_CAMPAIGN_COSTS,
+  MARKETING_CAMPAIGN_LABELS,
+  PARK_ENTRY_FEE_MAX,
+  PARK_ENTRY_FEE_MIN,
   PHYSICS_DT,
   RESEARCH_FUNDING_LABELS,
   SCENERY_BUILD_COSTS,
@@ -139,11 +145,17 @@ import {
   TRACK_SPECIAL_TYPES,
 } from './core/types';
 import type {
+  BlueprintGhost,
+  BlueprintGhostView,
+  BlueprintId,
+  BlueprintPlacementContext,
+  BlueprintPlacementPreview,
   BuildRotation,
   CoasterView,
   ExpansionBuildToolMode,
   FlatRideType,
   GridPos,
+  MarketingCampaignType,
   ParkExpansionMap,
   ParkClock,
   ResearchCategory,
@@ -167,13 +179,18 @@ import type {
 } from './core/types';
 import {
   HudOverlay,
+  describeBlueprintPlacementError,
   describePlacementError,
   describePieceLabel,
   FLAT_RIDE_LABELS,
   PIECE_LABELS,
   SCENERY_LABELS,
 } from './ui/HudOverlay';
-import type { HudCoasterState } from './ui/HudOverlay';
+import type {
+  HudBlueprintStatus,
+  HudBuilderTab,
+  HudCoasterState,
+} from './ui/HudOverlay';
 import { RideInspector, BREAKDOWN_KIND_LABELS } from './ui/RideInspector';
 import { StaffPanel, STAFF_TYPE_LABELS } from './ui/StaffPanel';
 import {
@@ -187,6 +204,7 @@ import {
 } from './ui/ResearchPanel';
 import { SaveLoadDialog } from './ui/SaveLoadDialog';
 import type { SaveLoadDialogMeta } from './ui/SaveLoadDialog';
+import { FinanceModal } from './ui/FinanceModal';
 
 /**
  * Fixed simulation clock step (docs/SPEC.md §3): 0.016 s, shared by the guest
@@ -257,14 +275,31 @@ interface SelectionState {
   staffPanelOpen: boolean;
   /** M7 T7.3: Research & development drawer open state. */
   researchPanelOpen: boolean;
+  /**
+   * M9 T9.3: which builder tab is active — 'pieces' shows the M3/M5 track
+   * palette, 'blueprints' switches the builder into one-click blueprint ghost
+   * mode (hover preview + click placement; R rotates the ghost).
+   */
+  builderTab: HudBuilderTab;
+  /** M9 T9.3: blueprint selected in the Blueprints tab (null = none yet). */
+  activeBlueprintId: BlueprintId | null;
+  /** M9 T9.3: blueprint ghost rotation (R cycles BUILD_ROTATIONS). */
+  blueprintRotation: BuildRotation;
 }
 
 /**
  * The read-only aggregate handed to Lane 2's coaster renderer: the locked
  * `CoasterView` plus `getNodes()` so the renderer can also draw the OPEN
  * chain (rails for placed pieces before closure).
+ *
+ * M9 T9.3: additionally implements the full locked `BlueprintGhostView`
+ * surface (blueprints tab data + procedural ghost) on top of `CoasterView`,
+ * so Lane 2's widened `CoasterRenderView` accepts it unchanged and the
+ * blueprint ghost renders while the Blueprints tab is active.
  */
-interface CoasterSceneView extends CoasterView {
+interface CoasterSceneView
+  extends CoasterView,
+    Omit<BlueprintGhostView, keyof CoasterView> {
   /** Current builder chain in travel order (live, read-only). */
   getNodes(): readonly TrackNode[];
 }
@@ -292,9 +327,27 @@ function bootstrap(): void {
   const park: ParkExpansionMap = world;
   const guests = new GuestManager(park, economy);
 
+  // --- M9 T9.1: marketing campaigns + finance bindings -------------------------
+  // Locked construction order: `new MarketingManager(economy)` (one-way
+  // reference to the cash ledger; no back-reference), then the one-way guest
+  // bindings `guests.bindMarketing(marketing)` / `guests.bindFinance(economy)`
+  // exactly once. The bindings survive `reset()` and are never serialized;
+  // while bound, GuestManager applies the locked admission charge and
+  // campaign modifiers at spawn. Neither manager is ticked here — the
+  // SimulationEngine owns the single M9 fixed-step order.
+  const marketing = new MarketingManager(economy);
+  guests.bindMarketing(marketing);
+  guests.bindFinance(economy);
+
   // --- M3: coaster builder + deterministic 1D physics -----------------------
   const builder = new CoasterBuilder(park);
   const physics = new CoasterPhysics();
+
+  // --- M9 T9.1: blueprint catalog (stateless — safe to construct anywhere) ----
+  // Holds only the immutable four-blueprint data table; `preview`/`place` take
+  // every live dependency in a `BlueprintPlacementContext` (built below) and
+  // keep no mutable state.
+  const blueprints = new BlueprintCatalog();
 
   // --- M4: ride operations controller (T4.3 wiring) --------------------------
   // Locked contract: `new CoasterOperations(park, economy, physics)` followed
@@ -343,6 +396,9 @@ function bootstrap(): void {
     selectedFlatRideId: null,
     staffPanelOpen: false,
     researchPanelOpen: false,
+    builderTab: 'pieces',
+    activeBlueprintId: null,
+    blueprintRotation: 0,
   };
 
   /**
@@ -375,6 +431,11 @@ function bootstrap(): void {
     flatRides,
     staff,
     research,
+    // M9 T9.3: the concrete EconomyManager implements FinanceManager, so the
+    // same instance is passed as `finance` — `startScenario` resets finance
+    // after the economy reset and clears any active campaign via marketing.reset().
+    finance: economy,
+    marketing,
     clock: parkClock,
   });
 
@@ -394,6 +455,11 @@ function bootstrap(): void {
     staff,
     guests,
     research,
+    // M9 T9.3: optional M9 persistence sources — capture()/applySave() round-
+    // trip the finance section (entry fee, loan, month ring buffer) and the
+    // marketing section (active campaign) through the same managers.
+    finance: economy,
+    marketing,
     clock: parkClock,
   });
 
@@ -419,6 +485,12 @@ function bootstrap(): void {
     flatRides,
     staff,
     research,
+    // M9 T9.3: the engine runs the locked single-tick order — finance monthly
+    // rollovers after staff wages/research billing, marketing campaign timers
+    // alongside — via these two references. Lane 3 never ticks them itself
+    // (no double ticks).
+    finance: economy,
+    marketing,
     scenario,
     clock: parkClock,
   };
@@ -434,12 +506,146 @@ function bootstrap(): void {
   /** Latest hover ghost preview (null when nothing is hovered / inactive). */
   let hoverPreview: TrackPreview | null = null;
 
+  // --- M9 T9.3: blueprint ghost mode state ------------------------------------
+  // The catalog preview is stateless; these two variables cache the current
+  // hover anchor + its preview so the renderer view, the HUD guidance row and
+  // click placement all read ONE consistent verdict per frame.
+  /** Hover anchor tile the blueprint ghost is previewed at (null = no hover). */
+  let blueprintAnchor: GridPos | null = null;
+  /** Latest stateless `BlueprintCatalog.preview` at the anchor (null = none). */
+  let blueprintPreview: BlueprintPlacementPreview | null = null;
+
+  /** True while the builder dock is in one-click Blueprints ghost mode. */
+  function isBlueprintMode(): boolean {
+    return selection.coasterActive && selection.builderTab === 'blueprints';
+  }
+
+  /** Live dependencies for stateless blueprint preview/placement (locked ctx). */
+  function blueprintPlacementContext(): BlueprintPlacementContext {
+    return { map: world, builder, economy, research };
+  }
+
+  /**
+   * Recompute the cached blueprint preview from the current anchor/rotation/
+   * selection (null when blueprint mode is off, nothing is selected, or there
+   * is no hover anchor). Called on pointer moves, R/selection changes AND
+   * once per frame while hovering — affordability/research unlocks can flip
+   * between pointer moves, and the ghost must stay truthful.
+   */
+  function refreshBlueprintPreview(): void {
+    if (
+      !isBlueprintMode() ||
+      selection.activeBlueprintId === null ||
+      blueprintAnchor === null
+    ) {
+      blueprintPreview = null;
+      return;
+    }
+    blueprintPreview = blueprints.preview(
+      selection.activeBlueprintId,
+      blueprintAnchor,
+      selection.blueprintRotation,
+      blueprintPlacementContext(),
+    );
+  }
+
+  /** Clear all blueprint-mode state (builder exit / tab switch / booth mode). */
+  function resetBlueprintState(): void {
+    selection.builderTab = 'pieces';
+    selection.activeBlueprintId = null;
+    selection.blueprintRotation = 0;
+    blueprintAnchor = null;
+    blueprintPreview = null;
+  }
+
+  /**
+   * Derive the procedural `BlueprintGhost` consumed by Lane 2's renderer from
+   * the cached preview (pure derivation — never mutates core state). Null
+   * whenever blueprint mode is off, nothing is selected, or there is no hover
+   * anchor (locked contract: `getBlueprintGhost()` returns null then).
+   */
+  function buildBlueprintGhost(): BlueprintGhost | null {
+    if (!isBlueprintMode() || blueprintPreview === null) return null;
+    const preview = blueprintPreview;
+    const def = blueprints.getBlueprint(preview.blueprintId);
+    return {
+      blueprintId: preview.blueprintId,
+      name: def !== null ? def.name : preview.blueprintId,
+      anchor: preview.anchor,
+      rotation: preview.rotation,
+      preview,
+      nodes: preview.nodes,
+      footprint: preview.footprint,
+      bounds: preview.bounds,
+      worldPoints: preview.worldPoints,
+      valid: preview.valid,
+      error: preview.error,
+      color: preview.valid ? 'green' : 'red',
+    };
+  }
+
+  /**
+   * HUD guidance-row status for the selected blueprint (change-cached DOM
+   * writes inside HudOverlay): catalog facts + the live preview verdict.
+   * Null when blueprint mode is off or nothing is selected.
+   */
+  function buildBlueprintStatus(): HudBlueprintStatus | null {
+    if (!isBlueprintMode() || selection.activeBlueprintId === null) {
+      return null;
+    }
+    const def = blueprints.getBlueprint(selection.activeBlueprintId);
+    if (def === null) return null;
+    const preview = blueprintPreview;
+    return {
+      blueprintId: def.id,
+      name: def.name,
+      description: def.description,
+      cost: preview !== null ? preview.cost : def.estimatedCost,
+      ratings: preview !== null ? preview.ratings : def.ratings,
+      valid: preview !== null && preview.valid,
+      error: preview !== null ? preview.error : null,
+      affordable:
+        preview !== null
+          ? preview.affordable
+          : economy.canAfford(def.estimatedCost),
+      researchAvailable:
+        preview !== null ? preview.researchAvailable : true,
+      rotation: selection.blueprintRotation,
+    };
+  }
+
   const coasterView: CoasterSceneView = {
     getCoaster: () => builder.getCoaster(),
+    // Locked contract: while blueprint mode is active the single-piece ghost
+    // is suppressed (null), and vice versa the blueprint ghost is null.
     getPreview: () =>
-      selection.coasterActive && !builder.isClosed() ? hoverPreview : null,
+      selection.coasterActive &&
+      !isBlueprintMode() &&
+      !builder.isClosed()
+        ? hoverPreview
+        : null,
     getTrain: () => physics.train,
     getNodes: () => builder.getNodes(),
+    blueprints: blueprints.blueprints,
+    // M9 T9.3 (locked BlueprintGhostView contract): these four values mutate
+    // every frame (tab switches, R rotations, pointer hovers), so they MUST be
+    // live accessors — snapshot properties would freeze the construction-time
+    // values (blueprintMode would stay false forever) and the renderer/HUD
+    // would never see ghost mode.
+    get blueprintMode(): boolean {
+      return isBlueprintMode();
+    },
+    get activeBlueprintId(): BlueprintId | null {
+      return isBlueprintMode() ? selection.activeBlueprintId : null;
+    },
+    get blueprintRotation(): BuildRotation {
+      return selection.blueprintRotation;
+    },
+    get blueprintAnchor(): GridPos | null {
+      return isBlueprintMode() ? blueprintAnchor : null;
+    },
+    getBlueprintGhost: buildBlueprintGhost,
+    getBlueprintPreview: () => (isBlueprintMode() ? blueprintPreview : null),
   };
 
   // T4.2: the 5th argument is the read-only ride-operations particle view
@@ -507,6 +713,19 @@ function bootstrap(): void {
       BUILD_ROTATIONS[(index + 1) % BUILD_ROTATIONS.length];
   }
 
+  /**
+   * M9 T9.3: R key / rotate control while the Blueprints tab is active —
+   * cycles the ghost rotation in 90° increments (BUILD_ROTATIONS) and
+   * refreshes the cached preview immediately so the ghost turns instantly
+   * even without further pointer movement.
+   */
+  function cycleBlueprintRotation(): void {
+    const index = BUILD_ROTATIONS.indexOf(selection.blueprintRotation);
+    selection.blueprintRotation =
+      BUILD_ROTATIONS[(index + 1) % BUILD_ROTATIONS.length];
+    refreshBlueprintPreview();
+  }
+
   // --- M4: two-tile booth placement workflow (T4.3) ---------------------------
   // The entrance and exit booths are ONE atomic pair (locked contract:
   // `CoasterOperations.placeEntranceExit`). While `booth.active`, map clicks
@@ -561,6 +780,8 @@ function bootstrap(): void {
     selection.coasterActive = false;
     hoverPreview = null;
     coasterIssue = null;
+    // M9 T9.3: booth placement also exits blueprint ghost mode.
+    resetBlueprintState();
     booth.active = true;
     booth.step = 'entrance';
     booth.entrancePos = null;
@@ -717,6 +938,8 @@ function bootstrap(): void {
           selection.coasterActive = false;
           hoverPreview = null;
           coasterIssue = null;
+          // M9 T9.3: leaving the builder also exits blueprint ghost mode.
+          resetBlueprintState();
         }
       },
       onSpeedSelected: (speed) => {
@@ -729,10 +952,39 @@ function bootstrap(): void {
         if (!active) {
           hoverPreview = null;
           coasterIssue = null;
+          // M9 T9.3: builder off → back to the pieces tab, no ghost state.
+          resetBlueprintState();
         }
       },
       onPieceSelected: (piece) => {
         selection.coasterPiece = piece;
+      },
+      // --- M9 T9.3: builder tabs + blueprint catalog controls -------------------
+      onBuilderTabSelected: (tab) => {
+        if (selection.builderTab === tab) return;
+        selection.builderTab = tab;
+        if (tab === 'pieces') {
+          // Leaving ghost mode: drop the selection + hover cache so the
+          // single-piece palette resumes with a clean state.
+          selection.activeBlueprintId = null;
+          blueprintAnchor = null;
+          blueprintPreview = null;
+        } else {
+          // Entering ghost mode: the single-piece preview must not linger.
+          hoverPreview = null;
+          coasterIssue = null;
+          refreshBlueprintPreview();
+        }
+      },
+      onBlueprintSelected: (id) => {
+        if (selection.activeBlueprintId === id) return;
+        selection.activeBlueprintId = id;
+        // Re-preview immediately at the current anchor (if any) so the ghost
+        // updates without waiting for the next pointer move.
+        refreshBlueprintPreview();
+      },
+      onBlueprintRotateRequested: () => {
+        cycleBlueprintRotation();
       },
       onStaffPanelToggled: (open) => {
         setStaffPanelOpen(open);
@@ -749,6 +1001,11 @@ function bootstrap(): void {
       onSaveRequested: () => handleSaveRequested(),
       onLoadRequested: () => {
         saveLoadDialog.open(readBrowserSaveMeta());
+      },
+      onFinancesRequested: () => {
+        // M9 T9.3: open the Finances & Marketing native dialog (showModal);
+        // the platform restores focus to this button on close.
+        financeModal.open();
       },
       onUndoRequested: () => handleUndo(),
       onClearRequested: () => handleClear(),
@@ -778,6 +1035,11 @@ function bootstrap(): void {
         syncAudioControls();
       },
     },
+    // M9 T9.3: the locked four-blueprint catalog (BLUEPRINT_IDS order) drives
+    // the builder's Blueprints tab — one toggle button per catalog entry with
+    // its exact estimated cost. Without this argument HudOverlay degrades to
+    // pieces-tab-only and hides the Blueprints toggle.
+    blueprints.blueprints,
   );
 
   // --- M7 T7.3: apply the default scenario preset at startup -------------------
@@ -1002,12 +1264,13 @@ function bootstrap(): void {
   // app shortcut is suppressed (the keydown guard + the frame-loop gate);
   // held pan keys are cleared on open so the camera never drifts.
 
-  /** True while any M7 native dialog owns the screen (sim paused). */
+  /** True while any M7/M9 native dialog owns the screen (sim paused). */
   function anyModalOpen(): boolean {
     return (
       scenarioModal.isOpen() ||
       outcomeDialog.isOpen() ||
-      saveLoadDialog.isOpen()
+      saveLoadDialog.isOpen() ||
+      financeModal.isOpen()
     );
   }
 
@@ -1057,6 +1320,67 @@ function bootstrap(): void {
     onOpened: () => heldPanKeys.clear(),
     onClosed: () => {
       // Closing without loading mutates nothing.
+    },
+  });
+
+  // --- M9 T9.3: Finances & Marketing dialog -------------------------------------
+  // Pure presentation (FinanceModal owns no simulation truth): every intent is
+  // routed to the authoritative managers (`economy` for fee/loan, `marketing`
+  // for campaigns), which remain the single source for validation, ledger
+  // charges and monthly rollovers — no double ticks, no double charges. The
+  // dialog is fed a fresh snapshot every frame while open (change-cached).
+  const financeModal = new FinanceModal({
+    onBorrowLoan: (amount) => {
+      if (economy.borrowLoan(amount)) {
+        hud.announce(
+          `Borrowed $${amount.toLocaleString('en-US')} from the bank — it is a cash credit, not income.`,
+        );
+      } else {
+        hud.announce('The bank will not lend that amount right now.');
+      }
+    },
+    onRepayLoan: (amount) => {
+      if (economy.repayLoan(amount)) {
+        hud.announce(`Repaid $${amount.toLocaleString('en-US')} to the bank.`);
+      } else {
+        hud.announce('That repayment cannot be made right now.');
+      }
+    },
+    onEntryFeeDelta: (delta) => {
+      const next = economy.parkEntryFee + delta;
+      if (economy.setParkEntryFee(next)) {
+        hud.announce(
+          next === 0
+            ? 'Park entry fee set to free — guests enter without paying.'
+            : `Park entry fee set to $${next}.`,
+        );
+      } else {
+        hud.announce(
+          `The entry fee must stay between $${PARK_ENTRY_FEE_MIN} and $${PARK_ENTRY_FEE_MAX}.`,
+        );
+      }
+    },
+    onLaunchCampaign: (type: MarketingCampaignType) => {
+      if (marketing.launchCampaign(type)) {
+        hud.announce(
+          `${MARKETING_CAMPAIGN_LABELS[type]} launched — $${MARKETING_CAMPAIGN_COSTS[type].toLocaleString('en-US')} spent.`,
+        );
+      } else {
+        hud.announce(
+          'That campaign cannot launch right now — one campaign runs at a time and the park must afford it.',
+        );
+      }
+    },
+    onCancelCampaign: () => {
+      if (marketing.cancelCampaign()) {
+        hud.announce('Campaign cancelled — no refund.');
+      } else {
+        hud.announce('No campaign is running.');
+      }
+    },
+    onOpened: () => heldPanKeys.clear(),
+    onClosed: () => {
+      // The sim resumes automatically: anyModalOpen() is false again.
     },
   });
 
@@ -1222,6 +1546,9 @@ function bootstrap(): void {
     selection.coasterActive = false;
     hoverPreview = null;
     coasterIssue = null;
+    // M9 T9.3: the loaded park has no blueprint ghost state — reset to the
+    // pieces tab (only on success — a failed load mutates nothing).
+    resetBlueprintState();
     // applySave already restored the coaster into physics (parked idle);
     // mirror the binding id so the next placement does not re-dispatch a
     // test train or re-announce the circuit.
@@ -1266,6 +1593,9 @@ function bootstrap(): void {
     selection.coasterActive = false;
     hoverPreview = null;
     coasterIssue = null;
+    // M9 T9.3: the rebuilt park has no blueprint ghost state — reset to the
+    // pieces tab (only on success — a failed start mutates nothing).
+    resetBlueprintState();
     // startScenario cleared the builder and released the coaster.
     boundCoasterId = null;
     lastRidePhase = operations.phase;
@@ -1579,7 +1909,55 @@ function bootstrap(): void {
     return hint !== null ? hint.heading : selection.buildRotation;
   }
 
+  /**
+   * M9 T9.3: atomic blueprint placement at the clicked anchor tile. The
+   * catalog validates first (existing track / occupied / water / clearance /
+   * research / funds — exact locked order), stamps every node into the
+   * builder, closes the circuit and charges the exact cost ONCE on success;
+   * any failure mutates nothing and announces the exact cause (with the
+   * catalog cost for `insufficient-funds`).
+   */
+  function dispatchBlueprintAt(x: number, z: number): void {
+    if (selection.activeBlueprintId === null) {
+      announceAfterHud('Pick a blueprint in the Blueprints tab first.');
+      return;
+    }
+    const anchor: GridPos = { x, z };
+    const result = blueprints.place(
+      selection.activeBlueprintId,
+      anchor,
+      selection.blueprintRotation,
+      blueprintPlacementContext(),
+    );
+    if (!result.ok) {
+      announceAfterHud(
+        result.error !== null
+          ? describeBlueprintPlacementError(result.error, result.preview.cost)
+          : 'The blueprint could not be placed there.',
+      );
+      return;
+    }
+    // Success: every node stamped, circuit closed, exact cost debited once.
+    // Sync the physics train the same way manual closure does.
+    coasterIssue = null;
+    blueprintAnchor = null;
+    blueprintPreview = null;
+    syncCoasterToPhysics();
+    const def = blueprints.getBlueprint(selection.activeBlueprintId);
+    hud.announce(
+      `${def !== null ? def.name : 'Blueprint'} built at ${x}, ${z} facing ` +
+        `${FACING_NAMES[selection.blueprintRotation]} — $${result.chargedCost.toLocaleString('en-US')} charged.`,
+    );
+  }
+
   function dispatchCoasterAt(x: number, z: number): void {
+    // M9 T9.3: blueprint ghost mode places whole circuits atomically — the
+    // catalog is the single source of validation/causes, so this branch runs
+    // before the piece-mode guards below.
+    if (isBlueprintMode()) {
+      dispatchBlueprintAt(x, z);
+      return;
+    }
     if (builder.isClosed()) {
       coasterIssue = 'already-closed';
       hud.announce(describePlacementError('already-closed'));
@@ -1620,11 +1998,23 @@ function bootstrap(): void {
   function updateHoverPreview(clientX: number, clientY: number): void {
     if (!selection.coasterActive || builder.isClosed()) {
       hoverPreview = null;
+      blueprintAnchor = null;
+      blueprintPreview = null;
       return;
     }
     const tile = scene.pickTile(clientX, clientY);
     if (tile === null) {
       hoverPreview = null;
+      blueprintAnchor = null;
+      blueprintPreview = null;
+      return;
+    }
+    // M9 T9.3: blueprint ghost mode — cache the hover anchor and preview the
+    // selected blueprint there (stateless; the single-piece ghost stays null).
+    if (isBlueprintMode()) {
+      blueprintAnchor = { x: tile.x, z: tile.z };
+      hoverPreview = null;
+      refreshBlueprintPreview();
       return;
     }
     const preview = builder.previewPiece(
@@ -1712,8 +2102,10 @@ function bootstrap(): void {
     if (event.code === 'KeyR') {
       if (!event.repeat) {
         // R rotates the booth being placed while booth placement is active,
+        // rotates the blueprint ghost while the Blueprints tab is active,
         // otherwise it cycles the track build rotation.
         if (booth.active) rotateBoothStep();
+        else if (isBlueprintMode()) cycleBlueprintRotation();
         else cycleBuildRotation();
       }
       return;
@@ -1747,6 +2139,8 @@ function bootstrap(): void {
         selection.coasterActive = false;
         hoverPreview = null;
         coasterIssue = null;
+        // M9 T9.3: Esc leaves the builder → back to the pieces tab.
+        resetBlueprintState();
         return;
       }
       if (selection.staffPanelOpen) {
@@ -1837,6 +2231,8 @@ function bootstrap(): void {
     // no build hover guidance (map clicks are suppressed in dispatchToolAt).
     if (isRidePovActive()) {
       hoverPreview = null;
+      blueprintAnchor = null;
+      blueprintPreview = null;
       return;
     }
     if (booth.active) {
@@ -1848,6 +2244,10 @@ function bootstrap(): void {
 
   canvas.addEventListener('pointerleave', () => {
     hoverPreview = null;
+    // M9 T9.3: the blueprint ghost follows the pointer — clear its cached
+    // anchor/preview so it disappears when the pointer leaves the diorama.
+    blueprintAnchor = null;
+    blueprintPreview = null;
     if (booth.active) {
       booth.hoverValid = false;
       booth.hoverBlocked = null;
@@ -2069,6 +2469,17 @@ function bootstrap(): void {
       windIntensity = Math.min(1, train.speed / WIND_FULL_SPEED);
     }
     sound.setWindIntensity(windIntensity);
+    // M9 T9.3: keep the blueprint ghost truthful while hovering — cash and
+    // research unlocks can flip affordability between pointer moves, and the
+    // preview is stateless/pure (no core mutation). Skipped when blueprint
+    // mode is off, nothing is selected, or there is no hover anchor.
+    if (
+      isBlueprintMode() &&
+      selection.activeBlueprintId !== null &&
+      blueprintAnchor !== null
+    ) {
+      refreshBlueprintPreview();
+    }
     const hudState: HudCoasterState = {
       cash: economy.cash,
       guests: guests.guestCount,
@@ -2098,11 +2509,35 @@ function bootstrap(): void {
       // M7 T7.3: research drawer disclosure state (toggle aria-expanded +
       // one discrete announcement per transition).
       researchPanelOpen: selection.researchPanelOpen,
+      // M9 T9.3: builder tab + blueprint ghost-mode state (tab toggles,
+      // catalog pressed states, guidance row and cost/ratings chips).
+      builderTab: selection.builderTab,
+      activeBlueprintId: isBlueprintMode()
+        ? selection.activeBlueprintId
+        : null,
+      blueprintRotation: selection.blueprintRotation,
+      blueprintStatus: buildBlueprintStatus(),
       // M8 T8.3: this frame's drained audio events (diagnostic snapshot of
       // the engine's authoritative queue; the HUD renders nothing from it).
       audioEvents: frameAudioEvents,
     };
     hud.update(hudState);
+    // M9 T9.3: feed the Finances & Marketing dialog a fresh manager snapshot
+    // while it is open (change-cached inside the modal — safe every frame;
+    // the dialog mutates nothing and the managers keep single authority).
+    if (financeModal.isOpen()) {
+      financeModal.update({
+        cash: economy.cash,
+        entryFee: economy.parkEntryFee,
+        loan: economy.getLoanState(),
+        history: economy.getFinancialHistory(),
+        currentMonth: economy.getCurrentMonthReport(),
+        campaign: marketing.activeCampaign,
+        canBorrowLoan: (amount) => economy.canBorrowLoan(amount),
+        canRepayLoan: (amount) => economy.canRepayLoan(amount),
+        canLaunchCampaign: (type) => marketing.canLaunchCampaign(type),
+      });
+    }
     // M7 T7.3: scenario objective pill (change-cached; hidden for
     // definition-less views — the manager always has a definition, so the
     // pill shows the active scenario name + goals + deadline clock).

@@ -71,7 +71,7 @@ export class SaveLoadManager implements SaveLoadManagerContract {
 
   capture(): SerializedSaveGame {
     const c = this.context;
-    return {
+    const save: SerializedSaveGame = {
       format: SAVE_GAME_FORMAT,
       version: SAVE_GAME_VERSION,
       scenario: c.scenario.exportScenarioSnapshot(),
@@ -83,7 +83,10 @@ export class SaveLoadManager implements SaveLoadManagerContract {
       economy: c.economy.exportEconomySnapshot(),
       research: c.research.exportResearchSnapshot(),
       parkElapsedSeconds: c.clock.getElapsedSeconds(),
+      ...(c.finance !== undefined ? { finance: c.finance.exportFinanceSnapshot() } : {}),
+      ...(c.marketing !== undefined ? { marketing: c.marketing.exportMarketingSnapshot() } : {}),
     };
+    return save;
   }
 
   serialize(): SaveSerializeResult {
@@ -249,6 +252,22 @@ export class SaveLoadManager implements SaveLoadManagerContract {
       if (!c.research.importResearchSnapshot(save.research)) return false;
       if (!c.scenario.importScenarioSnapshot(save.scenario)) return false;
       if (!c.economy.importEconomySnapshot(save.economy)) return false;
+      // M9: finance/marketing immediately after economy import and before the
+      // park clock. Legacy payloads reset them to defaults.
+      if (c.finance !== undefined) {
+        if (save.finance !== undefined) {
+          if (!c.finance.importFinanceSnapshot(save.finance)) return false;
+        } else {
+          c.finance.resetFinance();
+        }
+      }
+      if (c.marketing !== undefined) {
+        if (save.marketing !== undefined) {
+          if (!c.marketing.importMarketingSnapshot(save.marketing)) return false;
+        } else {
+          c.marketing.reset();
+        }
+      }
       // 15. Restore the app park clock.
       c.clock.setElapsedSeconds(save.parkElapsedSeconds);
       return true;

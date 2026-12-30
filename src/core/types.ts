@@ -28,6 +28,17 @@
  * and the Three-free read-only `RidePovPose`/`RidePovView` shapes for the
  * renderer-local Ride POV camera. No M1–M7 union is widened.
  *
+ * Milestone 9 additions (the final section, T9.0) are strictly additive and
+ * backward-compatible with M1–M8: `LoanState`, `MonthlyFinancialReport`,
+ * `MarketingCampaignType`/`ActiveCampaign`, `CoasterBlueprint` and the
+ * optional `parkEntryFee` field on `ParkState` (optional during the lock so
+ * existing HUD aggregates keep compiling). M9 locks finance/loan/admission,
+ * marketing campaign modifiers, stateless blueprint previews + atomic
+ * placement, backwards-compatible optional save sections and the extended
+ * single-tick order. The M1–M8 `TransactionKind` union is NOT widened; M9
+ * ledger entries use the additive `FinanceTransactionKind` union on
+ * `Transaction.kind` while existing exhaustive tables keep compiling.
+ *
  * Milestone 6 additions (the final section, T6.0) are strictly additive and
  * backward-compatible with M1–M5: staff (handymen/mechanics) with deterministic
  * fixed-step monthly wages, litter + guest-thought logs (both bounded), seeded
@@ -383,6 +394,15 @@ export interface ParkState {
    * consume contract at the end of this file).
    */
   audioEvents?: AudioEvent[];
+  /**
+   * Milestone 9: current park admission fee in whole US dollars per entering
+   * guest (0..`PARK_ENTRY_FEE_MAX`, default `PARK_ENTRY_FEE_DEFAULT` = 0).
+   * OPTIONAL during the T9.0 lock so existing M1–M8 `ParkState` literals keep
+   * compiling; from T9.3 onward the app loop always populates it from
+   * `FinanceView.parkEntryFee` (effective fee is this value multiplied by the
+   * active marketing campaign's admission modifier, floored to whole dollars).
+   */
+  parkEntryFee?: number;
 }
 
 /**
@@ -650,7 +670,7 @@ export interface ParkMap extends WorldMap {
 // EconomyManager method contract
 // -----------------------------------------------------------------------------
 
-/** Category of an economy ledger entry. */
+/** Category of a legacy/M1–M8 economy ledger entry (closed; kept exact). */
 export type TransactionKind =
   | 'terrain-edit'
   | 'build'
@@ -659,11 +679,29 @@ export type TransactionKind =
   | 'refund'
   | 'grant';
 
+/**
+ * Milestone 9 additive ledger categories (declared in the M9 contract section
+ * below). `Transaction.kind` widens additively to
+ * `LedgerTransactionKind = TransactionKind | FinanceTransactionKind`;
+ * the M1–M8 `TransactionKind` union itself is unchanged so existing exhaustive
+ * tables keep compiling.
+ */
+export type FinanceTransactionKind =
+  | 'admission'
+  | 'loan-draw'
+  | 'loan-repayment'
+  | 'loan-interest'
+  | 'marketing';
+
+/** Complete ledger kind union accepted by M9 `Transaction.kind`. */
+export type LedgerTransactionKind = TransactionKind | FinanceTransactionKind;
+
 /** One immutable ledger entry. */
 export interface Transaction {
   /** 1-based, monotonically increasing per manager instance. */
   readonly id: number;
-  readonly kind: TransactionKind;
+  /** Ledger category: legacy M1–M8 kind or additive M9 finance kind. */
+  readonly kind: LedgerTransactionKind;
   /** Signed whole-dollar delta: negative for expenses, positive for income. */
   readonly amount: number;
   /** Cash balance immediately after this transaction. */
@@ -5326,6 +5364,20 @@ export interface ScenarioRuntime {
   readonly flatRides: BreakdownFlatRideManager;
   readonly staff: StaffManager;
   readonly research: ResearchManager;
+  /**
+   * Milestone 9 (optional; T9.1/T9.3 wire it): finance manager owning entry
+   * fee, loan and 12-month report ring buffer. When `economy` itself
+   * implements `FinanceManager` (the T9.1 concrete `EconomyManager`), pass the
+   * same instance here so `startScenario` resets finance after the economy
+   * reset and `SimulationEngine` advances monthly rollovers after research.
+   */
+  readonly finance?: FinanceManager;
+  /**
+   * Milestone 9 (optional; T9.1/T9.3 wire it): timed marketing campaigns.
+   * `startScenario` calls `marketing.reset()` after the economy reset so no
+   * campaign survives a new/restarted scenario.
+   */
+  readonly marketing?: MarketingManager;
   readonly clock?: ParkClock;
 }
 
@@ -5848,6 +5900,15 @@ export interface SerializedSaveGame {
   readonly staff: StaffManagerSnapshot;
   readonly economy: EconomySnapshot;
   readonly research: ResearchState;
+  /**
+   * Milestone 9 optional additive sections. Backwards compatible: legacy M7/M8
+   * version-1 saves that lack these keys stay valid; when absent finance resets
+   * to defaults (fee 0, zero loan, empty history) and marketing to no active
+   * campaign. `SAVE_GAME_VERSION` stays 1. Present keys are strictly validated
+   * (exact snapshot keys + ranges + cross-field report equations).
+   */
+  readonly finance?: FinanceSnapshot;
+  readonly marketing?: MarketingSnapshot;
   readonly parkElapsedSeconds: number;
 }
 
@@ -5991,6 +6052,18 @@ export interface SaveLoadContext {
   readonly staff: SaveableStaffManager;
   readonly guests: GuestManager;
   readonly research: ResearchManager;
+  /**
+   * Milestone 9 optional finance persistence source (T9.3 passes the same
+   * `EconomyManager` instance that implements `SaveableFinanceManager`).
+   * When omitted, `capture()` omits `finance` (M7–M8 save shape unchanged) and
+   * `applySave()` leaves finance untouched / resets nothing.
+   */
+  readonly finance?: SaveableFinanceManager;
+  /**
+   * Milestone 9 optional marketing persistence source. When omitted,
+   * `capture()` omits `marketing` and `applySave()` skips marketing hydration.
+   */
+  readonly marketing?: SaveableMarketingManager;
   readonly clock: ParkClock;
 }
 
@@ -6504,4 +6577,938 @@ export interface RidePovView {
   /** Current read-only POV pose, or `null` when inactive/unavailable. */
   getRidePovPose(): RidePovPose | null;
 }
+
+// =============================================================================
+// Milestone 9 — Financial depth, marketing & pre-built coaster blueprints
+// (T9.0 contract)
+// =============================================================================
+//
+// This section is strictly additive and backward-compatible with M1–M8. It
+// locks ONLY the shared contract: concrete behaviour lands in T9.1
+// (`src/core/economy/EconomyManager.ts`, `src/core/economy/MarketingManager.ts`,
+// `src/core/coaster/BlueprintCatalog.ts`, `src/core/guests/GuestManager.ts`,
+// additive persistence/reset wiring and `tests/economyAndBlueprints.test.ts`),
+// T9.2 (`src/render/meshes/CoasterRenderer.ts` procedural blueprint ghost) and
+// T9.3 (`src/ui/FinanceModal.ts`, `src/ui/HudOverlay.ts`, `src/main.ts`).
+//
+// No M1–M8 closed union is widened (`TransactionKind`, `AudioEvent`,
+// `TrackPieceKind`, `GuestState`, `RidePhase`, etc. keep their exact members).
+// `ParkState` gains only the OPTIONAL `parkEntryFee` field during the lock;
+// `Transaction.kind` gains the additive `FinanceTransactionKind` members via
+// `LedgerTransactionKind`; `ScenarioRuntime`/`SaveLoadContext` gain OPTIONAL
+// `finance`/`marketing` references and `SerializedSaveGame` gains OPTIONAL
+// `finance`/`marketing` sections so existing M1–M8 constructions, exhaustive
+// tables, saves and tests keep compiling and passing unchanged.
+//
+// -----------------------------------------------------------------------------
+// OWNERSHIP, CONSTRUCTION & WIRING (T9.1/T9.3)
+// -----------------------------------------------------------------------------
+//  • Finance state (park entry fee, bank loan, 12-month financial history,
+//    current-month accumulator) is owned by the concrete `EconomyManager`
+//    class, which implements BOTH `SaveableEconomyManager` and
+//    `SaveableFinanceManager` without a second cash ledger. Construction stays
+//    `new EconomyManager()` (no required arguments). `EconomyManager.reset(
+//    startingCash)` resets the cash/ledger exactly as in M1–M8 AND resets all
+//    finance state to defaults (fee 0, principal 0, timers/history empty) by
+//    calling its `resetFinance()` logic; `resetFinance()` alone resets only
+//    finance state and never changes cash, totals or ledger entries.
+//  • Marketing is a separate `MarketingManager` constructed as
+//    `new MarketingManager(economy)` (one-way reference to the cash ledger;
+//    no back-reference). It owns the single active campaign and its timer.
+//  • GuestManager (T9.1) implements the additive `MarketingGuestManager`
+//    interface by adding one-way `bindMarketing(marketing | null)` and
+//    `bindFinance(finance | null)` methods. Bindings survive `reset()` and are
+//    not saved; when unbound, GuestManager behaves bit-for-bit like M2–M8
+//    (spawn interval 2.0 s, no admission charge, neutral demand/prices).
+//  • Blueprint preview/placement is stateless and lives on the concrete
+//    `BlueprintCatalog` class (`src/core/coaster/BlueprintCatalog.ts`, T9.1)
+//    implementing `BlueprintCatalog` below. The catalog instance holds only the
+//    immutable four-blueprint data table; `preview`/`place` take every live
+//    dependency in `BlueprintPlacementContext` and keep no mutable state.
+//  • App construction order (T9.3) extends M7/M8 by constructing
+//    `const marketing = new MarketingManager(economy);` and binding
+//    `guests.bindMarketing(marketing); guests.bindFinance(economy);` once,
+//    then passing `finance: economy` and `marketing` to `ScenarioManager`,
+//    `SimulationEngine` and `SaveLoadManager` contexts. `const blueprints =
+//    new BlueprintCatalog();` is stateless and can be constructed anywhere.
+//
+// -----------------------------------------------------------------------------
+// FINANCE: ENTRY FEE, LOANS, ADMISSION & 12-MONTH REPORT ROLLOVERS
+// -----------------------------------------------------------------------------
+// All money in this section is whole US dollars (integers); fractional or
+// non-finite inputs are rejected/ignored as documented per method.
+//
+// MONTH CLOCK: finance months use the existing shared simulated month length
+// `SCENARIO_SECONDS_PER_MONTH` (= `STAFF_WAGE_PERIOD_SECONDS` = 60 s) and are
+// advanced ONLY by `FinanceManager.tick(dt)` inside the locked SimulationEngine
+// order (after staff wages and research R&D billing, before scenario checks).
+// No wall-clock time, no randomness. A fresh finance state has `monthTimer = 0`
+// and `monthsElapsed = 0`.
+//
+// LOANS (`LoanState`):
+//  • `principal` is the outstanding borrowed principal (integer multiple of
+//    `LOAN_STEP` in [0, `LOAN_MAX`]), `maxLoan` is always `LOAN_MAX` (50,000)
+//    and `monthlyInterestRate` is always `LOAN_MONTHLY_INTEREST_RATE` (0.02).
+//  • `canBorrowLoan(amount)` is true iff `amount` is an integer > 0, a multiple
+//    of `LOAN_STEP` (1,000), and `principal + amount <= LOAN_MAX`.
+//  • `borrowLoan(amount)` on a borrowable amount increases `principal` by
+//    `amount` and credits cash through the ledger as
+//    `earn(amount, 'loan-draw', LOAN_DRAW_LABEL)` (kind `'loan-draw'`, label
+//    `'Bank loan'`); returns true. It is a balance-sheet inflow, NOT operating
+//    income: it never enters a `MonthlyFinancialReport` income bucket. On
+//    failure returns false with zero mutation/transaction.
+//  • `canRepayLoan(amount)` is true iff `amount` is an integer > 0, a multiple
+//    of `LOAN_STEP`, `amount <= principal`, and `economy.canAfford(amount)`.
+//  • `repayLoan(amount)` on a repayable amount debits cash through the ledger
+//    as `spend(amount, 'loan-repayment', LOAN_REPAYMENT_LABEL)` (kind
+//    `'loan-repayment'`, label `'Loan repayment'`) and reduces `principal` by
+//    `amount`; returns true. Principal repayment is NOT an operating expense
+//    and never enters `MonthlyFinancialReport`. On failure returns false with
+//    zero mutation/transaction.
+//  • Monthly interest: at each 60 s month boundary (inside `tick(dt)`, after
+//    subtracting one month from `monthTimer` and incrementing
+//    `monthsElapsed`), compute `interest = Math.floor(principal *
+//    LOAN_MONTHLY_INTEREST_RATE)` (exact whole dollars: $20 per $1,000). If
+//    `interest > 0` and `economy.canAfford(interest)`, debit it through the
+//    ledger as `spend(interest, 'loan-interest', LOAN_INTEREST_LABEL)`; that
+//    expense is added to the closing month's `loanInterest`. If `principal`
+//    is 0 or cash cannot cover the interest, the charge is skipped for that
+//    month (no negative balance, no ledger entry, no principal change, no
+//    interest accrual/capitalisation). Interest is charged BEFORE the closing
+//    report is snapshotted so it is reported in the month that just ended.
+//
+// PARK ADMISSION:
+//  • `FinanceView.parkEntryFee` is an integer in [PARK_ENTRY_FEE_MIN (0),
+//    PARK_ENTRY_FEE_MAX (100)], default 0. `setParkEntryFee(fee)` returns false
+//    with no mutation unless `fee` is a finite integer in range (fractional or
+//    invalid values rejected, not clamped).
+//  • `collectAdmissionFee(feeOverride?)` charges ONE entering guest: the
+//    effective amount is the supplied `feeOverride` when it is a finite integer
+//    >= 0 (non-negative integer dollars; values above PARK_ENTRY_FEE_MAX are
+//    accepted for this per-call override and not re-clamped), otherwise it
+//    falls back to `parkEntryFee` (invalid/negative/non-finite overrides also
+//    fall back to `parkEntryFee`). Any positive effective fee is credited once
+//    as `earn(fee, 'admission', PARK_ADMISSION_LABEL)` (kind `'admission'`,
+//    label `'Park admission'`). It returns the credited amount (0 when the
+//    effective fee is 0, in which case NO ledger entry is appended).
+//  • GuestManager (T9.1) calls `finance.collectAdmissionFee(Math.floor(
+//    finance.parkEntryFee * marketing.admissionMultiplier))` exactly once for
+//    each successfully spawned guest at the Park Entrance (after the guest is
+//    accepted into the park). The `free_entry` campaign has admission
+//    multiplier 0 so spawned guests pay $0 (no transaction); `demand` or
+//    campaign expiry never retroactively charges/refunds.
+//
+// ACTUAL LEDGER CATEGORIES & MONTHLY REPORT:
+//  • `EconomyManager` records every successful ledger mutation exactly as in
+//    M1–M8 (one frozen Transaction with exact `{ id, kind, amount,
+//    balanceAfter, label }` keys — no extra fields). M9 operations use the
+//    additive kinds: `'admission'`, `'loan-draw'`, `'loan-repayment'`,
+//    `'loan-interest'`, `'marketing'`. Existing M1–M8 flows keep their existing
+//    kinds and labels (`ride-ticket`, `stall-sale`, `build` wages/R&D) so all
+//    previous tests remain bit-identical.
+//  • Each successful transaction is classified immediately into the open
+//    month accumulator at mutation time (so paused external actions are
+//    included; no later ledger rescan or double count):
+//      - positive `'ride-ticket'`                      → `rideIncome`
+//      - positive `'stall-sale'`                       → `shopIncome`
+//      - positive `'admission'`                        → `admissionIncome`
+//      - negative `'build'` with label `STAFF_WAGE_LABELS.handyman` or
+//        `STAFF_WAGE_LABELS.mechanic`                  → `staffWages += -amount`
+//      - negative `'loan-interest'`                    → `loanInterest += -amount`
+//      - negative `'build'` with label `RESEARCH_FUNDING_LABEL`
+//                                                      → `researchCost += -amount`
+//      - negative `'marketing'`                        → `marketingCost += -amount`
+//      - every other transaction (terrain/build construction, blueprint build,
+//        `'loan-draw'`, `'loan-repayment'`, `'refund'`, `'grant'`, any other
+//        `'build'` label) is excluded from operating income/expense buckets.
+//  • `MonthlyFinancialReport` fields are non-negative whole-dollar integers
+//    (except `netProfit`, which may be negative) and are snapshotted with
+//    `netProfit = rideIncome + shopIncome + admissionIncome - staffWages -
+//    loanInterest - researchCost - marketingCost` (all fields enclosed as
+//    `Math.floor(...)`-exact integers because all ledger amounts are whole).
+//  • `FinanceManager.tick(dt)` (non-finite/non-positive dt is ignored with no
+//    state change): `monthTimer += dt`; while `monthTimer >=
+//    SCENARIO_SECONDS_PER_MONTH`: subtract one month; increment
+//    `monthsElapsed`; charge loan interest (above, into the closing month);
+//    snapshot the closing `MonthlyFinancialReport` of the CURRENT open month;
+//    append it to the 12-entry ring buffer (oldest report dropped when a 13th
+//    is appended); reset the open-month accumulator to all zeros. The
+//    ring buffer is ordered oldest → newest and holds at most
+//    `FINANCIAL_HISTORY_MONTHS` (12) completed months. `getFinancialHistory()`
+//    returns a fresh read-only array (oldest → newest, max 12);
+//    `getCurrentMonthReport()` returns a fresh report for the currently open
+//    month (all zeros immediately after `resetFinance()` / a rollover).
+//  • `FinanceSnapshot` persists the fee, principal, month timer/months elapsed,
+//    open-month report and completed history (oldest → newest, <= 12).
+//    `importFinanceSnapshot(snapshot)` validates every field/range, the
+//    netProfit equation for currentMonth and every history item, history
+//    length <= 12, principal multiple of LOAN_STEP <= LOAN_MAX, fee integer
+//    [0, PARK_ENTRY_FEE_MAX], monthTimer finite in [0, 60), monthsElapsed
+//    integer >= 0; returns false with zero mutation on any invalid input, true
+//    after atomically replacing finance state (cash/ledger untouched).
+//  • Reset policy: `resetFinance()` (also invoked by `EconomyManager.reset()`)
+//    sets parkEntryFee=0, principal=0, monthTimer=0, monthsElapsed=0, current
+//    month all zeros and history=[]; does not touch cash/totals/ledger.
+//    Scenario start resets it via `economy.reset(startingCash)` (and via
+//    `ScenarioRuntime.finance?.resetFinance()` when a separate finance object
+//    is supplied; idempotent when finance === economy).
+
+/** Max whole-dollar admission fee settable through `setParkEntryFee` (100). */
+export const PARK_ENTRY_FEE_MAX = 100;
+
+/** Min admission fee (0 = free entry). */
+export const PARK_ENTRY_FEE_MIN = 0;
+
+/** Default admission fee on fresh/reset parks (0 — preserves M1–M8 play). */
+export const PARK_ENTRY_FEE_DEFAULT = 0;
+
+/** Admission-fee HUD increment/decrement step (1). */
+export const PARK_ENTRY_FEE_STEP = 1;
+
+/** Ledger label used for `earn(fee, 'admission', ...)` (1). */
+export const PARK_ADMISSION_LABEL = 'Park admission';
+
+/** Loan principal increment/decrement and validation granularity (1,000). */
+export const LOAN_STEP = 1_000;
+
+/** Maximum outstanding bank loan principal (50,000). */
+export const LOAN_MAX = 50_000;
+
+/** Monthly bank loan interest rate on outstanding principal (0.02 = 2%). */
+export const LOAN_MONTHLY_INTEREST_RATE = 0.02;
+
+/** Ledger label for loan principal draw (`earn(..., 'loan-draw', ...)`). */
+export const LOAN_DRAW_LABEL = 'Bank loan';
+
+/** Ledger label for loan principal repayment (`spend(..., 'loan-repayment', ...)`). */
+export const LOAN_REPAYMENT_LABEL = 'Loan repayment';
+
+/** Ledger label for monthly loan interest (`spend(..., 'loan-interest', ...)`). */
+export const LOAN_INTEREST_LABEL = 'Loan interest';
+
+/** Simulated seconds per finance month (60 s = shared staff/research month). */
+export const FINANCE_MONTH_SECONDS = SCENARIO_SECONDS_PER_MONTH;
+
+/** Number of completed monthly reports retained in the financial ring buffer (12). */
+export const FINANCIAL_HISTORY_MONTHS = 12;
+
+/** Live read-only loan state snapshot (frozen copy returned by FinanceView). */
+export interface LoanState {
+  /** Outstanding principal in whole dollars (multiple of `LOAN_STEP`, 0..`LOAN_MAX`). */
+  readonly principal: number;
+  /** Maximum allowed outstanding principal (`LOAN_MAX` = 50,000). */
+  readonly maxLoan: number;
+  /** Monthly interest rate on outstanding principal (`LOAN_MONTHLY_INTEREST_RATE` = 0.02). */
+  readonly monthlyInterestRate: number;
+}
+
+/** One completed/current finance month report (whole dollars; netProfit may be negative). */
+export interface MonthlyFinancialReport {
+  /** Positive `ride-ticket` ledger total for the month (coaster + flat rides). */
+  readonly rideIncome: number;
+  /** Positive `stall-sale` ledger total for the month. */
+  readonly shopIncome: number;
+  /** Positive `admission` ledger total for the month. */
+  readonly admissionIncome: number;
+  /** Monthly staff wage expense (positive magnitude; legacy `'build'` wage labels). */
+  readonly staffWages: number;
+  /** Monthly loan interest expense (positive magnitude; `'loan-interest'`). */
+  readonly loanInterest: number;
+  /** Monthly R&D funding expense (positive magnitude; legacy `'build'` R&D label). */
+  readonly researchCost: number;
+  /** Monthly marketing campaign spend (positive magnitude; `'marketing'`). */
+  readonly marketingCost: number;
+  /**
+   * Net operating profit: rideIncome + shopIncome + admissionIncome −
+   * staffWages − loanInterest − researchCost − marketingCost (may be negative).
+   */
+  readonly netProfit: number;
+}
+
+/** Serializable finance state (optional additive section in `SerializedSaveGame`). */
+export interface FinanceSnapshot {
+  readonly parkEntryFee: number;
+  readonly loanPrincipal: number;
+  readonly monthTimer: number;
+  readonly monthsElapsed: number;
+  readonly currentMonth: MonthlyFinancialReport;
+  /** Completed months oldest → newest; length 0..`FINANCIAL_HISTORY_MONTHS` (12). */
+  readonly history: readonly MonthlyFinancialReport[];
+}
+
+/** Read-only finance view consumed by the FinanceModal/HUD (no mutators). */
+export interface FinanceView {
+  /** Current admission fee in whole dollars (0..100; default 0). */
+  readonly parkEntryFee: number;
+  /** Current loan snapshot (principal/maxLoan/monthlyInterestRate). */
+  readonly loan: LoanState;
+  /** Completed monthly reports oldest → newest (max 12). */
+  readonly financialHistory: readonly MonthlyFinancialReport[];
+  /** Fresh frozen loan snapshot. */
+  getLoanState(): LoanState;
+  /** Fresh array of frozen completed monthly reports oldest → newest (max 12). */
+  getFinancialHistory(): readonly MonthlyFinancialReport[];
+  /** Fresh frozen report for the currently open month (all zeros after reset/rollover). */
+  getCurrentMonthReport(): MonthlyFinancialReport;
+}
+
+/**
+ * Finance + loans + admission + monthly reports contract, implemented additively
+ * by the concrete `EconomyManager` class (T9.1). Concrete class signature:
+ *
+ *   export class EconomyManager implements SaveableEconomyManager, SaveableFinanceManager { ... }
+ *
+ * Method semantics are locked in the FINANCE section above. `spend`/`earn`
+ * accept `LedgerTransactionKind` (legacy plus M9 finance kinds) while keeping
+ * the exact M1–M8 transaction object shape and behavior for legacy kinds.
+ * `tick(dt)` is the sole finance clock (called by SimulationEngine after
+ * research and before scenario). `resetFinance()` resets finance state only.
+ * `exportFinanceSnapshot()` returns an independent plain copy;
+ * `importFinanceSnapshot()` validates and replaces atomically (false = no
+ * mutation). All views return frozen read-only values that callers must not
+ * mutate.
+ */
+export interface FinanceManager extends FinanceView {
+  /** Attempts to deduct cash (same behavior as EconomyManager.spend; accepts M9 kinds). */
+  spend(amount: number, kind?: LedgerTransactionKind, label?: string): boolean;
+  /** Credits cash (same behavior as EconomyManager.earn; accepts M9 kinds). */
+  earn(amount: number, kind?: LedgerTransactionKind, label?: string): void;
+  /** Sets the admission fee; true iff finite integer in [0, PARK_ENTRY_FEE_MAX]. */
+  setParkEntryFee(fee: number): boolean;
+  /** True iff `amount` is a positive multiple of `LOAN_STEP` fitting under `LOAN_MAX`. */
+  canBorrowLoan(amount: number): boolean;
+  /** Borrows `amount` (adds principal + `'loan-draw'` ledger credit); false with no mutation. */
+  borrowLoan(amount: number): boolean;
+  /** True iff `amount` is a positive multiple of `LOAN_STEP` <= principal and cash >= amount. */
+  canRepayLoan(amount: number): boolean;
+  /** Repays `amount` principal (`'loan-repayment'` ledger debit); false with no mutation. */
+  repayLoan(amount: number): boolean;
+  /**
+   * Charges one entering guest's admission fee once (`earn(fee,'admission',
+   * PARK_ADMISSION_LABEL)`); returns credited amount (0 = no fee, no entry).
+   * `feeOverride` is used when finite integer >= 0, else `parkEntryFee`.
+   */
+  collectAdmissionFee(feeOverride?: number): number;
+  /** Advances month timer, charges monthly interest and rolls the 12-month ring buffer. */
+  tick(dt: number): void;
+  /** Resets finance-only state to defaults (fee 0, principal 0, timers/history empty). */
+  resetFinance(): void;
+  /** Independent plain snapshot of finance state (for optional save section). */
+  exportFinanceSnapshot(): FinanceSnapshot;
+  /** Validates and atomically restores finance state; false with no mutation on invalid input. */
+  importFinanceSnapshot(snapshot: FinanceSnapshot): boolean;
+}
+
+/** M9 saveable extension implemented by `EconomyManager` in T9.1. */
+export interface SaveableFinanceManager extends FinanceManager {}
+
+// -----------------------------------------------------------------------------
+// MARKETING CAMPAIGNS: TYPES, MODIFIERS, COST/DURATION & MANAGER CONTRACT
+// -----------------------------------------------------------------------------
+// A park may run at most ONE active campaign (`MARKETING_MAX_ACTIVE_CAMPAIGNS =
+// 1`). `launchCampaign(type)` requires a valid type, no currently active
+// campaign, and `economy.canAfford(MARKETING_CAMPAIGN_COSTS[type])`; on success
+// it debits the cost exactly once through the ledger as
+// `spend(cost, 'marketing', 'Marketing: ' + MARKETING_CAMPAIGN_LABELS[type])`
+// and starts the campaign with `durationSeconds =
+// MARKETING_CAMPAIGN_DURATIONS[type]` and the same remaining time. Launching
+// while any campaign is active returns false with no charge; on failure no
+// mutation/transaction. `cancelCampaign()` ends the active campaign immediately
+// with no refund; `tick(dt)` (called by SimulationEngine before guests each
+// step; invalid dt ignored) subtracts `dt` from `remainingSeconds` and clears
+// the campaign to `null` once remaining <= 0 (no ledger activity on expiry).
+// `reset()` clears the active campaign without refund (economy untouched).
+//
+// MODIFIERS (applied only while a campaign is active; neutral when none:
+// spawnMultiplier = demandMultiplier = admissionMultiplier =
+// shopPriceMultiplier = 1):
+//  • `spawnMultiplier` — GuestManager arrival interval becomes
+//    `SPAWN_INTERVAL_SECONDS / spawnMultiplier` (2.0 s / multiplier) for spawns
+//    started while active; deterministic PRNG draw order unchanged.
+//  • `demandMultiplier` — GuestManager stall demand: `STALL_BROWSE_CHANCE` is
+//    multiplied by `demandMultiplier` (clamped to 1) and the urgent-need
+//    threshold becomes `STALL_NEED_THRESHOLD / demandMultiplier`; neutral = 1
+//    restores exact M1–M8 behavior and PRNG draw counts.
+//  • `admissionMultiplier` — effective fee = floor(`finance.parkEntryFee` ×
+//    admissionMultiplier), clamped >= 0; 0 for `free_entry` (free admission for
+//    all guests spawned while active).
+//  • `shopPriceMultiplier` — GuestManager stall sale price for `burger` and
+//    `drinks` becomes `Math.floor(STALL_SALE_PRICES[type] × shopPriceMultiplier)`
+//    (restroom unchanged; credited as `'stall-sale'` with the actual amount; if
+//    the resulting price is 0 no positive transaction is appended). Neutral = 1
+//    preserves exact M1–M8 prices ($8/$5/$4).
+//
+// Campaign effects are deterministic and non-retroactive: existing guests keep
+// their state/needs; only spawning, admission at spawn, demand checks, and
+// completed stall sales performed while the campaign is active use modifiers.
+
+/** Closed M9 marketing campaign vocabulary (three discriminants). */
+export type MarketingCampaignType = 'free_entry' | 'half_price_food' | 'coaster_promo';
+
+/** Canonical HUD/test order of all marketing campaign types. */
+export const MARKETING_CAMPAIGN_TYPES: readonly MarketingCampaignType[] = [
+  'free_entry',
+  'half_price_food',
+  'coaster_promo',
+];
+
+/** Human-readable campaign names for the FinanceModal buttons and ledger labels. */
+export const MARKETING_CAMPAIGN_LABELS: Readonly<Record<MarketingCampaignType, string>> = {
+  free_entry: 'Free Entry Day',
+  half_price_food: 'Half-Price Food',
+  coaster_promo: 'Coaster Promo',
+};
+
+/** Whole-dollar upfront campaign launch cost (debited once via `'marketing'`). */
+export const MARKETING_CAMPAIGN_COSTS: Readonly<Record<MarketingCampaignType, number>> = {
+  free_entry: 400,
+  half_price_food: 300,
+  coaster_promo: 600,
+};
+
+/** Campaign duration in simulated seconds (ticked by `MarketingManager.tick`). */
+export const MARKETING_CAMPAIGN_DURATIONS: Readonly<
+  Record<MarketingCampaignType, number>
+> = {
+  free_entry: 30,
+  half_price_food: 30,
+  coaster_promo: 45,
+};
+
+/** At most one active campaign at a time. */
+export const MARKETING_MAX_ACTIVE_CAMPAIGNS = 1;
+
+/** Effective modifiers applied while a campaign is active. */
+export interface MarketingModifiers {
+  /** Guest arrival rate multiplier (neutral 1; > 1 spawns faster). */
+  readonly spawnMultiplier: number;
+  /** Guest stall demand multiplier (neutral 1). */
+  readonly demandMultiplier: number;
+  /** Admission fee multiplier (0 = free entry; neutral 1). */
+  readonly admissionMultiplier: number;
+  /** Burger/drinks sale price multiplier (neutral 1). */
+  readonly shopPriceMultiplier: number;
+}
+
+/** Neutral (no campaign) modifiers: all multipliers 1. */
+export const MARKETING_NEUTRAL_MODIFIERS: MarketingModifiers = Object.freeze({
+  spawnMultiplier: 1,
+  demandMultiplier: 1,
+  admissionMultiplier: 1,
+  shopPriceMultiplier: 1,
+});
+
+/** Per-campaign spawn/demand/price modifiers (locked table). */
+export const MARKETING_CAMPAIGN_MODIFIERS: Readonly<
+  Record<MarketingCampaignType, MarketingModifiers>
+> = {
+  free_entry: { spawnMultiplier: 1.5, demandMultiplier: 1.1, admissionMultiplier: 0, shopPriceMultiplier: 1 },
+  half_price_food: { spawnMultiplier: 1.2, demandMultiplier: 1.6, admissionMultiplier: 1, shopPriceMultiplier: 0.5 },
+  coaster_promo: { spawnMultiplier: 1.3, demandMultiplier: 1.4, admissionMultiplier: 1, shopPriceMultiplier: 1 },
+};
+
+/** Current active campaign snapshot (immutable read-only view). */
+export interface ActiveCampaign {
+  readonly type: MarketingCampaignType;
+  /** Full duration configured for `type` (`MARKETING_CAMPAIGN_DURATIONS[type]`). */
+  readonly durationSeconds: number;
+  /** Remaining active seconds in [0, durationSeconds]. */
+  readonly remainingSeconds: number;
+}
+
+/** Serializable marketing state (optional additive section in `SerializedSaveGame`). */
+export interface MarketingSnapshot {
+  readonly activeCampaign: ActiveCampaign | null;
+}
+
+/** Read-only marketing view for the FinanceModal/HUD and GuestManager binding. */
+export interface MarketingView {
+  /** Active campaign snapshot, or `null` when none is running. */
+  readonly activeCampaign: ActiveCampaign | null;
+  /** Effective modifiers (neutral all-ones when no campaign is active). */
+  readonly modifiers: MarketingModifiers;
+  /** True iff a campaign is active (optionally only if it matches `type`). */
+  isCampaignActive(type?: MarketingCampaignType): boolean;
+  /** Remaining seconds of the active campaign (0 when none). */
+  getRemainingSeconds(): number;
+  /** Effective spawn multiplier (1 when none). */
+  getSpawnMultiplier(): number;
+  /** Effective demand multiplier (1 when none). */
+  getDemandMultiplier(): number;
+  /** Effective admission-fee multiplier (1 when none, 0 for free_entry). */
+  getAdmissionMultiplier(): number;
+  /** Effective burger/drinks price multiplier (1 when none, 0.5 for half_price_food). */
+  getShopPriceMultiplier(): number;
+}
+
+/**
+ * Deterministic marketing manager contract. Concrete class (T9.1):
+ *
+ *   // src/core/economy/MarketingManager.ts
+ *   export class MarketingManager implements MarketingManagerContract {
+ *     constructor(economy: EconomyManager) { ... }
+ *   }
+ *
+ * Fresh state has `activeCampaign = null`. All semantics/constants are locked
+ * in the MARKETING comment block above. `launchCampaign` spends immediately and
+ * never borrows/negatively balances; `tick(dt)` only advances the active timer.
+ * `exportMarketingSnapshot()` returns an independent copy `{ activeCampaign }`;
+ * `importMarketingSnapshot(snapshot)` validates exact keys and campaign
+ * invariants (valid type, durationSeconds === MARKETING_CAMPAIGN_DURATIONS[
+ * type], 0 <= remainingSeconds <= durationSeconds, finite numbers) and
+ * atomically replaces state, returning false with no mutation on invalid input.
+ * `reset()` clears to no active campaign without touching economy.
+ */
+export interface MarketingManager extends MarketingView {
+  /** True iff type valid, no campaign active, and economy can afford its cost. */
+  canLaunchCampaign(type: MarketingCampaignType): boolean;
+  /** Launches and pays for `type`; false with no mutation/charge on failure. */
+  launchCampaign(type: MarketingCampaignType): boolean;
+  /** Cancels the active campaign immediately with no refund; false when none. */
+  cancelCampaign(): boolean;
+  /** Advances the active campaign timer and expires at <= 0 (invalid dt ignored). */
+  tick(dt: number): void;
+  /** Clears the active campaign (no refund; economy untouched). */
+  reset(): void;
+  /** Independent plain snapshot for the optional save section. */
+  exportMarketingSnapshot(): MarketingSnapshot;
+  /** Validates and atomically restores state; false with no mutation on invalid input. */
+  importMarketingSnapshot(snapshot: MarketingSnapshot): boolean;
+}
+
+/** M9 saveable extension implemented by `MarketingManager` in T9.1. */
+export interface SaveableMarketingManager extends MarketingManager {}
+
+/**
+ * M9 additive GuestManager extension implemented by the concrete `GuestManager`
+ * class in T9.1 (one-way read bindings; no back-references). Existing
+ * `StaffGuestManager` callers keep compiling against the widened class.
+ *
+ *   export class GuestManager implements MarketingGuestManager { ... }
+ *
+ * `bindMarketing(view | null)` / `bindFinance(view | null)` return true and
+ * store the read-only reference (null clears); bindings survive `reset()` and
+ * are never serialized. While bound, GuestManager applies the exact finance
+ * admission and marketing modifiers documented above at spawn (`collectAdmissionFee`
+ * once per successfully spawned guest), stall-demand check (`chooseStall`) and
+ * stall sale completion (`completeService`). With no bindings or neutral
+ * modifiers, all M2–M8 GuestManager behavior (including PRNG draw count) is
+ * bit-for-bit unchanged.
+ */
+export interface MarketingGuestManager extends StaffGuestManager {
+  bindMarketing(marketing: MarketingView | null): boolean;
+  bindFinance(finance: FinanceView | null): boolean;
+}
+
+// -----------------------------------------------------------------------------
+// PRE-BUILT COASTER BLUEPRINTS: TYPES, TRANSFORMS, VALIDATION & GHOST VIEW
+// -----------------------------------------------------------------------------
+// Four distinct usable closed-circuit blueprints are locked by catalog id and
+// must be implemented in `BlueprintCatalog.ts` (T9.1) in `BLUEPRINT_IDS` order:
+//   1. 'meadow_runner'    — 'Meadow Runner'    (legacy pieces only)
+//   2. 'twin_dropper'     — 'Twin Dropper'     (legacy pieces only; two drops)
+//   3. 'canyon_corkscrew' — 'Canyon Corkscrew' (uses bank_left/bank_right)
+//   4. 'sky_looper'       — 'Sky Looper'       (uses vertical_loop; needs lift)
+// Every catalog blueprint must satisfy `validateBlueprint`: a structurally
+// valid closed circuit that closes on its own anchor tile/heading with a
+// balanced height profile (sum of TRACK_HEIGHT_DELTA across nodes = 0), at
+// least `BLUEPRINT_MIN_NODES` (6) and at most `BLUEPRINT_MAX_NODES` (64)
+// distinct node tiles, with node 0 = station at relative tile (0, 0), all keys
+// immutable and `estimatedCost === Σ BLUEPRINT_PIECE_COSTS[node.type]`, and
+// `ratings` equal to the deterministic calibration of the reference-level
+// circuit (nodes laid out at rotation 0 with station y =
+// BLUEPRINT_REFERENCE_STATION_Y; ratings are translation-invariant in y so the
+// same values apply at every valid anchor/rotation). Catalog blueprints are
+// pairwise distinct in relative-node layout and cost/ratings are actual runtime
+// values (preview also recomputes actual ratings from the rotated geometry).
+//
+// ROTATION AROUND EXPLICIT ANCHOR: `anchor` is the GridPos tile of node 0
+// (station). Rotation is a `BuildRotation` in BUILD_ROTATIONS clockwise around
+// the anchor tile centre; for relative offset (dx, dz):
+//   0° → (dx, dz), 90° → (-dz, dx), 180° → (-dx, -dz), 270° → (dz, -dx),
+// and absolute node heading = (relative heading + rotation) mod 360 (N=0, E=90,
+// S=180, W=270). Node y is derived sequentially exactly like CoasterBuilder:
+// node 0 y = maxTerrainCornerY(anchor tile) + TRACK_CLEARANCE_Y (fallback
+// TRACK_CLEARANCE_Y when anchor out of bounds), node i+1 y = node[i].y +
+// TRACK_HEIGHT_DELTA[node[i].type].
+//
+// STATELESS PREVIEW (`BlueprintCatalog.preview`): never mutates map, builder,
+// economy or research. Validation runs in this exact first-failure order:
+//   1. `invalid-blueprint` — unknown id or blueprint fails structural validation;
+//   2. `invalid-rotation`  — rotation not in BUILD_ROTATIONS;
+//   3. `invalid-anchor`    — anchor not integer tile in [0,31]²;
+//   4. `out-of-bounds`     — any rotated node tile falls outside [0,31]²;
+//   5. `existing-track`    — builder.getNodes().length > 0 (open chain or already-
+//                            closed coaster; blueprint placement NEVER clears or
+//                            overwrites existing builder track) OR any target
+//                            tile has occupancy === 'track';
+//   6. `tile-occupied`     — any target tile occupancy !== 'empty' (paths,
+//                            stalls, entrance, exit, scenery, flat rides, ride
+//                            booths, etc.);
+//   7. `water`             — any target tile surface === 'water';
+//   8. `terrain-clearance` — any derived node y < max terrain corner world Y of
+//                            its tile + TRACK_CLEARANCE_Y;
+//   9. `research-locked`   — any special piece used by the blueprint
+//                            (TRACK_SPECIAL_TYPES membership) is not unlocked
+//                            via `context.research.isTrackSpecialUnlocked`
+//                            (when `research` is omitted, all specials are
+//                            treated as unlocked/sandbox);
+//  10. `insufficient-funds` — `!context.economy.canAfford(cost)` where cost is
+//                            the exact Σ BLUEPRINT_PIECE_COSTS over nodes.
+// Preview still computes nodes/footprint/bounds/cost/affordable/research-available/
+// ratings/length/worldPoints whenever blueprint+rotation+anchor are well-formed
+// so the renderer can draw a red ghost for out-of-bounds/occupied/water/
+// clearance/research/funds failures; only invalid-blueprint/invalid-rotation/
+// invalid-anchor yield empty nodes/footprint and null ratings/length/bounds.
+// `ratings` and `length` are actual runtime values computed from the rotated
+// node sequence using the same closure path/calibration as CoasterBuilder
+// (deterministic; independent of the failure reason once nodes exist).
+//
+// ATOMIC PLACEMENT (`BlueprintCatalog.place`): validates with the same exact
+// preview first. On any error returns `{ ok:false, error, preview, coaster:null,
+// chargedCost:0, transactionId:null, builderRevision:null }` with ZERO mutation
+// to map/builder/economy (no track tiles, no revision bump, no transaction).
+// On success (`error === null`): stamps every rotated node into the existing
+// `CoasterBuilder` in travel order via `builder.placePiece(...)` (closing the
+// single closed circuit and producing a new `Coaster` with actual runtime
+// `ratings`/path), then charges the exact `cost` once via
+// `economy.spend(cost, 'build', 'Blueprint build: ' + blueprint.name)` (zero-
+// dollar cost would be rejected by EconomyManager; all catalog costs > 0).
+// Result: `{ ok:true, error:null, preview, coaster: newCoaster, chargedCost:
+// cost, transactionId: <id of that spend>, builderRevision: builder.revision }`.
+// The blueprint stamp never clears existing track (rejected as `existing-track`
+// before any mutation), never touches paths/stalls, and if an unexpected
+// placement failure occurs the builder is rolled back with `undo()` for every
+// stamped node and no cost is charged (atomic failure). Existing `build_place`
+// audio-event detection sees this as `N` committed track placements on the next
+// `collect()`, exactly like manual track placement.
+
+/** Stable ids of the four locked catalog blueprints in canonical order. */
+export type BlueprintId =
+  | 'meadow_runner'
+  | 'twin_dropper'
+  | 'canyon_corkscrew'
+  | 'sky_looper';
+
+/** Canonical blueprint catalog order exposed by `BlueprintCatalog.blueprints`. */
+export const BLUEPRINT_IDS: readonly BlueprintId[] = [
+  'meadow_runner',
+  'twin_dropper',
+  'canyon_corkscrew',
+  'sky_looper',
+];
+
+/** Locked display names for the four catalog blueprints. */
+export const BLUEPRINT_NAMES: Readonly<Record<BlueprintId, string>> = {
+  meadow_runner: 'Meadow Runner',
+  twin_dropper: 'Twin Dropper',
+  canyon_corkscrew: 'Canyon Corkscrew',
+  sky_looper: 'Sky Looper',
+};
+
+/** Minimum usable blueprint circuit length in nodes (6). */
+export const BLUEPRINT_MIN_NODES = 6;
+
+/** Maximum blueprint circuit length in nodes (64). */
+export const BLUEPRINT_MAX_NODES = 64;
+
+/** Reference station world Y used to calibrate catalog ratings (2.0 = level 4). */
+export const BLUEPRINT_REFERENCE_STATION_Y = 2.0;
+
+/** Whole-dollar construction cost per track piece used by blueprint valuation. */
+export const BLUEPRINT_PIECE_COSTS: Readonly<Record<TrackPieceKind, number>> = {
+  station: 250,
+  flat: 100,
+  chain_lift: 150,
+  slope_up: 120,
+  slope_down: 100,
+  turn_left: 120,
+  turn_right: 120,
+  bank_left: 180,
+  bank_right: 180,
+  brakes: 120,
+  vertical_loop: 450,
+};
+
+/** Ledger label prefix for blueprint build costs: `Blueprint build: <name>`. */
+export const BLUEPRINT_BUILD_LABEL_PREFIX = 'Blueprint build: ';
+
+/** One relative track node in a blueprint (rotation 0, anchor at (0,0)). */
+export interface BlueprintRelativeNode {
+  /** Integer tile offset from the anchor tile along +X (east) at rotation 0. */
+  readonly dx: number;
+  /** Integer tile offset from the anchor tile along +Z (south) at rotation 0. */
+  readonly dz: number;
+  /** Track piece kind (any of the 11 TRACK_PIECE_KINDS). */
+  readonly type: TrackPieceKind;
+  /** Entry heading at rotation 0 (BuildRotation; rotated by adding rotation mod 360). */
+  readonly heading: BuildRotation;
+}
+
+/** Immutable catalog blueprint definition (locked required fields). */
+export interface CoasterBlueprint {
+  readonly id: BlueprintId;
+  readonly name: string;
+  readonly description: string;
+  /** Whole-dollar sum of BLUEPRINT_PIECE_COSTS over relativeNodes. */
+  readonly estimatedCost: number;
+  /** Actual deterministic ratings calibrated on the reference station height. */
+  readonly ratings: CoasterRatings;
+  /** Closed-circuit nodes in travel order; node 0 is station at (0,0). */
+  readonly relativeNodes: readonly BlueprintRelativeNode[];
+}
+
+/** Integer bounding box of a blueprint footprint (tile coordinates). */
+export interface BlueprintBounds {
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minZ: number;
+  readonly maxZ: number;
+}
+
+/** Structural blueprint validation failures (first failure wins). */
+export type BlueprintValidationError =
+  | 'empty'
+  | 'too-few-nodes'
+  | 'too-many-nodes'
+  | 'must-start-with-station'
+  | 'invalid-node'
+  | 'station-not-contiguous'
+  | 'not-next-tile'
+  | 'heading-mismatch'
+  | 'duplicate-tile'
+  | 'not-closed'
+  | 'unbalanced-height';
+
+/** Placement validation failures (first failure wins in the order documented above). */
+export type BlueprintPlacementError =
+  | 'invalid-blueprint'
+  | 'invalid-rotation'
+  | 'invalid-anchor'
+  | 'out-of-bounds'
+  | 'existing-track'
+  | 'tile-occupied'
+  | 'water'
+  | 'terrain-clearance'
+  | 'research-locked'
+  | 'insufficient-funds';
+
+/** Result of structurally validating a `CoasterBlueprint`. */
+export interface BlueprintValidationResult {
+  readonly valid: boolean;
+  readonly error: BlueprintValidationError | null;
+  readonly nodeCount: number;
+  /** Exact Σ BLUEPRINT_PIECE_COSTS over valid nodes (0 when invalid). */
+  readonly cost: number;
+  readonly estimatedCost: number;
+  /** Actual calibrated ratings at reference station height, or null when invalid. */
+  readonly ratings: CoasterRatings | null;
+  /** Relative footprint tiles in travel order (empty when invalid). */
+  readonly footprint: readonly GridPos[];
+  /** Relative bounds at rotation 0, or null when invalid/empty. */
+  readonly bounds: BlueprintBounds | null;
+  /** Unique special piece types used, in TRACK_SPECIAL_TYPES order. */
+  readonly requiredSpecials: readonly TrackSpecialType[];
+}
+
+/** Live dependencies passed to stateless blueprint preview/placement methods. */
+export interface BlueprintPlacementContext {
+  readonly map: CoasterMap;
+  readonly builder: CoasterBuilder;
+  readonly economy: EconomyManager;
+  /** Research unlock view; when omitted all special pieces are treated as unlocked. */
+  readonly research?: ResearchView;
+}
+
+/** Pure preview of a blueprint placement (never mutates any context input). */
+export interface BlueprintPlacementPreview {
+  readonly valid: boolean;
+  readonly error: BlueprintPlacementError | null;
+  readonly blueprintId: BlueprintId;
+  readonly anchor: GridPos;
+  readonly rotation: BuildRotation;
+  /** Rotated absolute nodes in travel order (with derived y); empty for invalid input. */
+  readonly nodes: readonly TrackNode[];
+  /** Rotated unique node tiles in travel order (same length as nodes when valid). */
+  readonly footprint: readonly GridPos[];
+  readonly bounds: BlueprintBounds | null;
+  /** Exact runtime piece cost (Σ BLUEPRINT_PIECE_COSTS over nodes). */
+  readonly cost: number;
+  readonly estimatedCost: number;
+  /** True iff economy.canAfford(cost) (independent of other validation errors). */
+  readonly affordable: boolean;
+  /** True iff every required special is research-unlocked (or no research supplied). */
+  readonly researchAvailable: boolean;
+  /** Actual runtime calibrated ratings for these rotated nodes, or null when nodes empty. */
+  readonly ratings: CoasterRatings | null;
+  /** Closed path length in world units, or null when nodes empty. */
+  readonly length: number | null;
+  /** Node centre points in travel order for procedural ghost rendering. */
+  readonly worldPoints: readonly WorldPoint[];
+  /** Unique special types used, in TRACK_SPECIAL_TYPES order. */
+  readonly requiredSpecials: readonly TrackSpecialType[];
+}
+
+/** Result of an atomic blueprint placement attempt. */
+export interface BlueprintPlacementResult {
+  readonly ok: boolean;
+  readonly error: BlueprintPlacementError | null;
+  readonly preview: BlueprintPlacementPreview;
+  /** Newly closed coaster on success, otherwise null. */
+  readonly coaster: Coaster | null;
+  /** Cost actually debited (0 on failure). */
+  readonly chargedCost: number;
+  /** Ledger transaction id of the blueprint build charge on success, else null. */
+  readonly transactionId: number | null;
+  /** Builder revision after successful stamping, else null. */
+  readonly builderRevision: number | null;
+}
+
+/**
+ * Stateless blueprint catalog + preview/placement contract. Concrete class
+ * (T9.1): `src/core/coaster/BlueprintCatalog.ts` exports
+ * `export class BlueprintCatalog implements BlueprintCatalogContract { ... }`
+ * with `new BlueprintCatalog()` (no required arguments).
+ *
+ * `blueprints` equals the four locked catalog definitions in `BLUEPRINT_IDS`
+ * order (independent frozen snapshots); `getBlueprint(id)` returns the matching
+ * definition or null for unknown ids. `validateBlueprint` returns the structural
+ * validation result. `preview` and `place` accept either a catalog `BlueprintId`
+ * (looked up; unknown → `invalid-blueprint`) or a `CoasterBlueprint` value, and
+ * implement the exact validation order/preview/atomic-placement semantics
+ * documented in the PRE-BUILT COASTER BLUEPRINTS section above. `preview` and
+ * failed `place` never mutate any argument; `place` returns fresh frozen
+ * preview/result objects.
+ */
+export interface BlueprintCatalog {
+  /** Four locked blueprints in `BLUEPRINT_IDS` order. */
+  readonly blueprints: readonly CoasterBlueprint[];
+  /** Catalog blueprint by id, or null for unknown id. */
+  getBlueprint(id: BlueprintId): CoasterBlueprint | null;
+  /** Structural + cost/ratings validation of a blueprint definition. */
+  validateBlueprint(blueprint: CoasterBlueprint): BlueprintValidationResult;
+  /** Pure stateless preview of rotated placement at explicit anchor. */
+  preview(
+    blueprint: BlueprintId | CoasterBlueprint,
+    anchor: GridPos,
+    rotation: BuildRotation,
+    context: BlueprintPlacementContext,
+  ): BlueprintPlacementPreview;
+  /** Atomic placement: validates fully, stamps all nodes, charges cost once. */
+  place(
+    blueprint: BlueprintId | CoasterBlueprint,
+    anchor: GridPos,
+    rotation: BuildRotation,
+    context: BlueprintPlacementContext,
+  ): BlueprintPlacementResult;
+}
+
+// -----------------------------------------------------------------------------
+// PROCEDURAL BLUEPRINT GHOST VIEW (T9.2/T9.3; compatible with CoasterView)
+// -----------------------------------------------------------------------------
+// The renderer consumes a `BlueprintGhostView`, which extends the M3
+// `CoasterView` (getCoaster/getPreview/getTrain) so a renderer that accepts a
+// `CoasterView` can accept it unchanged, plus `getBlueprintGhost()` for the
+// multi-node translucent blueprint ghost. While `blueprintMode` is true, the
+// inherited `getPreview()` returns `null` (the regular single-piece TrackPreview
+// ghost is suppressed) and `getBlueprintGhost()` returns the current ghost or
+// null when no valid hover anchor/preview exists; when `blueprintMode` is false
+// the inherited track preview/coaster/train behavior is unchanged and
+// `getBlueprintGhost()` returns null. The ghost is purely derived per frame
+// from `BlueprintCatalog.preview` (never mutates core state): `color` is
+// `'green'` when `valid`, `'red'` otherwise, and `worldPoints`/`footprint`/
+// `bounds`/`nodes` drive the procedural translucent rail/footprint preview.
+// Rotation is changed in 90° increments by Lane 3 (`R`) using BUILD_ROTATIONS;
+// `anchor` is the hovered explicit anchor tile.
+
+/** Read-only procedural blueprint ghost consumed by Lane 2's CoasterRenderer. */
+export interface BlueprintGhost {
+  readonly blueprintId: BlueprintId;
+  readonly name: string;
+  readonly anchor: GridPos;
+  readonly rotation: BuildRotation;
+  readonly preview: BlueprintPlacementPreview;
+  readonly nodes: readonly TrackNode[];
+  readonly footprint: readonly GridPos[];
+  readonly bounds: BlueprintBounds | null;
+  readonly worldPoints: readonly WorldPoint[];
+  readonly valid: boolean;
+  readonly error: BlueprintPlacementError | null;
+  /** Ghost color hint: 'green' when valid, 'red' when invalid/blocked. */
+  readonly color: 'green' | 'red';
+}
+
+/** CoasterView-compatible blueprint ghost view consumed by renderer/HUD. */
+export interface BlueprintGhostView extends CoasterView {
+  /** The four locked blueprints in canonical order (for the Blueprints tab). */
+  readonly blueprints: readonly CoasterBlueprint[];
+  /** True while the builder dock's Blueprints tab / blueprint ghost mode is active. */
+  readonly blueprintMode: boolean;
+  /** Currently selected blueprint id, or null when blueprint mode is off. */
+  readonly activeBlueprintId: BlueprintId | null;
+  /** Current blueprint rotation (BUILD_ROTATIONS; R cycles). */
+  readonly blueprintRotation: BuildRotation;
+  /** Current hover anchor tile, or null when no valid hover. */
+  readonly blueprintAnchor: GridPos | null;
+  /** Current procedural blueprint ghost, or null when blueprint mode is off/no hover. */
+  getBlueprintGhost(): BlueprintGhost | null;
+  /** Same object as `getBlueprintGhost()?.preview ?? null` (convenience accessor). */
+  getBlueprintPreview(): BlueprintPlacementPreview | null;
+}
+
+// -----------------------------------------------------------------------------
+// M9 PERSISTENCE, BACKWARDS-COMPATIBLE SAVES & SINGLE-TICK ORDER
+// -----------------------------------------------------------------------------
+// SAVES:
+//  • `SAVE_GAME_VERSION` remains 1. `SerializedSaveGame` gains OPTIONAL `finance`
+//    and `marketing` sections. `SaveLoadContext` gains OPTIONAL `finance` and
+//    `marketing` saveable references. Legacy M7/M8 payloads that omit both
+//    remain valid; T9.1 validation accepts the exact old top-level key set OR
+//    that set plus optional `finance`/`marketing` (each present section is
+//    strictly schema+semantic validated per its snapshot rules).
+//  • `capture()` includes `finance` iff `context.finance` is provided and
+//    `marketing` iff `context.marketing` is provided (copy from
+//    `exportFinanceSnapshot()` / `exportMarketingSnapshot()`); contexts without
+//    them produce the exact M7/M8 10-key payload so all existing save tests keep
+//    passing unchanged.
+//  • `applySave` remains atomic: validate the complete payload (including any
+//    present finance/marketing sections) BEFORE mutating; during hydration,
+//    after step 14 (`economy.importEconomySnapshot`) and before step 15
+//    (`clock.setElapsedSeconds`): if `context.finance` exists, import
+//    `save.finance` when present else call `resetFinance()` (legacy default); if
+//    `context.marketing` exists, import `save.marketing` when present else call
+//    `reset()` (legacy default); any import failure triggers the existing
+//    rollback/`hydrate_failed` path. Present sections with no corresponding
+//    context manager are ignored during hydration (still validated).
+//  • Scenario start reset: `startScenario(id)` keeps the locked 11-step order
+//    and, immediately after step 8 (`economy.reset(startingCash)` — which
+//    already resets finance state when finance === economy), calls optional
+//    `runtime.finance?.resetFinance()` (idempotent if same object) and
+//    `runtime.marketing?.reset()` before step 9 (`research.applyScenario`). No
+//    campaign or loan survives a scenario start/restart. Existing scenario
+//    tests without optional managers are unchanged.
+//
+// SIMULATIONENGINE SINGLE TICK ORDER (M9; extends M8 without widening unions):
+//  For finite `dt > 0` only (invalid dt still returns immediately with no
+//  mutation, clock update, baseline change or event):
+//    0. `collect()`
+//    1. if `context.clock`: advance elapsed seconds by dt
+//    2. if `context.marketing`: `marketing.tick(dt)`   // expire before guests
+//    3. `guests.tick(dt)`                              // M8 step 2 (admission +
+//                                                      // campaign spawn/demand)
+//    4. `flatRides.tick(dt)`                           // M8 step 3
+//    5. `operations.tick(dt)`                          // M8 step 4
+//    6. `staff.tick(dt)`                               // M8 step 5 (wages at 60 s)
+//    7. `physics.tick(dt)`                             // M8 step 6
+//    8. `research.tick(dt)`                            // M8 step 7 (R&D at 60 s)
+//    9. if `context.finance`: `finance.tick(dt)`       // interest + monthly report
+//                                                      // rollover after wages/R&D
+//   10. `scenario.tick(dt)`                            // M8 step 8
+//   11. `collect()`
+//  All M8 audio-event rules and the six-tag `AudioEvent` vocabulary are
+//  unchanged; M9 adds no audio event tags. M9 transactions do not emit
+//  `cash_earn` (that rule remains only positive `'stall-sale'` and
+//  `'ride-ticket'`); blueprint stamps emit `build_place` per committed track
+//  tile through the existing build-count delta. Absent optional managers skip
+//  their steps exactly, so all M1–M8 simulation outcomes/tests are unchanged.
 
