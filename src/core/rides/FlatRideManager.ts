@@ -37,6 +37,7 @@ import {
   type FlatRideStats,
   type FlatRideType,
   type GridPos,
+  type InspectableGuestManager,
   type ParkExpansionMap,
   type RideBooth,
   type SaveableFlatRideManager,
@@ -707,6 +708,12 @@ export class FlatRideManager implements SaveableFlatRideManager {
             guests.boardFlatRideGuest(guestId, record.id, batchId);
           if (ok) {
             this.economy.earn(record.ticketPrice, 'ride-ticket', FLAT_RIDE_TICKET_LABEL);
+            if (guests !== null) {
+              const recorder = guests as unknown as Partial<InspectableGuestManager>;
+              if (typeof recorder.recordGuestPayment === 'function') {
+                recorder.recordGuestPayment(guestId, 'ride-ticket', record.ticketPrice);
+              }
+            }
             this.statBoardings += 1;
             this.statRevenue += record.ticketPrice;
             boarded.push(guestId);

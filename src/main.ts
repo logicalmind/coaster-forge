@@ -116,7 +116,7 @@ import { EconomyManager } from './core/economy/EconomyManager';
 import { GuestManager } from './core/guests/GuestManager';
 import { CoasterBuilder } from './core/coaster/CoasterBuilder';
 import { CoasterOperations } from './core/coaster/CoasterOperations';
-import { CoasterPhysics } from './core/coaster/CoasterPhysics';
+import { CoasterPhysics, sampleTrackTelemetry } from './core/coaster/CoasterPhysics';
 import { FlatRideManager } from './core/rides/FlatRideManager';
 import { StaffManager } from './core/staff/StaffManager';
 import { ResearchManager } from './core/economy/ResearchManager';
@@ -134,13 +134,17 @@ import {
   FLAT_RIDE_BUILD_COSTS,
   MARKETING_CAMPAIGN_COSTS,
   MARKETING_CAMPAIGN_LABELS,
+  MAX_PATH_ELEVATION,
+  MIN_PATH_ELEVATION,
   PARK_ENTRY_FEE_MAX,
   PARK_ENTRY_FEE_MIN,
+  PATH_ELEVATION_COST_PER_LEVEL,
   PHYSICS_DT,
   RESEARCH_FUNDING_LABELS,
   SCENERY_BUILD_COSTS,
   STAFF_MAX_COUNT,
   STAFF_WAGES,
+  TERRAIN_BRUSH_DEFAULT_SIZE,
   TERRAIN_EDIT_COST,
   TRACK_SPECIAL_TYPES,
 } from './core/types';
@@ -151,10 +155,13 @@ import type {
   BlueprintPlacementContext,
   BlueprintPlacementPreview,
   BuildRotation,
+  Coaster,
   CoasterView,
+  ElevatedPathMap,
   ExpansionBuildToolMode,
   FlatRideType,
   GridPos,
+  GuestSnapshot,
   MarketingCampaignType,
   ParkExpansionMap,
   ParkClock,
@@ -169,11 +176,15 @@ import type {
   SimSpeed,
   SimulationEngineContext,
   StallType,
+  TerrainBrushSize,
+  TileCoord,
+  TerrainToolView,
   TrackNode,
   TrackPieceKind,
   TrackPlacementError,
   TrackPreview,
   TrackSpecialType,
+  TrackTelemetrySample,
   TrainState,
   WorldPoint,
 } from './core/types';
@@ -192,6 +203,8 @@ import type {
   HudCoasterState,
 } from './ui/HudOverlay';
 import { RideInspector, BREAKDOWN_KIND_LABELS } from './ui/RideInspector';
+import { GuestInspector } from './ui/GuestInspector';
+import { TutorialGuide } from './ui/TutorialGuide';
 import { StaffPanel, STAFF_TYPE_LABELS } from './ui/StaffPanel';
 import {
   ScenarioModal,
@@ -285,6 +298,19 @@ interface SelectionState {
   activeBlueprintId: BlueprintId | null;
   /** M9 T9.3: blueprint ghost rotation (R cycles BUILD_ROTATIONS). */
   blueprintRotation: BuildRotation;
+  /**
+   * M10 T10.3: terrain brush footprint size (dock Brush group + keys 1/2/3).
+   * Atomic: one TERRAIN_EDIT_COST per edit at any footprint size.
+   */
+  terrainBrushSize: TerrainBrushSize;
+  /**
+   * M10 T10.3: target path-node elevation LEVEL for the Path tool
+   * (dock −/+ group + PageUp/PageDown); clamped to
+   * [MIN_PATH_ELEVATION, MAX_PATH_ELEVATION].
+   */
+  pathElevation: number;
+  /** M10 T10.3: guest selected via Inspect (pickGuest / pointer), or null. */
+  selectedGuestId: number | null;
 }
 
 /**
@@ -318,6 +344,10 @@ function bootstrap(): void {
   const inspectorMount = requireElement<HTMLElement>('#inspector-root');
   const staffMount = requireElement<HTMLElement>('#staff-root');
   const researchMount = requireElement<HTMLElement>('#research-root');
+  // M10 T10.3: Guest Inspector card + onboarding guide mounts (mounted after
+  // every legacy HUD root in index.html so toolbar button order is intact).
+  const guestMount = requireElement<HTMLElement>('#guest-root');
+  const tutorialMount = requireElement<HTMLElement>('#tutorial-root');
 
   // --- Lanes 1 & 2: simulation truth + renderer -----------------------------
   const world = new WorldMap();
@@ -399,6 +429,10 @@ function bootstrap(): void {
     builderTab: 'pieces',
     activeBlueprintId: null,
     blueprintRotation: 0,
+    // M10 T10.3: brush / path deck / guest selection defaults.
+    terrainBrushSize: TERRAIN_BRUSH_DEFAULT_SIZE,
+    pathElevation: MIN_PATH_ELEVATION,
+    selectedGuestId: null,
   };
 
   /**
@@ -656,7 +690,23 @@ function bootstrap(): void {
   // decals and breakdown smoke/sparks; M7 T7.3 adds the 8th argument — the
   // ScenarioManager as the read-only `ThemePaletteView`, so the scene
   // re-themes itself whenever the active scenario palette changes (Lane 3
-  // also calls `setThemePalette` explicitly after scenario start / load).
+  // also calls `setThemePalette` explicitly after scenario start / load);
+  // M10 T10.3 adds the 9th argument — the read-only `TerrainToolView` (brush
+  // footprint cursor + path deck-elevation preview; pure view over the app
+  // selection state, the hover tile follows the pointer over the diorama).
+  let hoverTile: TileCoord | null = null;
+  const terrainTools: TerrainToolView = {
+    get brushSize(): TerrainBrushSize {
+      return selection.terrainBrushSize;
+    },
+    get pathElevation(): number {
+      return selection.pathElevation;
+    },
+    get toolMode(): ExpansionBuildToolMode {
+      return selection.toolMode;
+    },
+    getHoverTile: (): TileCoord | null => hoverTile,
+  };
   const scene = new SceneManager(
     sceneRoot,
     park,
@@ -666,6 +716,7 @@ function bootstrap(): void {
     flatRides,
     staff,
     scenario,
+    terrainTools,
   );
   const camera = scene.camera;
   const canvas = scene.canvas;
@@ -688,6 +739,114 @@ function bootstrap(): void {
     if (ridePovCamera === null || !ridePovCamera.povActive) return;
     ridePovCamera.setRidePov(false);
     povToolNoticeShown = false;
+  }
+
+  // --- M10 T10.3: tool switching, path deck + M10 API probes ------------------
+
+  /**
+   * Single tool-switch path (dock buttons AND the 1/2/3 digit shortcuts).
+   * Any tool switch takes the map pointer away from booth placement and the
+   * track builder; switching off Inspect also clears the flat-ride and guest
+   * selections (their cards close).
+   */
+  function selectTool(tool: ExpansionBuildToolMode): void {
+    selection.toolMode = tool;
+    if (booth.active) exitBoothMode();
+    if (tool !== 'inspect') {
+      selection.selectedFlatRideId = null;
+      selection.selectedGuestId = null;
+    }
+    if (selection.coasterActive) {
+      selection.coasterActive = false;
+      hoverPreview = null;
+      coasterIssue = null;
+      // M9 T9.3: leaving the builder also exits blueprint ghost mode.
+      resetBlueprintState();
+    }
+  }
+
+  /** M10 T10.3: clamp a path deck target level into the locked range. */
+  function clampPathElevation(level: number): number {
+    return Math.max(
+      MIN_PATH_ELEVATION,
+      Math.min(MAX_PATH_ELEVATION, Math.round(level)),
+    );
+  }
+
+  /**
+   * M10 T10.3: adjust the Path tool's deck target by ±1 level (dock −/+ or
+   * PageUp/PageDown). Switches to the Path tool first so the change is
+   * immediately visible in the dock's Elevate Path group.
+   */
+  function adjustPathElevation(delta: number): void {
+    if (selection.coasterActive || booth.active) return;
+    if (selection.toolMode !== 'path') selectTool('path');
+    const next = clampPathElevation(selection.pathElevation + delta);
+    if (next === selection.pathElevation) {
+      announceAfterHud(
+        delta > 0
+          ? `Path deck is already at the maximum level L${MAX_PATH_ELEVATION}.`
+          : 'Path deck is already at ground level.',
+      );
+      return;
+    }
+    selection.pathElevation = next;
+    announceAfterHud(
+      `Path deck target set to level ${next} — $${PATH_ELEVATION_COST_PER_LEVEL} extra per level above ground.`,
+    );
+  }
+
+  /**
+   * M10 T10.3: structural probe — the locked `ElevatedPathMap` surface
+   * (explicit-elevation path nodes + atomic terrain brush). Returns null on
+   * builds where T10.1 has not landed, so every M10 tool degrades to its
+   * legacy M2/M9 behaviour instead of throwing.
+   */
+  function elevatedPathApi(): ElevatedPathMap | null {
+    const candidate = world as unknown as Partial<ElevatedPathMap>;
+    if (typeof candidate.applyTerrainBrush !== 'function') return null;
+    if (typeof candidate.getPathBuildCost !== 'function') return null;
+    if (typeof candidate.getPathElevation !== 'function') return null;
+    if (typeof candidate.getGroundPathElevation !== 'function') return null;
+    if (typeof candidate.canPlacePathAt !== 'function') return null;
+    if (typeof candidate.placePathAt !== 'function') return null;
+    return world as ElevatedPathMap;
+  }
+
+  /**
+   * M10 T10.3: structural probe — the locked `InspectableGuestManager`
+   * snapshot API (T10.1). Returns null when absent (guest picks then simply
+   * never resolve and the Guest Inspector card stays hidden).
+   */
+  function guestSnapshotOf(id: number): GuestSnapshot | null {
+    const candidate = guests as unknown as {
+      getGuestSnapshot?: (id: number) => GuestSnapshot | null;
+    };
+    if (typeof candidate.getGuestSnapshot !== 'function') return null;
+    return candidate.getGuestSnapshot(id);
+  }
+
+  /**
+   * M10 T10.3: structural probe — the renderer's guest picking (T10.2,
+   * visible instances only). Returns null when the renderer predates the API.
+   */
+  function pickGuestAt(clientX: number, clientY: number): number | null {
+    const candidate = scene as unknown as {
+      pickGuest?: (clientX: number, clientY: number) => number | null;
+    };
+    if (typeof candidate.pickGuest !== 'function') return null;
+    return candidate.pickGuest(clientX, clientY);
+  }
+
+  /** Select a guest for the Guest Inspector card (discrete announcement). */
+  function selectGuest(id: number): void {
+    if (selection.selectedGuestId === id) return;
+    // The guest card replaces the flat-ride card (one inspector at a time).
+    selection.selectedFlatRideId = null;
+    selection.selectedGuestId = id;
+    announceAfterHud(
+      `Guest #${id} selected — needs, cash paid in and recent thoughts are in the inspector.`,
+    );
   }
 
   /**
@@ -928,19 +1087,7 @@ function bootstrap(): void {
     { top: topMount, bottom: bottomMount, status: statusMount },
     {
       onToolSelected: (tool) => {
-        selection.toolMode = tool;
-        // Any tool switch takes the map pointer away from booth placement
-        // and the track builder; switching off Inspect also clears any
-        // flat-ride selection (the inspector returns to the coaster card).
-        if (booth.active) exitBoothMode();
-        if (tool !== 'inspect') selection.selectedFlatRideId = null;
-        if (selection.coasterActive) {
-          selection.coasterActive = false;
-          hoverPreview = null;
-          coasterIssue = null;
-          // M9 T9.3: leaving the builder also exits blueprint ghost mode.
-          resetBlueprintState();
-        }
+        selectTool(tool);
       },
       onSpeedSelected: (speed) => {
         selection.simSpeed = speed;
@@ -1033,6 +1180,19 @@ function bootstrap(): void {
         sound.unlock();
         sound.setVolume(volume);
         syncAudioControls();
+      },
+      // --- M10 T10.3: terrain brush + path deck + guide controls --------------
+      onTerrainBrushSizeSelected: (size) => {
+        selection.terrainBrushSize = size;
+        announceAfterHud(
+          `Terrain brush ${size}×${size} selected — $${TERRAIN_EDIT_COST} per edit at any size.`,
+        );
+      },
+      onPathElevationDelta: (delta) => {
+        adjustPathElevation(delta);
+      },
+      onTutorialGuideRequested: () => {
+        tutorial.show();
       },
     },
     // M9 T9.3: the locked four-blueprint catalog (BLUEPRINT_IDS order) drives
@@ -1149,6 +1309,37 @@ function bootstrap(): void {
       }
     },
   });
+
+  // --- M10 T10.3: Guest Inspector card (pickGuest + locked snapshots) --------
+  // Non-modal frosted-glass card, sibling of the Ride Inspector. Selection
+  // arrives from the Inspect-mode pointer pick (pickGuest) or the tap handler;
+  // the frame loop feeds it the live `getGuestSnapshot` (change-cached inside
+  // the card) and closes it once the guest exits the park.
+  const guestInspector = new GuestInspector(guestMount, {
+    onCloseRequested: () => {
+      selection.selectedGuestId = null;
+      announceAfterHud('Guest selection cleared.');
+    },
+  });
+
+  // --- M10 T10.3: onboarding guide (four interactive steps) ------------------
+  // First run shows the card once (resilient localStorage persistence); the
+  // top-bar Guide button reopens it any time. The card is non-modal and its
+  // wrapper keeps pointer passthrough — input and the canvas stay usable.
+  const tutorial = new TutorialGuide(tutorialMount, {
+    onTutorialClosed: (completed) => {
+      announceAfterHud(
+        completed
+          ? 'Guide complete — happy building!'
+          : 'Guide closed — reopen it any time with the Guide button.',
+      );
+    },
+  });
+  if (tutorial.maybeShowOnFirstRun()) {
+    announceAfterHud(
+      'Welcome to CoasterForge! Walk through the four-step guide, or skip it with the Skip button.',
+    );
+  }
 
   // --- Lane 3: Staff & Guest Thoughts drawer (T6.3) ---------------------------
   // Non-modal disclosure panel under the top bar; the top-bar toggle owns
@@ -1705,7 +1896,15 @@ function bootstrap(): void {
       hud.announce('Not enough cash for a terrain edit.');
       return;
     }
-    const changed = world.applyTool(x, z, mode);
+    // M10 T10.3: ATOMIC brush — the whole 1×1/2×2/3×3 footprint rises or
+    // lowers in one committed edit for the flat TERRAIN_EDIT_COST (any
+    // size). Falls back to the legacy single-tile tool when the M10 brush
+    // API is absent (graceful degradation).
+    const brush = elevatedPathApi();
+    const changed =
+      brush !== null
+        ? brush.applyTerrainBrush(x, z, selection.terrainBrushSize, mode)
+        : world.applyTool(x, z, mode);
     if (!changed) {
       hud.announce('Terrain edit refused there.');
       return;
@@ -1717,28 +1916,62 @@ function bootstrap(): void {
         mode === 'raise' ? 'Raise terrain' : 'Lower terrain',
       )
     ) {
+      const size =
+        brush !== null ? ` ${selection.terrainBrushSize}×${selection.terrainBrushSize}` : '';
       hud.announce(
-        `${mode === 'raise' ? 'Raised' : 'Lowered'} tile ${x}, ${z} for $${TERRAIN_EDIT_COST}.`,
+        `${mode === 'raise' ? 'Raised' : 'Lowered'}${size} brush at ${x}, ${z} for $${TERRAIN_EDIT_COST}.`,
       );
     }
   }
 
   function dispatchPathTool(x: number, z: number): void {
-    const cost = BUILD_TOOL_COSTS.path;
-    if (!park.canPlacePath(x, z)) {
-      hud.announce('Paths go on empty, dry ground only.');
+    // M10 T10.3: explicit-elevation path placement — the deck target level
+    // (PageUp/PageDown or the dock −/+) decides WHERE the node sits; the
+    // charge is the locked whole-dollar `getPathBuildCost` (base + $10 per
+    // level above the tile's ground path elevation). Falls back to the
+    // legacy flat placement when the M10 API is absent.
+    const brush = elevatedPathApi();
+    if (brush === null) {
+      const legacyCost = BUILD_TOOL_COSTS.path;
+      if (!park.canPlacePath(x, z)) {
+        hud.announce('Paths go on empty, dry ground only.');
+        return;
+      }
+      if (!economy.canAfford(legacyCost)) {
+        hud.announce(`Not enough cash — a footpath tile costs $${legacyCost}.`);
+        return;
+      }
+      if (!park.placePath(x, z)) {
+        hud.announce('Could not build a footpath there.');
+        return;
+      }
+      if (economy.spend(legacyCost, 'build', 'Build footpath')) {
+        hud.announce(`Footpath built at ${x}, ${z} for $${legacyCost}.`);
+      }
+      return;
+    }
+    const elevation = clampPathElevation(selection.pathElevation);
+    const cost = brush.getPathBuildCost(x, z, elevation);
+    if (!brush.canPlacePathAt(x, z, elevation) || cost <= 0) {
+      hud.announce(
+        'Paths go on empty, dry ground only — try another deck level or spot.',
+      );
       return;
     }
     if (!economy.canAfford(cost)) {
-      hud.announce(`Not enough cash — a footpath tile costs $${cost}.`);
+      hud.announce(
+        `Not enough cash — a path deck at level ${elevation} costs $${cost}.`,
+      );
       return;
     }
-    if (!park.placePath(x, z)) {
+    if (!brush.placePathAt(x, z, elevation)) {
       hud.announce('Could not build a footpath there.');
       return;
     }
     if (economy.spend(cost, 'build', 'Build footpath')) {
-      hud.announce(`Footpath built at ${x}, ${z} for $${cost}.`);
+      hud.announce(
+        `Footpath deck L${elevation} built at ${x}, ${z} for $${cost}.`,
+      );
     }
   }
 
@@ -1815,6 +2048,9 @@ function bootstrap(): void {
 
   /** Inspect tool: pick a flat ride by tile and open its inspector card. */
   function dispatchInspectAt(x: number, z: number): void {
+    // M10 T10.3: tile-based inspect clears any guest card (the guest-pick
+    // path in the pointerup handler returns before reaching here).
+    selection.selectedGuestId = null;
     const ride = flatRides.getFlatRideAt(x, z);
     if (ride === null) {
       // M8 T8.3: with no flat ride there, an Inspect click on the coaster
@@ -2082,12 +2318,28 @@ function bootstrap(): void {
   // --- Ctrl/Cmd+Z undo track, Esc leave coaster builder ----------------------
   const heldPanKeys = new Set<string>();
   const PAN_KEY_CODES = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD']);
+  /** M10 T10.3: speed to restore when Space un-pauses (default 1×). */
+  let speedBeforePause: SimSpeed = 1;
 
   window.addEventListener('keydown', (event) => {
     // M7 T7.3: while a native dialog is open the app is paused and every app
     // shortcut is suppressed — the dialog owns the keyboard (its own Escape
     // cancel closes it); held pan keys never drift the camera behind it.
     if (anyModalOpen()) {
+      heldPanKeys.clear();
+      return;
+    }
+    // M10 T10.3: app shortcuts never fire while the user is typing in a form
+    // control (ticket price, volume slider, contenteditable, …) — the control
+    // owns the keyboard there, exactly like the modal guard above.
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    if (
+      target !== null &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
+    ) {
       heldPanKeys.clear();
       return;
     }
@@ -2109,6 +2361,58 @@ function bootstrap(): void {
         else cycleBuildRotation();
       }
       return;
+    }
+    // --- M10 T10.3: Space pause/resume + 1/2/3 brush + PgUp/PgDn deck -------
+    if (event.code === 'Space' && !event.repeat) {
+      // Space/Enter on a focused button belongs to that button (native
+      // activation) — the global pause shortcut only runs outside controls.
+      if (target !== null && target.tagName === 'BUTTON') return;
+      event.preventDefault();
+      // The HUD's change-cached speed announcement covers the transition
+      // ("Simulation paused" / "Simulation speed N times") — no duplicate
+      // live-region write here.
+      if (selection.simSpeed === 0) {
+        selection.simSpeed = speedBeforePause;
+      } else {
+        speedBeforePause = selection.simSpeed;
+        selection.simSpeed = 0;
+      }
+      return;
+    }
+    {
+      // 1/2/3 (top row or numpad) select the terrain brush footprint — the
+      // dock's Brush group is the visible twin. Pressing a digit while
+      // another non-builder tool is active switches to Raise so the brush
+      // controls are immediately live; the builder and booth mode keep the
+      // digits for their own palettes.
+      const digitBrush: TerrainBrushSize | null =
+        event.code === 'Digit1' || event.code === 'Numpad1'
+          ? 1
+          : event.code === 'Digit2' || event.code === 'Numpad2'
+            ? 2
+            : event.code === 'Digit3' || event.code === 'Numpad3'
+              ? 3
+              : null;
+      if (digitBrush !== null && !event.repeat) {
+        if (selection.coasterActive || booth.active) return;
+        selection.terrainBrushSize = digitBrush;
+        if (selection.toolMode !== 'raise' && selection.toolMode !== 'lower') {
+          selectTool('raise');
+        }
+        announceAfterHud(
+          `Terrain brush ${digitBrush}×${digitBrush} selected — $${TERRAIN_EDIT_COST} per edit at any size.`,
+        );
+        return;
+      }
+      // PageUp/PageDown raise/lower the Path tool's deck target (the dock's
+      // −/+ group is the visible twin); the tool switches to Path first so
+      // the change is visible immediately.
+      if (event.code === 'PageUp' || event.code === 'PageDown') {
+        if (event.repeat) return;
+        event.preventDefault();
+        adjustPathElevation(event.code === 'PageUp' ? 1 : -1);
+        return;
+      }
     }
     if (
       event.code === 'KeyZ' &&
@@ -2133,6 +2437,12 @@ function bootstrap(): void {
       if (booth.active) {
         exitBoothMode();
         announceAfterHud('Booth placement cancelled.');
+        return;
+      }
+      if (selection.selectedGuestId !== null) {
+        // M10 T10.3: Esc closes the Guest Inspector card before anything else.
+        selection.selectedGuestId = null;
+        announceAfterHud('Guest selection cleared.');
         return;
       }
       if (selection.coasterActive) {
@@ -2196,9 +2506,40 @@ function bootstrap(): void {
   let tapStartX = 0;
   let tapStartY = 0;
 
+  // --- M10 T10.3: touch pinch zoom (standard Pointer Events) ------------------
+  // Two active TOUCH pointers = pinch gesture: the camera dollies with the
+  // finger separation (positive delta = fingers spreading = dolly out, the
+  // camera's ctrl+wheel convention) and taps/edits are suppressed for the
+  // whole gesture — a two-finger press never stages a build click. Mouse and
+  // pen pointers keep the existing tap-slop behaviour untouched.
+  const activeTouchPointers = new Map<number, { x: number; y: number }>();
+  let pinchActive = false;
+  let pinchLastDistance = 0;
+  /** Touch-pixel separation → camera dolly scale (matches ctrl+wheel feel). */
+  const PINCH_TOUCH_SCALE = 0.35;
+
+  function touchPointerDistance(): number {
+    const points = [...activeTouchPointers.values()];
+    if (points.length < 2) return 0;
+    return Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y);
+  }
+
   canvas.addEventListener('contextmenu', (event) => event.preventDefault());
 
   canvas.addEventListener('pointerdown', (event) => {
+    // M10 T10.3: a second touch pointer starts a pinch — cancel any pending
+    // tap so two-finger gestures never build or inspect.
+    if (event.pointerType === 'touch') {
+      activeTouchPointers.set(event.pointerId, {
+        x: event.clientX,
+        y: event.clientY,
+      });
+      if (activeTouchPointers.size === 2) {
+        pinchActive = true;
+        pinchLastDistance = touchPointerDistance();
+        tapCandidate = false;
+      }
+    }
     if (event.button === 2) {
       panning = true;
       lastDragX = event.clientX;
@@ -2224,6 +2565,41 @@ function bootstrap(): void {
       camera.pan(-dx * DRAG_PAN_UNITS_PER_PIXEL, -dy * DRAG_PAN_UNITS_PER_PIXEL);
       return;
     }
+    // M10 T10.3: touch pinch — dolly with the finger separation; no hover
+    // ghost or brush anchor updates while pinching.
+    if (
+      event.pointerType === 'touch' &&
+      activeTouchPointers.has(event.pointerId)
+    ) {
+      activeTouchPointers.set(event.pointerId, {
+        x: event.clientX,
+        y: event.clientY,
+      });
+      if (pinchActive && activeTouchPointers.size >= 2) {
+        const distance = touchPointerDistance();
+        if (pinchLastDistance > 0 && distance > 0) {
+          // Negative delta for spreading fingers — the camera's ctrl+wheel
+          // convention (browsers report negative deltaY on pinch-out), so
+          // spreading zooms IN and pinching together zooms OUT.
+          camera.zoom(
+            (pinchLastDistance - distance) * PINCH_TOUCH_SCALE,
+            0,
+            true,
+          );
+        }
+        pinchLastDistance = distance;
+        return;
+      }
+    }
+    // M10 T10.3: brush / path-deck preview anchor — only the three tools that
+    // show a footprint preview need the hover tile (one raycast per move).
+    if (
+      selection.toolMode === 'raise' ||
+      selection.toolMode === 'lower' ||
+      selection.toolMode === 'path'
+    ) {
+      hoverTile = scene.pickTile(event.clientX, event.clientY);
+    }
     // Booth placement hover: guidance-row validity for the staged tile pair;
     // otherwise the coaster hover ghost (no-ops when the builder is inactive
     // or the circuit is already closed).
@@ -2244,6 +2620,8 @@ function bootstrap(): void {
 
   canvas.addEventListener('pointerleave', () => {
     hoverPreview = null;
+    // M10 T10.3: the brush cursor anchor follows the pointer — clear it.
+    hoverTile = null;
     // M9 T9.3: the blueprint ghost follows the pointer — clear its cached
     // anchor/preview so it disappears when the pointer leaves the diorama.
     blueprintAnchor = null;
@@ -2255,6 +2633,12 @@ function bootstrap(): void {
   });
 
   const endPan = (event: PointerEvent) => {
+    // M10 T10.3: forget released touch pointers; ending the pinch below two
+    // fingers re-enables taps for the remaining pointer.
+    if (event.pointerType === 'touch') {
+      activeTouchPointers.delete(event.pointerId);
+      if (activeTouchPointers.size < 2) pinchActive = false;
+    }
     if (event.button === 2 && panning) {
       panning = false;
       if (canvas.hasPointerCapture(event.pointerId)) {
@@ -2266,11 +2650,17 @@ function bootstrap(): void {
   canvas.addEventListener('pointercancel', (event) => {
     panning = false;
     tapCandidate = false;
+    if (event.pointerType === 'touch') {
+      activeTouchPointers.delete(event.pointerId);
+      if (activeTouchPointers.size < 2) pinchActive = false;
+    }
     endPan(event);
   });
 
   canvas.addEventListener('pointerup', (event) => {
     if (event.button !== 0 || !tapCandidate) return;
+    // M10 T10.3: a two-finger pinch never resolves as a tap.
+    if (pinchActive || activeTouchPointers.size >= 2) return;
     tapCandidate = false;
     const movedPx = Math.hypot(
       event.clientX - tapStartX,
@@ -2278,6 +2668,16 @@ function bootstrap(): void {
     );
     if (movedPx > TAP_SLOP_PX) return; // drag, not a tap
 
+    // M10 T10.3: in Inspect mode a tap first picks an individual guest
+    // (visible instances only — structural probe); guest picks take
+    // priority over tile picks and open the Guest Inspector card.
+    if (selection.toolMode === 'inspect') {
+      const guestId = pickGuestAt(event.clientX, event.clientY);
+      if (guestId !== null) {
+        selectGuest(guestId);
+        return;
+      }
+    }
     const tile = scene.pickTile(event.clientX, event.clientY);
     if (!tile) return; // clicked off the diorama
     dispatchToolAt(tile.x, tile.z);
@@ -2288,12 +2688,49 @@ function bootstrap(): void {
     'wheel',
     (event) => {
       event.preventDefault();
-      camera.zoom(event.deltaY);
+      // M10 T10.3: forward the RAW wheel values — the camera normalizes
+      // deltaMode (Firefox line / page wheels → pixel equivalents) and
+      // trackpad ctrl+wheel pinch gestures (event.ctrlKey → pinch
+      // semantics). The single-argument M1–M9 call path stays compatible.
+      camera.zoom(event.deltaY, event.deltaMode, event.ctrlKey);
     },
     { passive: false },
   );
 
   // --- Fixed-step simulation clock + render loop -------------------------------
+  // M10 T10.3: telemetry is a PURE deterministic export of the coaster (same
+  // coaster → identical samples, locked contract), so it is recomputed only
+  // when the coaster object identity changes (placement / undo / clear /
+  // load) — never per frame. Degrades to an empty graph if the T10.1 export
+  // is unusable for any reason.
+  let telemetryCache: {
+    coaster: Coaster | null;
+    samples: readonly TrackTelemetrySample[];
+  } = { coaster: null, samples: [] };
+
+  function telemetryFor(
+    current: Coaster | null,
+  ): readonly TrackTelemetrySample[] {
+    if (current === null) {
+      if (telemetryCache.coaster !== null) {
+        telemetryCache = { coaster: null, samples: [] };
+      }
+      return telemetryCache.samples;
+    }
+    if (telemetryCache.coaster !== current) {
+      let samples: readonly TrackTelemetrySample[] = [];
+      if (typeof sampleTrackTelemetry === 'function') {
+        try {
+          samples = sampleTrackTelemetry(current);
+        } catch {
+          samples = [];
+        }
+      }
+      telemetryCache = { coaster: current, samples };
+    }
+    return telemetryCache.samples;
+  }
+
   let lastFrameTime = performance.now();
   let simAccumulator = 0;
   let lastTrainState: TrainState | null = null;
@@ -2520,6 +2957,11 @@ function bootstrap(): void {
       // M8 T8.3: this frame's drained audio events (diagnostic snapshot of
       // the engine's authoritative queue; the HUD renders nothing from it).
       audioEvents: frameAudioEvents,
+      // M10 T10.3: brush / deck / admission-fee HUD state — the dock's Brush
+      // and Elevate Path groups and the Finances tooltip read these.
+      terrainBrushSize: selection.terrainBrushSize,
+      pathLiftLevels: selection.pathElevation,
+      parkEntryFee: economy.parkEntryFee,
     };
     hud.update(hudState);
     // M9 T9.3: feed the Finances & Marketing dialog a fresh manager snapshot
@@ -2594,7 +3036,23 @@ function bootstrap(): void {
       // povActive and stays hidden while the camera lacks the T8.2 API.
       povActive: isRidePovActive(),
       povSupported: ridePovCamera !== null,
+      // M10 T10.3: deterministic speed/elevation telemetry (pure export of
+      // the loaded coaster — cached by coaster identity, never per frame)
+      // plus the live lead-car distance for the graph's train marker.
+      telemetry: telemetryFor(coaster),
+      trainDistance: train !== null ? train.distance : null,
     });
+    // M10 T10.3: Guest Inspector — live snapshot of the selected guest;
+    // self-heals when the guest exits the park (snapshot → null closes the
+    // card once). Change-cached inside the card; never a live region.
+    let selectedGuest: GuestSnapshot | null = null;
+    if (selection.selectedGuestId !== null) {
+      selectedGuest = guestSnapshotOf(selection.selectedGuestId);
+      if (selectedGuest === null) {
+        selection.selectedGuestId = null;
+      }
+    }
+    guestInspector.update({ guest: selectedGuest });
     // M6 T6.3: staff drawer reads the live ParkManagementView (no-op while
     // hidden; change-cached DOM writes while open).
     staffPanel.update(staff);

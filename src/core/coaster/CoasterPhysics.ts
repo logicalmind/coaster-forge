@@ -25,6 +25,9 @@ import {
   ROLLING_DRAG,
   STATION_BRAKE_DECEL,
   STATION_LAUNCH_SPEED,
+  TELEMETRY_MAX_SAMPLES,
+  TELEMETRY_MAX_SECONDS,
+  TELEMETRY_SAMPLE_INTERVAL_SECONDS,
   TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE,
   TRAIN_CAR_COUNT,
   TRAIN_CAR_SPACING,
@@ -32,6 +35,7 @@ import {
   type Coaster,
   type CoasterPath,
   type CoasterPhysics as CoasterPhysicsContract,
+  type TrackTelemetrySample,
   type CoasterPhysicsOptions,
   type CoasterRatings,
   type CoasterTrain,
@@ -100,6 +104,8 @@ interface SimState {
   maxLateralG: number;
   /** Highest centreline Y visited so far in the current run. */
   highestY: number;
+  /** Cumulative forward arc length since dispatch, capped at one path length. */
+  cumulativeDistance: number;
   onStation: boolean;
   onChainLift: boolean;
   /** Owning node index of a `vertical_loop` piece at the previous tick, else null. */
@@ -167,6 +173,7 @@ function createBaseState(path: CoasterPath): SimState {
     airtimeSeconds: 0,
     maxLateralG: 0,
     highestY: sample.position.y,
+    cumulativeDistance: 0,
     onStation: sample.pieceType === 'station',
     onChainLift: sample.pieceType === 'chain_lift',
     prevLoopNodeIndex: sample.pieceType === 'vertical_loop' ? sample.nodeIndex : null,
@@ -239,6 +246,9 @@ function stepSimulation(sim: SimState, path: CoasterPath, dt: number, info: Path
 
   if (state === 'running') {
     const advance = speed * dt;
+    if (advance > 0) {
+      sim.cumulativeDistance = Math.min(length, sim.cumulativeDistance + advance);
+    }
 
     // Crossing into a vertical_loop piece during this advance applies the same
     // hard entry-speed gate with the speed used for the advance.
@@ -362,6 +372,91 @@ export function calibrateRatings(path: CoasterPath): CoasterRatings {
     airtimeSeconds: sim.airtimeSeconds,
     maxLateralG: sim.maxLateralG,
   });
+}
+
+// -----------------------------------------------------------------------------
+// Deterministic track telemetry (Milestone 10, T10.1)
+// -----------------------------------------------------------------------------
+
+function makeTelemetrySample(
+  sim: SimState,
+  path: CoasterPath,
+): TrackTelemetrySample {
+  const sample = path.sampleAtDistance(sim.distance);
+  const speed = sim.speed;
+  const verticalG =
+    Math.cos(sample.slopeAngle) + (speed * speed * sample.verticalCurvature) / GRAVITY;
+  const distance = Number.isFinite(sim.cumulativeDistance) ? sim.cumulativeDistance : 0;
+  const elevation = Number.isFinite(sample.position.y) ? sample.position.y : 0;
+  const speedKmh = Number.isFinite(speed) ? Math.max(0, speed * 3.6) : 0;
+  const g = Number.isFinite(verticalG) ? verticalG : 0;
+  return Object.freeze({ distance, elevation, speedKmh, verticalG: g });
+}
+
+/**
+ * Pure deterministic speed/elevation telemetry for one dispatch run. Uses the
+ * exact fixed-step 1D physics stepper (never drives a live `CoasterPhysics`
+ * instance, never mutates the coaster).
+ */
+export function sampleTrackTelemetry(coaster: Coaster): readonly TrackTelemetrySample[] {
+  const empty = (): readonly TrackTelemetrySample[] =>
+    Object.freeze([] as TrackTelemetrySample[]) as readonly TrackTelemetrySample[];
+  if (coaster === null || typeof coaster !== 'object') return empty();
+  const path = (coaster as { path?: unknown }).path as CoasterPath | undefined;
+  if (
+    path === null ||
+    typeof path !== 'object' ||
+    typeof path.sampleAtDistance !== 'function' ||
+    !Number.isFinite(path.length) ||
+    path.length <= 0 ||
+    !Array.isArray(path.samples) ||
+    !Array.isArray(path.segmentLengths) ||
+    !Array.isArray(path.stationRanges)
+  ) {
+    return empty();
+  }
+
+  try {
+    const info = buildPathInfo(path);
+    const sim = createDispatchedState(path);
+    const samples: TrackTelemetrySample[] = [];
+    samples.push(makeTelemetrySample(sim, path));
+    let lastSampleTime = 0;
+    let nextBoundary = 1;
+    const maxTicks = Math.floor(TELEMETRY_MAX_SECONDS / PHYSICS_DT + 1e-9);
+    const epsilon = 1e-9;
+
+    for (let tick = 0; tick < maxTicks && sim.state === 'running'; tick++) {
+      stepSimulation(sim, path, PHYSICS_DT, info);
+      const elapsed = sim.elapsedSeconds;
+      const boundary = nextBoundary * TELEMETRY_SAMPLE_INTERVAL_SECONDS;
+      if (elapsed + epsilon >= boundary) {
+        if (samples.length >= TELEMETRY_MAX_SAMPLES) break;
+        samples.push(makeTelemetrySample(sim, path));
+        lastSampleTime = elapsed;
+        nextBoundary += 1;
+      }
+      if (sim.state !== 'running') {
+        if (elapsed > lastSampleTime + epsilon && samples.length < TELEMETRY_MAX_SAMPLES) {
+          samples.push(makeTelemetrySample(sim, path));
+          lastSampleTime = elapsed;
+        }
+        break;
+      }
+    }
+
+    // If max time was reached without a terminal state and the last boundary
+    // sample predates the final elapsed time, append one final sample.
+    if (sim.state === 'running' && sim.elapsedSeconds > lastSampleTime + epsilon) {
+      if (samples.length < TELEMETRY_MAX_SAMPLES) {
+        samples.push(makeTelemetrySample(sim, path));
+      }
+    }
+
+    return Object.freeze(samples);
+  } catch {
+    return empty();
+  }
 }
 
 // -----------------------------------------------------------------------------

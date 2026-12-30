@@ -35,9 +35,12 @@
            builder toggle with its M9 two-tab structure ('Track pieces' palette
            including the M5 Bank L/R, Brakes and Loop specials, and the M9
            'Blueprints' tab with the four catalog blueprints + rotate control),
-           the build orientation indicator (R rotates flat rides, benches,
-           scenery and the blueprint ghost too) and the M7 scenario objective
-           pill (scenario name, live goal chips, deadline clock).
+           the M10 T10.3 contextual terrain row (Brush 1×1/2×2/3×3 with keys
+           1/2/3 while Raise/Lower is active; Elevate Path −/+ deck levels
+           with PageUp/PageDown while Path is active), the build orientation
+           indicator (R rotates flat rides, benches, scenery and the blueprint
+           ghost too) and the M7 scenario objective pill (scenario name, live
+           goal chips, deadline clock).
            Populated by src/ui/HudOverlay.ts. -->
       <footer id="hud-bottom" class="hud hud--bottom"></footer>
 
@@ -52,6 +55,14 @@
            src/ui/RideInspector.ts. The wrapper keeps the pointer passthrough;
            only the card and collapsed pill accept input. -->
       <aside id="inspector-root" class="hud hud--inspector"></aside>
+
+      <!-- M10 T10.3: Guest Inspector — a non-modal frosted-glass card shown
+           when the Inspect tool picks an individual guest: needs/mood meters
+           (percentage + direction captions, never color-only), cash actually
+           paid into the park, queue/target info and the newest-first thought
+           history. Built by src/ui/GuestInspector.ts; the wrapper keeps the
+           pointer passthrough, only the card accepts input. -->
+      <div id="guest-root" class="hud hud--guest"></div>
 
       <!-- M6 T6.3: Staff & Guest Thoughts drawer — a non-modal frosted-glass
            disclosure panel opened by the top-bar #staff-toggle button. Hire /
@@ -69,6 +80,15 @@
            wrapper keeps the pointer passthrough, only the drawer panel
            accepts input. -->
       <div id="research-root" class="hud hud--research"></div>
+
+      <!-- M10 T10.3: onboarding guide — four interactive, dismissible steps
+           (pan/zoom, paths & stalls, coaster building, guests & money) with
+           explicit Skip/close controls, persisted in localStorage. Mounted
+           after every other HUD root so legacy toolbar button order (and its
+           e2e selectors) is untouched; positioned bottom-left, clear of the
+           canvas-center click point. Built by src/ui/TutorialGuide.ts; the
+           wrapper keeps the pointer passthrough, only the card accepts input. -->
+      <div id="tutorial-root" class="hud hud--tutorial"></div>
 
       <!-- Polite live region for discrete announcements (tool/speed changes,
            rejected edits). Never written every frame. -->

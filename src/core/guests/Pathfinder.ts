@@ -14,7 +14,25 @@
  * by lower f, then lower h, then lower tile index (row-major). The same map and
  * query therefore always produce the same route.
  */
-import type { GridPos, ParkMap } from '../types.ts';
+import {
+  PATH_RAMP_STEP,
+  type ElevatedPathMap,
+  type GridPos,
+  type ParkMap,
+  type PathNode,
+  type PathNodeKey,
+} from '../types.ts';
+
+type ElevationAt = (x: number, z: number) => number | null;
+
+/** Structural elevation accessor; null when the map is a plain M2 ParkMap. */
+function elevationAccessor(map: ParkMap): ElevationAt | null {
+  const candidate = map as Partial<ElevatedPathMap>;
+  if (typeof candidate.getPathElevation === 'function') {
+    return (x, z) => candidate.getPathElevation!(x, z);
+  }
+  return null;
+}
 
 /** Cardinal directions in N, E, S, W order (BuildRotation 0, 90, 180, 270). */
 export const PATH_DIRECTIONS: readonly GridPos[] = Object.freeze([
@@ -104,6 +122,10 @@ function compareNodes(a: OpenNode, b: OpenNode): number {
 export function findPath(map: ParkMap, start: GridPos, goal: GridPos): GridPos[] | null {
   if (!map.isWalkable(start.x, start.z)) return null;
   if (!map.isWalkable(goal.x, goal.z)) return null;
+  const elevationAt = elevationAccessor(map);
+  if (elevationAt !== null) {
+    if (elevationAt(start.x, start.z) === null || elevationAt(goal.x, goal.z) === null) return null;
+  }
 
   const width = map.width;
   const height = map.height;
@@ -137,6 +159,7 @@ export function findPath(map: ParkMap, start: GridPos, goal: GridPos): GridPos[]
 
     const cx = currentIndex % width;
     const cz = (currentIndex - cx) / width;
+    const currentElevation = elevationAt === null ? 0 : (elevationAt(cx, cz) ?? 0);
     const nextG = gScore[currentIndex] + 1;
 
     for (let d = 0; d < PATH_DIRECTIONS.length; d++) {
@@ -147,6 +170,11 @@ export function findPath(map: ParkMap, start: GridPos, goal: GridPos): GridPos[]
       const neighborIndex = nz * width + nx;
       if (closed[neighborIndex] === 1) continue;
       if (!map.isWalkable(nx, nz)) continue;
+      if (elevationAt !== null) {
+        const nextElevation = elevationAt(nx, nz);
+        if (nextElevation === null) continue;
+        if (Math.abs(nextElevation - currentElevation) > PATH_RAMP_STEP) continue;
+      }
       if (nextG >= gScore[neighborIndex]) continue;
 
       gScore[neighborIndex] = nextG;
@@ -197,6 +225,8 @@ export function findPathToAny(
 export function computeReachable(map: ParkMap, origin: GridPos): Set<number> {
   const reached = new Set<number>();
   if (!map.isWalkable(origin.x, origin.z)) return reached;
+  const elevationAt = elevationAccessor(map);
+  if (elevationAt !== null && elevationAt(origin.x, origin.z) === null) return reached;
 
   const width = map.width;
   const height = map.height;
@@ -214,6 +244,7 @@ export function computeReachable(map: ParkMap, origin: GridPos): Set<number> {
     const index = queue[head++];
     const x = index % width;
     const z = (index - x) / width;
+    const currentElevation = elevationAt === null ? 0 : (elevationAt(x, z) ?? 0);
     for (let d = 0; d < PATH_DIRECTIONS.length; d++) {
       const dir = PATH_DIRECTIONS[d];
       const nx = x + dir.x;
@@ -222,12 +253,51 @@ export function computeReachable(map: ParkMap, origin: GridPos): Set<number> {
       const neighborIndex = nz * width + nx;
       if (visited[neighborIndex] === 1) continue;
       if (!map.isWalkable(nx, nz)) continue;
+      if (elevationAt !== null) {
+        const nextElevation = elevationAt(nx, nz);
+        if (nextElevation === null) continue;
+        if (Math.abs(nextElevation - currentElevation) > PATH_RAMP_STEP) continue;
+      }
       visited[neighborIndex] = 1;
       reached.add(neighborIndex);
       queue[tail++] = neighborIndex;
     }
   }
   return reached;
+}
+
+/**
+ * Ramp-aware node-level route. Returns the exact `PathNode` (elevation + key)
+ * of every step, or null when either endpoint is not walkable/unreachable.
+ */
+export function findNodePath(
+  map: ElevatedPathMap,
+  start: GridPos,
+  goal: GridPos,
+): PathNode[] | null {
+  const tiles = findPath(map, start, goal);
+  if (tiles === null) return null;
+  const nodes: PathNode[] = [];
+  for (const pos of tiles) {
+    const elevation = map.getPathElevation(pos.x, pos.z);
+    if (elevation === null) return null;
+    const node = map.getPathNodeAt(pos.x, pos.z, elevation);
+    if (node === null) return null;
+    nodes.push(node);
+  }
+  return nodes;
+}
+
+/** Node-level route resolved from two canonical `PathNodeKey`s. */
+export function findNodePathByKey(
+  map: ElevatedPathMap,
+  startKey: PathNodeKey,
+  goalKey: PathNodeKey,
+): PathNode[] | null {
+  const startNode = map.getPathNodeByKey(startKey);
+  const goalNode = map.getPathNodeByKey(goalKey);
+  if (startNode === null || goalNode === null) return null;
+  return findNodePath(map, { x: startNode.x, z: startNode.z }, { x: goalNode.x, z: goalNode.z });
 }
 
 /**
@@ -247,7 +317,26 @@ export class Pathfinder {
     return findPathToAny(this.map, start, goals);
   }
 
-  /** Reachable walkable tile indices from `origin` via 4-neighbour BFS. */
+  /** Node-level A* route (elevation + canonical key per step), or null. */
+  findNodePath(start: GridPos, goal: GridPos): PathNode[] | null {
+    const elevated = this.map as Partial<ElevatedPathMap>;
+    if (
+      typeof elevated.getPathElevation !== 'function' ||
+      typeof elevated.getPathNodeAt !== 'function'
+    ) {
+      return null;
+    }
+    return findNodePath(this.map as ElevatedPathMap, start, goal);
+  }
+
+  /** Node-level route between two canonical `PathNodeKey`s, or null. */
+  findNodePathByKey(startKey: PathNodeKey, goalKey: PathNodeKey): PathNode[] | null {
+    const elevated = this.map as Partial<ElevatedPathMap>;
+    if (typeof elevated.getPathNodeByKey !== 'function') return null;
+    return findNodePathByKey(this.map as ElevatedPathMap, startKey, goalKey);
+  }
+
+  /** Reachable walkable tile indices from `origin` via ramp-aware BFS. */
   reachableFrom(origin: GridPos): Set<number> {
     return computeReachable(this.map, origin);
   }

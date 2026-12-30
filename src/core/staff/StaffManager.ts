@@ -24,6 +24,7 @@ import {
   ELEVATION_UNIT,
   MECHANIC_REPAIR_SECONDS,
   PARK_RATING_NEUTRAL_HAPPINESS,
+  PATH_RAMP_STEP,
   RIDE_KINDS,
   STAFF_BREAKDOWN_CHANCE_PER_SECOND,
   STAFF_DEFAULT_SEED,
@@ -477,7 +478,7 @@ export class StaffManager implements SaveableStaffManager {
     if (!this.map.isWalkable(target.x, target.z)) return null;
 
     const id = this.nextStaffId++;
-    const elevation = this.map.getTileElevation(target.x, target.z) ?? 0;
+    const elevation = this.pathElevationAt(target.x, target.z);
     const member: InternalStaff = {
       id,
       type,
@@ -871,7 +872,7 @@ export class StaffManager implements SaveableStaffManager {
     });
 
     for (const member of snap.staff) {
-      const elevation = this.map.getTileElevation(member.x, member.z) ?? 0;
+      const elevation = this.pathElevationAt(member.x, member.z);
       const internal: InternalStaff = {
         id: member.id,
         type: member.type,
@@ -1071,10 +1072,55 @@ export class StaffManager implements SaveableStaffManager {
   }
 
   private placeStaffAtTileCenter(member: InternalStaff, x: number, z: number): void {
-    const elevation = this.map.getTileElevation(x, z) ?? 0;
+    const elevation = this.pathElevationAt(x, z);
     member.position.x = x + TILE_SIZE / 2;
     member.position.y = elevation * ELEVATION_UNIT;
     member.position.z = z + TILE_SIZE / 2;
+  }
+
+  /**
+   * World-height elevation level for a tile. A raised path deck uses its
+   * canonical node elevation, but legacy ground paths (including sloped ground
+   * fractions and terrain above the capped path level) stay at the exact
+   * tile-mean elevation they had before elevated paths existed.
+   */
+  private pathElevationAt(x: number, z: number): number {
+    const tileElevation = this.map.getTileElevation(x, z);
+    const candidate = this.map as Partial<{
+      getPathElevation(x: number, z: number): number | null;
+      getGroundPathElevation(x: number, z: number): number | null;
+    }>;
+    if (
+      typeof candidate.getPathElevation === 'function' &&
+      typeof candidate.getGroundPathElevation === 'function'
+    ) {
+      const nodeElevation = candidate.getPathElevation(x, z);
+      const groundPathElevation = candidate.getGroundPathElevation(x, z);
+      if (
+        typeof nodeElevation === 'number' &&
+        Number.isFinite(nodeElevation) &&
+        typeof groundPathElevation === 'number' &&
+        Number.isFinite(groundPathElevation) &&
+        nodeElevation > groundPathElevation
+      ) {
+        return nodeElevation;
+      }
+    }
+    return tileElevation ?? 0;
+  }
+
+  /**
+   * Canonical path-node elevation level for walk-graph topology (patrol BFS,
+   * ramp-step checks). This stays the stored node level even when the visual
+   * world height uses the exact terrain mean on legacy ground paths.
+   */
+  private pathNodeElevationAt(x: number, z: number): number {
+    const candidate = this.map as Partial<{ getPathElevation(x: number, z: number): number | null }>;
+    if (typeof candidate.getPathElevation === 'function') {
+      const elevation = candidate.getPathElevation(x, z);
+      if (typeof elevation === 'number' && Number.isFinite(elevation)) return elevation;
+    }
+    return this.map.getTileElevation(x, z) ?? 0;
   }
 
   private assignStaffPath(member: InternalStaff, fullPath: readonly GridPos[]): void {
@@ -1130,8 +1176,8 @@ export class StaffManager implements SaveableStaffManager {
       } else {
         member.moveProgress += remaining;
         remaining = 0;
-        const fromElevation = this.map.getTileElevation(member.tile.x, member.tile.z) ?? 0;
-        const toElevation = this.map.getTileElevation(next.x, next.z) ?? 0;
+        const fromElevation = this.pathElevationAt(member.tile.x, member.tile.z);
+        const toElevation = this.pathElevationAt(next.x, next.z);
         const t = member.moveProgress;
         member.position.x =
           member.tile.x + TILE_SIZE / 2 + (next.x - member.tile.x) * t;
@@ -1274,6 +1320,7 @@ export class StaffManager implements SaveableStaffManager {
       const index = queue[head++];
       const x = index % width;
       const z = (index - x) / width;
+      const currentElevation = this.pathNodeElevationAt(x, z);
       const nextDist = dist[index] + 1;
       for (let d = 0; d < PATH_DIRECTIONS.length; d++) {
         const dir = PATH_DIRECTIONS[d];
@@ -1283,6 +1330,7 @@ export class StaffManager implements SaveableStaffManager {
         const neighborIndex = nz * width + nx;
         if (dist[neighborIndex] !== -1) continue;
         if (!this.map.isWalkable(nx, nz)) continue;
+        if (Math.abs(this.pathNodeElevationAt(nx, nz) - currentElevation) > PATH_RAMP_STEP) continue;
         dist[neighborIndex] = nextDist;
         queue[tail++] = neighborIndex;
       }

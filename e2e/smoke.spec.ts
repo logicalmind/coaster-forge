@@ -1,6 +1,18 @@
 import { test, expect } from '@playwright/test';
 
 test.describe('CoasterForge WebGL & HUD Smoke Tests', () => {
+  test('shows onboarding on first launch and remembers dismissal', async ({ page }) => {
+    await page.goto('/');
+    const guide = page.getByRole('region', { name: 'CoasterForge onboarding guide' });
+    await expect(guide).toBeVisible();
+    await guide.getByRole('button', { name: 'Skip tour' }).click();
+    await expect(guide).toBeHidden();
+
+    await page.reload();
+    await expect(page.locator('canvas')).toBeVisible();
+    await expect(guide).toBeHidden();
+  });
+
   test('renders 3D WebGL scene without runtime errors and responds to HUD clicks', async ({ page }) => {
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];

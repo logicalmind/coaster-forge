@@ -36,8 +36,15 @@ import {
   ELEVATION_UNIT,
   GRID_SIZE,
   MAX_ELEVATION,
+  MAX_PATH_ELEVATION,
   MIN_ELEVATION,
+  MIN_PATH_ELEVATION,
   PARK_ENTRANCE,
+  PATH_BUILD_COST,
+  PATH_ELEVATION_COST_PER_LEVEL,
+  PATH_RAMP_STEP,
+  PATH_TERRAIN_CLEARANCE_LEVELS,
+  PATH_WATER_CLEARANCE_LEVELS,
   SCENERY_EXCITEMENT_BONUS_MAX,
   SCENERY_EXCITEMENT_BONUS_PER_ITEM,
   SCENERY_EXCITEMENT_RADIUS,
@@ -46,8 +53,10 @@ import {
   TILE_SIZE,
   WATER_LEVEL,
   type BuildRotation,
+  type ElevatedPathMap,
   type GridPos,
-  type SaveableWorldMap,
+  type PathNode,
+  type PathNodeKey,
   type ReservationKind,
   type RideBooth,
   type RideEntranceExit,
@@ -59,6 +68,7 @@ import {
   type Tile,
   type TileCoord,
   type TileReservation,
+  type TerrainBrushSize,
   type ToolMode,
   type WorldMapSnapshot,
   type WorldPoint,
@@ -108,13 +118,27 @@ const BASIN_BAND_SHORE = 3;
 /** A lattice point coordinate pair used as an edit seed. */
 type CornerSeed = readonly [number, number];
 
+/** Shared immutable empty results. */
+const EMPTY_PATH_NODES: readonly PathNode[] = Object.freeze([]);
+const EMPTY_GRID_POSITIONS: readonly GridPos[] = Object.freeze([]);
+
+/** Builds a frozen canonical path node record. */
+function makePathNode(x: number, z: number, elevation: number): PathNode {
+  return Object.freeze({
+    x,
+    z,
+    elevation,
+    key: `${x},${elevation},${z}` as PathNodeKey,
+  });
+}
+
 /**
  * Deterministic terrain + park-object API for the 32 × 32 diorama.
  *
  * Implements the `ParkMap` contract (which extends `WorldMap`) declared in
  * `src/core/types.ts`.
  */
-export class WorldMap implements SaveableWorldMap {
+export class WorldMap implements ElevatedPathMap {
   readonly width = GRID_SIZE;
   readonly height = GRID_SIZE;
 
@@ -130,6 +154,13 @@ export class WorldMap implements SaveableWorldMap {
 
   /** Monotonic revision counter, bumped once per successful mutation. */
   private rev = 0;
+
+  /**
+   * Elevation level of each placed `'path'` tile (row-major tile index), or
+   * -1 when the tile is not a placed path. The fixed entrance node derives its
+   * elevation from the ground rule instead of this table.
+   */
+  private readonly pathElevations: Int8Array = new Int8Array(TILE_COUNT).fill(-1);
 
   /** Placed stalls in creation order (ascending id). */
   private readonly stalls: StallEntity[] = [];
@@ -369,9 +400,195 @@ export class WorldMap implements SaveableWorldMap {
    */
   placePath(x: number, z: number): boolean {
     if (!this.canPlacePath(x, z)) return false;
-    this.tiles[z * GRID_SIZE + x].occupancy = 'path';
+    const ground = this.getGroundPathElevation(x, z);
+    if (ground === null) return false;
+    const index = z * GRID_SIZE + x;
+    this.tiles[index].occupancy = 'path';
+    this.pathElevations[index] = ground;
     this.rev += 1;
     return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 10 — ElevatedPathMap: path nodes, placement, costs & brushes
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Derived ground path elevation level for an in-bounds integer tile:
+   * clamp(roundHalfUp(mean(corners)), 0, MAX_PATH_ELEVATION), or null when
+   * invalid/out of bounds.
+   */
+  getGroundPathElevation(x: number, z: number): number | null {
+    if (!this.isInBounds(x, z)) return null;
+    const c = this.tiles[z * GRID_SIZE + x].corners;
+    const mean = (c[0] + c[1] + c[2] + c[3]) / 4;
+    const rounded = Math.floor(mean + 0.5);
+    if (rounded < MIN_PATH_ELEVATION) return MIN_PATH_ELEVATION;
+    if (rounded > MAX_PATH_ELEVATION) return MAX_PATH_ELEVATION;
+    return rounded;
+  }
+
+  /**
+   * Elevation level of the walkable node on tile (x, z), or null when the tile
+   * is not walkable (`'path'` or `'entrance'`) or invalid.
+   */
+  getPathElevation(x: number, z: number): number | null {
+    if (!this.isInBounds(x, z)) return null;
+    const index = z * GRID_SIZE + x;
+    const occupancy = this.tiles[index].occupancy;
+    if (occupancy === 'entrance') return this.getGroundPathElevation(x, z);
+    if (occupancy !== 'path') return null;
+    const stored = this.pathElevations[index];
+    if (stored >= MIN_PATH_ELEVATION) return stored;
+    return this.getGroundPathElevation(x, z);
+  }
+
+  /** Walkable node on tile (x, z), or null. */
+  getPathNodeAtTile(x: number, z: number): PathNode | null {
+    const elevation = this.getPathElevation(x, z);
+    if (elevation === null) return null;
+    return makePathNode(x, z, elevation);
+  }
+
+  /** Walkable node on tile (x, z) at exact elevation level, or null. */
+  getPathNodeAt(x: number, z: number, elevation: number): PathNode | null {
+    if (!this.isInBounds(x, z) || !Number.isInteger(elevation)) return null;
+    const node = this.getPathNodeAtTile(x, z);
+    if (node === null || node.elevation !== elevation) return null;
+    return node;
+  }
+
+  /** Walkable node(s) on tile (x, z): length 0 or 1, read-only. */
+  getPathNodesAt(x: number, z: number): readonly PathNode[] {
+    const node = this.getPathNodeAtTile(x, z);
+    if (node === null) return EMPTY_PATH_NODES;
+    return Object.freeze([node]);
+  }
+
+  /** All walkable nodes (placed 'path' tiles + fixed entrance), row-major. */
+  getPathNodes(): readonly PathNode[] {
+    const nodes: PathNode[] = [];
+    for (let z = 0; z < GRID_SIZE; z++) {
+      for (let x = 0; x < GRID_SIZE; x++) {
+        const index = z * GRID_SIZE + x;
+        const occupancy = this.tiles[index].occupancy;
+        if (occupancy === 'path' || occupancy === 'entrance') {
+          const elevation = this.getPathElevation(x, z);
+          if (elevation !== null) nodes.push(makePathNode(x, z, elevation));
+        }
+      }
+    }
+    return Object.freeze(nodes);
+  }
+
+  /** Walkable node matching a canonical PathNodeKey, or null. */
+  getPathNodeByKey(key: PathNodeKey): PathNode | null {
+    if (typeof key !== 'string') return null;
+    const match = /^(\d+),(\d+),(\d+)$/.exec(key);
+    if (match === null) return null;
+    const x = Number(match[1]);
+    const elevation = Number(match[2]);
+    const z = Number(match[3]);
+    if (!Number.isSafeInteger(x) || !Number.isSafeInteger(elevation) || !Number.isSafeInteger(z)) {
+      return null;
+    }
+    const canonical = makePathNode(x, z, elevation);
+    if (canonical.key !== key) return null;
+    return this.getPathNodeAt(x, z, elevation);
+  }
+
+  /** True iff a path node may be placed at (x, z, elevation) under M10 rules. */
+  canPlacePathAt(x: number, z: number, elevation: number): boolean {
+    if (!this.isInBounds(x, z)) return false;
+    if (
+      typeof elevation !== 'number' ||
+      !Number.isInteger(elevation) ||
+      elevation < MIN_PATH_ELEVATION ||
+      elevation > MAX_PATH_ELEVATION
+    ) {
+      return false;
+    }
+    const tile = this.tiles[z * GRID_SIZE + x];
+    if (tile.occupancy !== 'empty') return false;
+    const ground = this.getGroundPathElevation(x, z);
+    if (ground === null) return false;
+    if (elevation < ground) return false;
+    if (elevation === ground) return tile.surface !== 'water';
+
+    const maxCorner = Math.max(tile.corners[0], tile.corners[1], tile.corners[2], tile.corners[3]);
+    if (elevation < maxCorner + PATH_TERRAIN_CLEARANCE_LEVELS) return false;
+    if (tile.surface === 'water' && elevation < WATER_LEVEL + PATH_WATER_CLEARANCE_LEVELS) {
+      return false;
+    }
+    return true;
+  }
+
+  /** Places a path node at explicit elevation level; true iff tile became 'path'. */
+  placePathAt(x: number, z: number, elevation: number): boolean {
+    if (!this.canPlacePathAt(x, z, elevation)) return false;
+    const index = z * GRID_SIZE + x;
+    this.tiles[index].occupancy = 'path';
+    this.pathElevations[index] = elevation;
+    this.rev += 1;
+    return true;
+  }
+
+  /** Whole-dollar build cost for a path node at (x, z, elevation); 0 invalid. */
+  getPathBuildCost(x: number, z: number, elevation: number): number {
+    if (!this.isInBounds(x, z)) return 0;
+    if (
+      typeof elevation !== 'number' ||
+      !Number.isInteger(elevation) ||
+      elevation < MIN_PATH_ELEVATION ||
+      elevation > MAX_PATH_ELEVATION
+    ) {
+      return 0;
+    }
+    const ground = this.getGroundPathElevation(x, z);
+    if (ground === null || elevation < ground) return 0;
+    return PATH_BUILD_COST + (elevation - ground) * PATH_ELEVATION_COST_PER_LEVEL;
+  }
+
+  /** In-bounds brush footprint tiles anchored at (x, z) as minimum corner. */
+  getTerrainBrushTiles(x: number, z: number, size: TerrainBrushSize): readonly GridPos[] {
+    if (size !== 1 && size !== 2 && size !== 3) return EMPTY_GRID_POSITIONS;
+    if (!this.isInBounds(x, z)) return EMPTY_GRID_POSITIONS;
+    const tiles: GridPos[] = [];
+    for (let dz = 0; dz < size; dz++) {
+      for (let dx = 0; dx < size; dx++) {
+        const nx = x + dx;
+        const nz = z + dz;
+        if (nx < 0 || nx >= this.width || nz < 0 || nz >= this.height) continue;
+        tiles.push(Object.freeze({ x: nx, z: nz }));
+      }
+    }
+    return Object.freeze(tiles);
+  }
+
+  /** Atomically raises/lowers the brush footprint; true iff terrain changed. */
+  applyTerrainBrush(
+    x: number,
+    z: number,
+    size: TerrainBrushSize,
+    mode: ToolMode,
+  ): boolean {
+    if (mode !== 'raise' && mode !== 'lower') return false;
+    if (size !== 1 && size !== 2 && size !== 3) return false;
+    if (!this.isInBounds(x, z)) return false;
+    const footprint = this.getTerrainBrushTiles(x, z, size);
+    if (footprint.length === 0) return false;
+
+    const seen = new Set<number>();
+    const seeds: CornerSeed[] = [];
+    for (const tile of footprint) {
+      for (const [cx, cz] of this.tileCornerSeeds(tile.x, tile.z)) {
+        const key = cz * LATTICE + cx;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        seeds.push([cx, cz]);
+      }
+    }
+    return this.applyCornerDelta(seeds, mode === 'raise' ? 1 : -1);
   }
 
   /**
@@ -824,10 +1041,17 @@ export class WorldMap implements SaveableWorldMap {
   /** Plain independent snapshot of terrain + map-owned objects. */
   exportWorldSnapshot(): WorldMapSnapshot {
     const paths: GridPos[] = [];
+    const elevatedPaths: Array<{ x: number; z: number; elevation: number }> = [];
     for (let z = 0; z < GRID_SIZE; z++) {
       for (let x = 0; x < GRID_SIZE; x++) {
-        if (this.tiles[z * GRID_SIZE + x].occupancy === 'path') {
+        const index = z * GRID_SIZE + x;
+        if (this.tiles[index].occupancy === 'path') {
           paths.push({ x, z });
+          const elevation = this.getPathElevation(x, z);
+          const ground = this.getGroundPathElevation(x, z);
+          if (elevation !== null && ground !== null && elevation > ground) {
+            elevatedPaths.push({ x, z, elevation });
+          }
         }
       }
     }
@@ -855,7 +1079,7 @@ export class WorldMap implements SaveableWorldMap {
       z: item.pos.z,
       rotation: item.rotation,
     }));
-    return {
+    const base = {
       cornerHeights: Array.from(this.heights),
       paths,
       stalls,
@@ -865,6 +1089,7 @@ export class WorldMap implements SaveableWorldMap {
       nextRideEntranceExitId: this.nextRideEntranceExitId,
       nextSceneryId: this.nextSceneryId,
     };
+    return elevatedPaths.length > 0 ? { ...base, elevatedPaths } : base;
   }
 
   /**
@@ -891,7 +1116,16 @@ export class WorldMap implements SaveableWorldMap {
     this.seedEntrance();
 
     for (const path of snap.paths) {
-      this.tiles[path.z * GRID_SIZE + path.x].occupancy = 'path';
+      const index = path.z * GRID_SIZE + path.x;
+      this.tiles[index].occupancy = 'path';
+      const ground = this.getGroundPathElevation(path.x, path.z);
+      this.pathElevations[index] = ground === null ? 0 : ground;
+    }
+    if (snap.elevatedPaths !== undefined) {
+      for (const elevated of snap.elevatedPaths) {
+        const index = elevated.z * GRID_SIZE + elevated.x;
+        this.pathElevations[index] = elevated.elevation;
+      }
     }
 
     const sortedStalls = snap.stalls.slice().sort((a, b) => a.id - b.id);
@@ -968,6 +1202,7 @@ export class WorldMap implements SaveableWorldMap {
 
   /** Clears every map-owned object/reservation and resets next ids to 1 (no rev bump). */
   private clearMapObjects(): void {
+    this.pathElevations.fill(-1);
     this.stalls.length = 0;
     this.stallByTile.clear();
     this.nextStallId = 1;
@@ -1302,8 +1537,9 @@ export class WorldMap implements SaveableWorldMap {
   }
 
   /**
-   * 4-neighbour BFS over walkable tiles from the fixed entrance to (goalX,
-   * goalZ). Used by stall placement to guarantee a connected service path.
+   * Ramp-aware 4-neighbour BFS over walkable nodes from the fixed entrance to
+   * (goalX, goalZ). Edges require |Δelevation| <= PATH_RAMP_STEP so elevated
+   * decks/ramps connect and >1-level gaps do not.
    */
   private isConnectedToEntrance(goalX: number, goalZ: number): boolean {
     if (!this.isWalkable(goalX, goalZ)) return false;
@@ -1311,6 +1547,9 @@ export class WorldMap implements SaveableWorldMap {
     const startZ = PARK_ENTRANCE.z;
     if (!this.isWalkable(startX, startZ)) return false;
     if (startX === goalX && startZ === goalZ) return true;
+
+    const startElevation = this.getPathElevation(startX, startZ);
+    if (startElevation === null) return false;
 
     const visited = new Uint8Array(TILE_COUNT);
     const queue = new Int32Array(TILE_COUNT);
@@ -1324,39 +1563,26 @@ export class WorldMap implements SaveableWorldMap {
       const index = queue[head++];
       const x = index % GRID_SIZE;
       const z = (index - x) / GRID_SIZE;
+      const elevation = this.getPathElevation(x, z);
+      if (elevation === null) continue;
 
-      // Neighbour order N, E, S, W (matches BuildRotation order).
-      if (z > 0) {
-        const next = index - GRID_SIZE;
-        if (visited[next] === 0 && this.isWalkable(x, z - 1)) {
-          if (x === goalX && z - 1 === goalZ) return true;
-          visited[next] = 1;
-          queue[tail++] = next;
-        }
-      }
-      if (x < GRID_SIZE - 1) {
-        const next = index + 1;
-        if (visited[next] === 0 && this.isWalkable(x + 1, z)) {
-          if (x + 1 === goalX && z === goalZ) return true;
-          visited[next] = 1;
-          queue[tail++] = next;
-        }
-      }
-      if (z < GRID_SIZE - 1) {
-        const next = index + GRID_SIZE;
-        if (visited[next] === 0 && this.isWalkable(x, z + 1)) {
-          if (x === goalX && z + 1 === goalZ) return true;
-          visited[next] = 1;
-          queue[tail++] = next;
-        }
-      }
-      if (x > 0) {
-        const next = index - 1;
-        if (visited[next] === 0 && this.isWalkable(x - 1, z)) {
-          if (x - 1 === goalX && z === goalZ) return true;
-          visited[next] = 1;
-          queue[tail++] = next;
-        }
+      const neighbors: Array<readonly [number, number]> = [
+        [x, z - 1],
+        [x + 1, z],
+        [x, z + 1],
+        [x - 1, z],
+      ];
+      for (const [nx, nz] of neighbors) {
+        if (nx < 0 || nx >= GRID_SIZE || nz < 0 || nz >= GRID_SIZE) continue;
+        const next = nz * GRID_SIZE + nx;
+        if (visited[next] === 1) continue;
+        if (!this.isWalkable(nx, nz)) continue;
+        const nextElevation = this.getPathElevation(nx, nz);
+        if (nextElevation === null) continue;
+        if (Math.abs(nextElevation - elevation) > PATH_RAMP_STEP) continue;
+        if (nx === goalX && nz === goalZ) return true;
+        visited[next] = 1;
+        queue[tail++] = next;
       }
     }
     return false;

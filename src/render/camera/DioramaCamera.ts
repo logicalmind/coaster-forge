@@ -6,7 +6,10 @@
  *  - damped screen-relative pan  (`pan(horizontal, vertical)` in world units,
  *    positive = right / down on screen),
  *  - damped quarter-turn rotation (`rotate(-1 | 1)`, 90° steps),
- *  - damped scroll-wheel zoom     (`zoom(wheelDelta)`),
+ *  - damped scroll-wheel zoom     (`zoom(delta, deltaMode?, pinch?)` —
+ *    T10.2 normalizes wheel pixel/line/page `deltaMode` values and trackpad
+ *    ctrl+wheel pinch gestures into one damped dolly; the single-argument
+ *    `zoom(delta)` call keeps its exact M1–M9 pixel-delta behaviour),
  *  - M8 inspect focus             (`focusRide(target)`, smooth damped focus).
  *
  * Milestone 8 Ride POV (locked `RidePovView` contract, src/core/types.ts T8.0):
@@ -64,6 +67,21 @@ const POV_SHAKE_MAX = 0.022;
 
 /** `focusRide` distance multiplier (gentle push-in on inspect focus). */
 const FOCUS_ZOOM_FACTOR = 0.85;
+
+// --- M10 T10.2 zoom normalization (renderer-local, no contract change) ------
+
+/** Exponential dolly factor per pixel-equivalent of wheel delta (M1–M9 default). */
+const WHEEL_ZOOM_FACTOR = 0.0012;
+/** Exponential dolly factor per ctrl-wheel pixel for trackpad PINCH gestures
+ * (browsers encode pinch scale as `2^(-deltaY * 0.01)`; this matches that feel). */
+const PINCH_ZOOM_FACTOR = 0.01;
+/** Pixel value of one `WheelEvent.deltaMode === 1` (LINE) unit. */
+const WHEEL_LINE_PX = 40;
+/** Pixel value of one `WheelEvent.deltaMode === 2` (PAGE) unit. */
+const WHEEL_PAGE_PX = 800;
+/** Hard ceiling on one event's pixel-equivalent (tame huge discrete jumps; the
+ * final distance clamp already bounded the outcome, this only smooths it). */
+const WHEEL_MAX_STEP_PX = 1200;
 
 export interface DioramaCameraOptions {
   /** Initial aspect ratio (width / height). Defaults to 1 until `resize()`. */
@@ -191,11 +209,29 @@ export class DioramaCamera implements RidePovView {
     this.desiredYaw -= direction * QUARTER_TURN;
   }
 
-  /** Scroll-wheel zoom: positive delta (scroll down) dollies out. */
-  zoom(delta: number): void {
-    if (delta === 0 || this.povActiveFlag) return;
+  /**
+   * Damped wheel/pinch zoom: positive delta (scroll down / pinch out) dollies
+   * OUT. T10.2 normalization (Lane 3 forwards the raw `WheelEvent` values):
+   *  - `deltaMode` is the DOM `WheelEvent.deltaMode` (0 pixels, 1 lines,
+   *    2 pages; anything else is treated as pixels). Line/page deltas are
+   *    scaled to pixel-equivalents so a Firefox line-wheel and a Chrome
+   *    pixel-wheel travel the same visual distance per notch.
+   *  - `pinch: true` marks a trackpad ctrl+wheel pinch gesture (Lane 3 passes
+   *    `event.ctrlKey`), which uses a stronger factor to match the browser's
+   *    own `2^(-deltaY * 0.01)` page-zoom semantics.
+   * Backward compatibility: `zoom(delta)` (no other arguments) behaves
+   * exactly like the M1–M9 pixel-delta path.
+   */
+  zoom(delta: number, deltaMode = 0, pinch = false): void {
+    if (!Number.isFinite(delta) || delta === 0 || this.povActiveFlag) return;
+    const mode = deltaMode === 1 || deltaMode === 2 ? deltaMode : 0;
+    const pixels = THREE.MathUtils.clamp(
+      delta * (mode === 1 ? WHEEL_LINE_PX : mode === 2 ? WHEEL_PAGE_PX : 1),
+      -WHEEL_MAX_STEP_PX,
+      WHEEL_MAX_STEP_PX,
+    );
     this.desiredDistance = THREE.MathUtils.clamp(
-      this.desiredDistance * Math.exp(delta * 0.0012),
+      this.desiredDistance * Math.exp(pixels * (pinch ? PINCH_ZOOM_FACTOR : WHEEL_ZOOM_FACTOR)),
       this.minDistance,
       this.maxDistance,
     );

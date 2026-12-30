@@ -67,6 +67,7 @@ import {
   type GridPos,
   type RideInspectorView,
   type RidePhase,
+  type TrackTelemetrySample,
 } from '../core/types';
 import { FLAT_RIDE_LABELS } from './HudOverlay';
 
@@ -132,6 +133,19 @@ export interface RideInspectorSnapshot {
    * offers a camera mode the build cannot run.
    */
   readonly povSupported: boolean;
+  /**
+   * M10 T10.3: deterministic speed/elevation/vertical-G samples for the
+   * displayed coaster (from the locked `sampleTrackTelemetry` export).
+   * Rendered as a non-color-only 2D SVG graph with a text summary. Omitted /
+   * null / empty → the telemetry section hides.
+   */
+  readonly telemetry?: readonly TrackTelemetrySample[] | null;
+  /**
+   * M10 T10.3: live lead-car cumulative distance (world units along the
+   * circuit) for the train marker on the telemetry graph; null/omitted hides
+   * the marker (no train running).
+   */
+  readonly trainDistance?: number | null;
 }
 
 /** User-intent callbacks routed back to the app (main.ts owns operations). */
@@ -249,6 +263,29 @@ export class RideInspector {
   private readonly clearTrackButton: HTMLButtonElement;
   /** M8 T8.3: Ride POV camera toggle (hidden while the camera lacks the API). */
   private readonly povButton: HTMLButtonElement;
+
+  // --- M10 T10.3: speed & elevation telemetry graph -------------------------
+  /** Coaster-only section; hidden in flat mode and while telemetry is empty. */
+  private readonly telemetrySection: HTMLElement;
+  private readonly telemetryDesc: SVGDescElement;
+  private readonly telemetrySpeedLine: SVGPolylineElement;
+  private readonly telemetryElevLine: SVGPolylineElement;
+  private readonly telemetryMarker: SVGGElement;
+  private readonly telemetryMarkerLine: SVGLineElement;
+  private readonly telemetryMarkerDot: SVGCircleElement;
+  private readonly telemetrySpeedMaxLabel: SVGTextElement;
+  private readonly telemetryDistMaxLabel: SVGTextElement;
+  private readonly telemetrySummary: HTMLElement;
+  /** Cached plot scales for the current telemetry run (marker positioning). */
+  private telemetryScale: {
+    maxDist: number;
+    maxSpeed: number;
+    minEl: number;
+    maxEl: number;
+  } | null = null;
+  private lastTelemetry: readonly TrackTelemetrySample[] | null = null;
+  private lastTelemetryVisible: boolean | null = null;
+  private lastTrainKey: string | null = null;
 
   // --- M5 flat-ride elements (T5.3; hidden unless a flat ride is selected) ---
   /** Coaster-only sections, hidden together while flat-ride mode is active. */
@@ -389,6 +426,23 @@ export class RideInspector {
     this.revenueValue = this.addRow(stats.dl, 'Ticket revenue');
     this.stalledRunsValue = this.addRow(stats.dl, 'Stalled runs');
     this.lastCycleValue = this.addRow(stats.dl, 'Last cycle');
+
+    // --- M10 T10.3: speed & elevation telemetry graph -------------------------
+    // Deterministic full-run samples (locked `sampleTrackTelemetry`) plotted as
+    // a 2D SVG line graph: solid line = speed (km/h), DASHED line = elevation
+    // (m) — line style + labels, never color alone — plus a text summary that
+    // serves as the semantic alternative, and a live train-position marker.
+    const telemetry = this.buildTelemetrySection();
+    this.telemetrySection = telemetry.section;
+    this.telemetryDesc = telemetry.desc;
+    this.telemetrySpeedLine = telemetry.speedLine;
+    this.telemetryElevLine = telemetry.elevLine;
+    this.telemetryMarker = telemetry.marker;
+    this.telemetryMarkerLine = telemetry.markerLine;
+    this.telemetryMarkerDot = telemetry.markerDot;
+    this.telemetrySpeedMaxLabel = telemetry.speedMaxLabel;
+    this.telemetryDistMaxLabel = telemetry.distMaxLabel;
+    this.telemetrySummary = telemetry.summary;
 
     // --- Booths + controls ------------------------------------------------------
     const boothSection = this.buildSection('Entrance & exit');
@@ -570,6 +624,7 @@ export class RideInspector {
       ops.section,
       ratings.section,
       stats.section,
+      this.telemetrySection,
       boothSection.section,
     );
     this.card.append(
@@ -580,6 +635,7 @@ export class RideInspector {
       ops.section,
       ratings.section,
       stats.section,
+      this.telemetrySection,
       boothSection.section,
     );
     this.mount.root.replaceChildren(this.pill, this.card);
@@ -982,6 +1038,247 @@ export class RideInspector {
       // while the user is NOT typing in it (never overwrite in-progress input).
       this.syncPriceInput();
     }
+
+    // --- M10 T10.3: telemetry graph ------------------------------------------
+    // Change-cached on the (immutable) samples array identity + train
+    // distance; the section hides in flat mode or without samples.
+    const telemetry = state.telemetry ?? null;
+    const hasTelemetry = telemetry !== null && telemetry.length > 1;
+    const telemetryVisible = hasTelemetry && !flatMode;
+    if (telemetryVisible !== this.lastTelemetryVisible) {
+      this.lastTelemetryVisible = telemetryVisible;
+      this.telemetrySection.hidden = !telemetryVisible;
+    }
+    if (hasTelemetry && telemetry !== null && telemetry !== this.lastTelemetry) {
+      this.renderTelemetry(telemetry);
+    }
+    const trainKey =
+      state.trainDistance == null || flatMode
+        ? 'none'
+        : state.trainDistance.toFixed(2);
+    if (trainKey !== this.lastTrainKey) {
+      this.lastTrainKey = trainKey;
+      this.updateTelemetryMarker(trainKey === 'none' ? null : Number(trainKey));
+    }
+  }
+
+  // --- M10 T10.3: telemetry graph construction & rendering -------------------
+
+  /** Plot box geometry (SVG user units). */
+  private static readonly TEL_X0 = 30;
+  private static readonly TEL_X1 = 272;
+  private static readonly TEL_Y0 = 10;
+  private static readonly TEL_Y1 = 92;
+
+  /** Build the telemetry section skeleton (SVG + legend + text summary). */
+  private buildTelemetrySection(): {
+    section: HTMLElement;
+    svg: SVGSVGElement;
+    desc: SVGDescElement;
+    speedLine: SVGPolylineElement;
+    elevLine: SVGPolylineElement;
+    marker: SVGGElement;
+    markerLine: SVGLineElement;
+    markerDot: SVGCircleElement;
+    speedMaxLabel: SVGTextElement;
+    distMaxLabel: SVGTextElement;
+    summary: HTMLElement;
+  } {
+    const NS = 'http://www.w3.org/2000/svg';
+    const section = document.createElement('div');
+    section.className = 'ride-section';
+    section.hidden = true;
+    const heading = document.createElement('h3');
+    heading.textContent = 'Speed & elevation telemetry';
+    section.append(heading);
+
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 280 122');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-labelledby', 'ride-telemetry-title ride-telemetry-desc');
+    svg.classList.add('ride-telemetry-svg');
+    const title = document.createElementNS(NS, 'title');
+    title.id = 'ride-telemetry-title';
+    title.textContent = 'Train speed and track elevation versus distance';
+    const desc = document.createElementNS(NS, 'desc');
+    desc.id = 'ride-telemetry-desc';
+    desc.textContent = 'Telemetry graph — no samples yet.';
+
+    // Horizontal gridlines (25% steps) — structural reference, not data.
+    const grid = document.createElementNS(NS, 'g');
+    grid.setAttribute('class', 'tel-grid');
+    for (const f of [0, 0.25, 0.5, 0.75, 1]) {
+      const y = RideInspector.TEL_Y1 - f * (RideInspector.TEL_Y1 - RideInspector.TEL_Y0);
+      const line = document.createElementNS(NS, 'line');
+      line.setAttribute('x1', String(RideInspector.TEL_X0));
+      line.setAttribute('x2', String(RideInspector.TEL_X1));
+      line.setAttribute('y1', String(y));
+      line.setAttribute('y2', String(y));
+      grid.append(line);
+    }
+    svg.append(grid, title, desc);
+
+    // Speed = solid accent line; elevation = DASHED amber line (line style
+    // distinguishes them without relying on color).
+    const speedLine = document.createElementNS(NS, 'polyline');
+    speedLine.setAttribute('class', 'tel-speed');
+    speedLine.setAttribute('fill', 'none');
+    const elevLine = document.createElementNS(NS, 'polyline');
+    elevLine.setAttribute('class', 'tel-elev');
+    elevLine.setAttribute('fill', 'none');
+    elevLine.setAttribute('stroke-dasharray', '6 4');
+    svg.append(speedLine, elevLine);
+
+    // Live train-position marker (vertical rail + dot at the top rail).
+    const marker = document.createElementNS(NS, 'g');
+    marker.setAttribute('class', 'tel-train');
+    marker.setAttribute('aria-hidden', 'true');
+    marker.style.display = 'none';
+    const markerLine = document.createElementNS(NS, 'line');
+    markerLine.setAttribute('y1', String(RideInspector.TEL_Y0));
+    markerLine.setAttribute('y2', String(RideInspector.TEL_Y1));
+    const markerDot = document.createElementNS(NS, 'circle');
+    markerDot.setAttribute('r', '3.4');
+    markerDot.setAttribute('cy', String(RideInspector.TEL_Y0 + 2));
+    marker.append(markerLine, markerDot);
+    svg.append(marker);
+
+    // Axis labels (text alternatives to the plotted curves).
+    const speedMaxLabel = document.createElementNS(NS, 'text');
+    speedMaxLabel.setAttribute('x', '2');
+    speedMaxLabel.setAttribute('y', String(RideInspector.TEL_Y0 + 4));
+    speedMaxLabel.setAttribute('class', 'tel-axis');
+    speedMaxLabel.textContent = '';
+    const distMaxLabel = document.createElementNS(NS, 'text');
+    distMaxLabel.setAttribute('x', String(RideInspector.TEL_X1));
+    distMaxLabel.setAttribute('y', '118');
+    distMaxLabel.setAttribute('text-anchor', 'end');
+    distMaxLabel.setAttribute('class', 'tel-axis');
+    distMaxLabel.textContent = '';
+    const distMinLabel = document.createElementNS(NS, 'text');
+    distMinLabel.setAttribute('x', String(RideInspector.TEL_X0));
+    distMinLabel.setAttribute('y', '118');
+    distMinLabel.setAttribute('class', 'tel-axis');
+    distMinLabel.textContent = '0 m';
+    const zeroLabel = document.createElementNS(NS, 'text');
+    zeroLabel.setAttribute('x', '2');
+    zeroLabel.setAttribute('y', String(RideInspector.TEL_Y1 + 4));
+    zeroLabel.setAttribute('class', 'tel-axis');
+    zeroLabel.textContent = '0';
+    svg.append(speedMaxLabel, distMaxLabel, distMinLabel, zeroLabel);
+
+    // Legend: line-style swatches + explicit labels (non-color-only).
+    const legend = document.createElement('p');
+    legend.className = 'ride-telemetry-legend';
+    const speedKey = document.createElement('span');
+    speedKey.className = 'tel-key tel-key--speed';
+    const speedKeyText = document.createElement('span');
+    speedKeyText.textContent = 'Speed (km/h) — solid line';
+    speedKey.append(speedKeyText);
+    const elevKey = document.createElement('span');
+    elevKey.className = 'tel-key tel-key--elev';
+    const elevKeyText = document.createElement('span');
+    elevKeyText.textContent = 'Elevation (m) — dashed line';
+    elevKey.append(elevKeyText);
+    legend.append(speedKey, elevKey);
+
+    // Text summary — the semantic alternative to reading the graph.
+    const summary = document.createElement('p');
+    summary.className = 'ride-telemetry-summary';
+    summary.textContent = 'No telemetry yet.';
+
+    section.append(svg, legend, summary);
+    return {
+      section,
+      svg,
+      desc,
+      speedLine,
+      elevLine,
+      marker,
+      markerLine,
+      markerDot,
+      speedMaxLabel,
+      distMaxLabel,
+      summary,
+    };
+  }
+
+  /** Replot both curves + labels for a fresh immutable samples array. */
+  private renderTelemetry(samples: readonly TrackTelemetrySample[]): void {
+    let maxDist = 0;
+    let maxSpeed = 0;
+    let minEl = Number.POSITIVE_INFINITY;
+    let maxEl = Number.NEGATIVE_INFINITY;
+    let maxG = Number.NEGATIVE_INFINITY;
+    let minG = Number.POSITIVE_INFINITY;
+    const speedPoints: string[] = [];
+    const elevPoints: string[] = [];
+    for (const s of samples) {
+      if (s.distance > maxDist) maxDist = s.distance;
+      if (s.speedKmh > maxSpeed) maxSpeed = s.speedKmh;
+      if (s.elevation < minEl) minEl = s.elevation;
+      if (s.elevation > maxEl) maxEl = s.elevation;
+      if (s.verticalG > maxG) maxG = s.verticalG;
+      if (s.verticalG < minG) minG = s.verticalG;
+    }
+    if (!Number.isFinite(minEl)) minEl = 0;
+    if (!Number.isFinite(maxEl)) maxEl = 0;
+    if (!Number.isFinite(maxG)) maxG = 0;
+    if (!Number.isFinite(minG)) minG = 0;
+    const elSpan = Math.max(0.001, maxEl - minEl);
+    const speedSpan = Math.max(0.001, maxSpeed);
+    const distSpan = Math.max(0.001, maxDist);
+    this.telemetryScale = { maxDist, maxSpeed, minEl, maxEl };
+
+    const x = (d: number): number =>
+      RideInspector.TEL_X0 + (Math.min(distSpan, Math.max(0, d)) / distSpan) *
+      (RideInspector.TEL_X1 - RideInspector.TEL_X0);
+    const ySpeed = (v: number): number =>
+      RideInspector.TEL_Y1 -
+      (Math.min(speedSpan, Math.max(0, v)) / speedSpan) *
+      (RideInspector.TEL_Y1 - RideInspector.TEL_Y0);
+    const yElev = (v: number): number =>
+      RideInspector.TEL_Y1 -
+      ((Math.min(maxEl, Math.max(minEl, v)) - minEl) / elSpan) *
+      (RideInspector.TEL_Y1 - RideInspector.TEL_Y0);
+
+    for (const s of samples) {
+      speedPoints.push(`${x(s.distance).toFixed(1)},${ySpeed(s.speedKmh).toFixed(1)}`);
+      elevPoints.push(`${x(s.distance).toFixed(1)},${yElev(s.elevation).toFixed(1)}`);
+    }
+    this.telemetrySpeedLine.setAttribute('points', speedPoints.join(' '));
+    this.telemetryElevLine.setAttribute('points', elevPoints.join(' '));
+    this.telemetrySpeedMaxLabel.textContent = `${maxSpeed.toFixed(0)} km/h`;
+    this.telemetryDistMaxLabel.textContent = `${maxDist.toFixed(0)} m`;
+
+    const summaryText =
+      `Run ${maxDist.toFixed(0)} m · top speed ${maxSpeed.toFixed(1)} km/h · ` +
+      `elevation ${minEl.toFixed(1)}–${maxEl.toFixed(1)} m · ` +
+      `vertical G ${maxG.toFixed(1)} peak / ${minG.toFixed(1)} min`;
+    this.telemetrySummary.textContent = summaryText;
+    this.telemetryDesc.textContent =
+      `Telemetry over a ${maxDist.toFixed(0)} metre run. ${summaryText}. ` +
+      'Solid line is speed, dashed line is elevation; the vertical marker shows the live train position.';
+
+    // Force the marker to reposition against the new scale.
+    this.lastTrainKey = null;
+  }
+
+  /** Move (or hide) the live train marker against the cached plot scale. */
+  private updateTelemetryMarker(distance: number | null): void {
+    const scale = this.telemetryScale;
+    if (distance === null || scale === null || scale.maxDist <= 0) {
+      this.telemetryMarker.style.display = 'none';
+      return;
+    }
+    const clamped = Math.min(scale.maxDist, Math.max(0, distance));
+    const px =
+      RideInspector.TEL_X0 +
+      (clamped / scale.maxDist) * (RideInspector.TEL_X1 - RideInspector.TEL_X0);
+    this.telemetryMarkerLine.setAttribute('x1', px.toFixed(1));
+    this.telemetryMarkerLine.setAttribute('x2', px.toFixed(1));
+    this.telemetryMarkerDot.setAttribute('cx', px.toFixed(1));
+    this.telemetryMarker.style.display = '';
   }
 
   // --- T5.3 ticket-price form helpers ------------------------------------------

@@ -1,6 +1,6 @@
 /**
  * CoasterForge — Shared Contract (Milestone 1, T1.0; extended Milestone 2, T2.0;
- * extended Milestone 3, T3.0; extended Milestone 4, T4.0)
+ * extended Milestone 3, T3.0; extended Milestone 4, T4.0; Milestone 10, T10.0)
  * =============================================================================
  * Single source of truth for the data shapes and method signatures shared by
  * the three worker lanes (AGENTS.md §2). Pure TypeScript: this module MUST NOT
@@ -8,6 +8,20 @@
  *
  * This file declares TYPES, INTERFACES and a handful of literal contract
  * constants only — no classes, functions or runtime behaviour.
+ *
+ * Milestone 10 additions (the final section, T10.0) are strictly additive and
+ * backward-compatible with M1–M9: elevated path nodes/keys (`PathNode`,
+ * `PathNodeKey`, integer elevation levels 0..8, ramp adjacency ±1, water /
+ * terrain clearance, costs and optional save persistence), multi-tile terrain
+ * brush sizes (`TerrainBrushSize` 1|2|3), deterministic coaster telemetry
+ * (`TrackTelemetrySample` + `sampleTrackTelemetry`), per-guest inspection
+ * snapshots (`GuestSnapshot` with actual-transaction cash and thought history),
+ * the read-only renderer `TerrainToolView`, and the additive manager/map
+ * interfaces (`ElevatedPathMap`, `InspectableGuestManager`, `PathfinderContract`).
+ * No M1–M9 closed union is widened and `SAVE_GAME_VERSION` stays 1; the only
+ * existing persisted shape change is an OPTIONAL `elevatedPaths` key on
+ * `WorldMapSnapshot` (omitted when no elevated path exists so legacy saves and
+ * tests keep their exact shape).
  *
  * Milestone 4 additions (the final section, T4.0) are strictly additive and
  * backward-compatible with M1–M3: the existing M3 `WorldMap`, `GuestManager`
@@ -5774,6 +5788,18 @@ export interface WorldMapSnapshot {
   readonly nextStallId: number;
   readonly nextRideEntranceExitId: number;
   readonly nextSceneryId: number;
+  /**
+   * Milestone 10 optional additive key (T10.0): explicit elevations for path
+   * tiles whose deck is elevated above the tile's derived ground path
+   * elevation. OPTIONAL during the lock and omitted whenever the map has no
+   * elevated path node, so legacy M1–M9 saves/snapshots keep their exact
+   * 8-key shape. When present (9-key exact shape) entries are unique,
+   * in-bounds, non-entrance tiles that also appear in `paths`, sorted in
+   * row-major tile order, with integer `elevation` levels in [0,
+   * MAX_PATH_ELEVATION] satisfying the M10 terrain/water clearance rules. See
+   * the Milestone 10 section at the end of this file for the full contract.
+   */
+  readonly elevatedPaths?: readonly SerializedPathNode[];
 }
 
 /** Serializable coaster chain + closed-circuit identity. */
@@ -7512,3 +7538,601 @@ export interface BlueprintGhostView extends CoasterView {
 //  tile through the existing build-count delta. Absent optional managers skip
 //  their steps exactly, so all M1–M8 simulation outcomes/tests are unchanged.
 
+
+// =============================================================================
+// Milestone 10 — Elevated paths, multi-tile terrain brush, telemetry & guest
+// inspection (T10.0 contract)
+// =============================================================================
+//
+// This section is strictly additive and backward-compatible with M1–M9. It
+// locks ONLY the shared contract: concrete behaviour lands in T10.1
+// (`src/core/grid/WorldMap.ts`, `src/core/guests/Pathfinder.ts`,
+// `src/core/coaster/CoasterPhysics.ts`, additive `GuestManager` /
+// `CoasterOperations` / `FlatRideManager` / `SaveValidation` wiring and
+// `tests/elevatedPathsAndTools.test.ts`), T10.2
+// (`src/render/meshes/ParkPropsMesh.ts`, `src/render/camera/DioramaCamera.ts`,
+// additive `SceneManager` pass-through) and T10.3
+// (`src/ui/GuestInspector.ts`, `src/ui/RideInspector.ts`,
+// `src/ui/TutorialGuide.ts`, `src/ui/HudOverlay.ts`, `src/main.ts`).
+//
+// No M1–M9 closed union is widened. All existing constructors and method
+// signatures keep working unchanged:
+//   • `new WorldMap()` keeps its zero-argument constructor and, from T10.1 on,
+//     implements `ElevatedPathMap` (which extends `SaveableWorldMap`, so every
+//     existing `WorldMap` consumer keeps compiling).
+//   • `new GuestManager(map, economy, options?)` keeps its signature and, from
+//     T10.1 on, implements `InspectableGuestManager` (which extends
+//     `MarketingGuestManager`, so every existing `GuestManager` consumer keeps
+//     compiling).
+//   • `Pathfinder` keeps `new Pathfinder(map)` and its existing methods, adds
+//     the node-level methods locked by `PathfinderContract`, and every module
+//     function keeps its current signature (plus two new node-level exports).
+//   • `sampleTrackTelemetry(coaster)` is a new pure module export of
+//     `src/core/coaster/CoasterPhysics.ts`.
+//   • `SceneManager` gains one OPTIONAL 9th constructor argument
+//     `terrainTools?: TerrainToolView` (after `theme?: ThemePaletteView`); all
+//     existing 1–8 argument constructions keep compiling and behave as before.
+//
+// -----------------------------------------------------------------------------
+// M10 UNITS, ELEVATION & COORDINATE RULES (locked)
+// -----------------------------------------------------------------------------
+// 1. PATH-NODE ELEVATION IS AN ELEVATION LEVEL, NEVER WORLD Y.
+//    `PathNode.elevation` is an INTEGER ELEVATION LEVEL in
+//    [MIN_PATH_ELEVATION = 0, MAX_PATH_ELEVATION = 8]. Its world height is
+//    `elevation * ELEVATION_UNIT` (0.5 world units per level), the same
+//    elevation-level coordinate system as terrain corners (0..12) where water
+//    sits at WATER_LEVEL = 2 (world y = 1.0). A value such as 4.0 is level 4
+//    (world y = 2.0), NOT world Y 4.0.
+//    Path-node world position at a tile centre:
+//      `{ x: tileX + 0.5, y: elevation * ELEVATION_UNIT, z: tileZ + 0.5 }`.
+//    Renderer/UI convert with `map.tileToWorld(x, z, node.elevation)` or the
+//    same formula; core never stores world Y in a `PathNode`.
+//
+// 2. CANONICAL PATH-NODE KEY (`PathNodeKey`):
+//      PathNodeKey = `${x},${y},${z}`  where `y` is the integer `elevation`
+//      LEVEL (not world Y), e.g. `"16,3,2"` = tile (16,2) at elevation 3.
+//    Keys are emitted by the map; consumers treat them as opaque identifiers.
+//    There is AT MOST ONE walkable path node per tile: a tile is walkable iff
+//    its occupancy is `'path'` (placed node, explicit or legacy) or
+//    `'entrance'` (fixed entrance node at its ground elevation).
+//
+// 3. LEGACY GROUND PATHS AND GROUND ELEVATION:
+//    `getGroundPathElevation(x, z)` is the deterministic ground deck level for
+//    an in-bounds tile:
+//      `clamp(roundHalfUp(mean(tile.corners)), 0, MAX_PATH_ELEVATION)`.
+//    (`roundHalfUp` = `Math.floor(mean + 0.5)`; mean is the four corner levels.)
+//    Out-of-bounds / non-integer tiles return `null`.
+//    Legacy `placePath(x, z)` creates a path node at this ground elevation on
+//    a dry empty tile (exact M2 semantics); `getPathElevation(x, z)` then
+//    returns that level. Legacy `isWalkable(x, z)` still means "tile occupancy
+//    is `'path'` or `'entrance'`" regardless of elevation. Every existing
+//    legacy ground path remains a first-class node: adjacency between two
+//    legacy ground tiles differs by at most one level because adjacent terrain
+//    corner means differ by at most 0.5 level, so legacy pathfinding, stall /
+//    booth / bench connectivity and old saves behave identically.
+//
+// 4. ELEVATED PATH PLACEMENT, COLLISION & WATER CLEARANCE:
+//    A path node may be placed at an explicit level `elevation` in 0..8 on any
+//    in-bounds tile with `occupancy === 'empty'` (no existing path, entrance,
+//    stall, track, ride booth, flat-ride reservation or scenery; map tiles are
+//    exclusive, so a bridge may not stack on, cross through or overwrite any
+//    occupied tile). Let `g = getGroundPathElevation(x, z)` and
+//    `maxCorner = max(tile.corners)`:
+//      • `elevation < g`  → REFUSED (no tunnels / dug paths).
+//      • `elevation === g` → legacy ground path: requires a dry tile
+//        (`surface !== 'water'`).
+//      • `elevation > g`  → elevated deck / ramp / bridge node:
+//          - terrain/bridge clearance: the deck must clear the HIGHEST terrain
+//            corner under the tile by `PATH_TERRAIN_CLEARANCE_LEVELS` (= 1
+//            level = 0.5 world units):
+//              `elevation >= maxCorner + PATH_TERRAIN_CLEARANCE_LEVELS`;
+//          - water clearance: on a water tile (`surface === 'water'`) the deck
+//            must also clear the water surface by
+//            `PATH_WATER_CLEARANCE_LEVELS` (= 1 level = 0.5 world units):
+//              `elevation >= WATER_LEVEL + PATH_WATER_CLEARANCE_LEVELS` (= 3);
+//            equivalently `elevation * ELEVATION_UNIT >= WATER_LEVEL_Y +
+//            PATH_WATER_CLEARANCE_Y`. A bridge at level 2 (the water surface)
+//            or level 1 is always refused.
+//    A refused placement returns false/null and mutates nothing (no revision
+//    bump, no surface/corner change). A successful placement sets the tile
+//    occupancy to `'path'`, leaves corners and `surface` untouched, records
+//    the node elevation and bumps `revision` by exactly 1. Because occupied
+//    tiles' corners are protected (existing M2 rule), terrain edits/brushes
+//    can never lower/raise terrain through an elevated bridge or invalidate a
+//    placed node. Elevated path tiles continue to occupy/block track, stalls,
+//    scenery, booths and flat-ride footprints exactly like ground path tiles.
+//
+// 5. COST RULES (placement methods NEVER move money):
+//      • Ground path (elevation === g): `PATH_BUILD_COST` ($15, unchanged M2).
+//      • Elevated path: `PATH_BUILD_COST + (elevation - g) *
+//        PATH_ELEVATION_COST_PER_LEVEL` whole dollars (0.5 world units of lift
+//        per level; $10 per level above the tile's ground deck; e.g. flat
+//        level-3 terrain with a level-4 deck costs $25).
+//    `getPathBuildCost(x, z, elevation)` returns exactly this whole-dollar
+//    formula for an in-bounds integer tile and integer level in 0..8 (0 for
+//    invalid arguments); the app loop checks `economy.canAfford(cost)`, calls
+//    `placePathAt(...)` and only after `true` calls
+//    `economy.spend(cost, 'build', label)`. `placePath(x, z)` keeps its legacy
+//    $15 cost rule via `getPathBuildCost(x, z, getGroundPathElevation(x,z))`.
+//      • Terrain brush: `TERRAIN_EDIT_COST` ($20) ONCE per successful
+//        `applyTerrainBrush(...)` operation regardless of brush size (1x1, 2x2
+//        or 3x3); refused/no-op calls cost nothing. The app loop checks
+//        affordability before and spends after the call returns true.
+//
+// 6. ADJACENCY / RAMP RULE & REAL TRAVERSAL OF ELEVATED ROUTES:
+//    The walkable graph has one vertex per walkable node (every `'path'` tile
+//    plus the fixed entrance node). Two nodes are connected by an undirected
+//    edge iff their tiles are orthogonally adjacent (`|dx| + |dz| === 1`; no
+//    diagonals) AND their elevation levels differ by at most
+//    `PATH_RAMP_STEP` (= 1):
+//      `|elevationA - elevationB| <= PATH_RAMP_STEP` (`Δ = 0` flat deck,
+//      `Δ = ±1` ramp connector). A gap of 2+ levels is NOT traversable.
+//    Edge traversal cost is 1 (uniform, unchanged M2), the A* heuristic is
+//    Manhattan distance, neighbour expansion order is N, E, S, W and ties
+//    break by lower f, then lower h, then lower row-major tile index — so
+//    legacy flat maps produce byte-identical routes to M2. Elevated routes
+//    are REALLY traversed: `findPath` / `findPathToAny` / `computeReachable`
+//    / `Pathfinder` / `findNodePath` / `findNodePathByKey` all follow this
+//    ramp-aware adjacency, and WorldMap's entrance-connectivity check used by
+//    stalls, benches (service tiles), ride booths and other reachability checks
+//    uses the same ramp-aware graph. There is no automatic crossing of a
+//    >1-level gap and no ignoring of elevation. Legacy `GridPos` routes remain
+//    tile-based (start first, goal last) while node routes expose the exact
+//    `PathNode` (elevation + key) of every step; old guest/staff/booth/stall
+//    APIs and behavior on legacy maps are unchanged.
+//
+// 7. SAVE PERSISTENCE & NO SILENT ERASURE:
+//    `WorldMapSnapshot` gains the OPTIONAL key `elevatedPaths` (declared on the
+//    M7 interface above). `exportWorldSnapshot()` includes `elevatedPaths` iff
+//    at least one path node is elevated above its tile's ground path elevation
+//    (`node.elevation > getGroundPathElevation(x,z)`), listing every such node
+//    as `{ x, z, elevation }` sorted in row-major tile order (z outer, x inner).
+//    When no elevated node exists the key is OMITTED, preserving the exact
+//    legacy 8-key snapshot shape (M7/M8/M9 tests and saves stay bit-identical).
+//    `importWorldSnapshot` / `validateWorldSnapshot` accept BOTH the legacy
+//    exact 8-key snapshot (all `paths` restored at their derived ground
+//    elevation — old saves always load) AND the exact 9-key snapshot with
+//    `elevatedPaths` (strict validation: bounded by `SAVE_GAME_MAX_PATHS`,
+//    unique integer in-bounds non-entrance tiles that are also present in
+//    `paths`, integer elevation in 0..MAX_PATH_ELEVATION strictly above the
+//    tile's ground elevation, terrain clearance and water clearance when the
+//    tile is water). A tile listed in `paths` that is water (`surface ===
+//    'water'`) MUST appear in `elevatedPaths` with valid water clearance;
+//    legacy saves containing a path on water remain invalid exactly as in M7.
+//    Elevated entries are always restored exactly (never dropped, flattened or
+//    ignored); any invalid `elevatedPaths` section rejects the whole snapshot
+//    with no mutation (`importWorldSnapshot` returns false, `revision` and all
+//    live state untouched). `applyScenarioTerrain` clears every placed path
+//    node (including elevated ones) before seeding fresh terrain; `revision`
+//    bump rules are unchanged (+1 on successful import/apply). `SAVE_GAME_VERSION`
+//    remains 1; `elevatedPaths` is an additive optional key.
+//
+// -----------------------------------------------------------------------------
+// PATH NODES, BRUSH CONSTANTS & MAP EXTENSION
+// -----------------------------------------------------------------------------
+
+/** Canonical elevated path-node key: `${x},${y},${z}` where y is the elevation LEVEL (0..8). */
+export type PathNodeKey = `${number},${number},${number}`;
+
+/** Lowest path-node elevation level (0; world y = 0.0). */
+export const MIN_PATH_ELEVATION = 0;
+
+/** Highest path-node elevation level (8; world y = 4.0). */
+export const MAX_PATH_ELEVATION = 8;
+
+/** Maximum elevation-level step between orthogonally adjacent path nodes (1 = ramp connector). */
+export const PATH_RAMP_STEP = 1;
+
+/** Minimum clearance in elevation levels above the highest terrain corner under an elevated path node. */
+export const PATH_TERRAIN_CLEARANCE_LEVELS = 1;
+
+/** Minimum clearance in elevation levels above the water surface for a path node on a water tile. */
+export const PATH_WATER_CLEARANCE_LEVELS = 1;
+
+/** Terrain clearance in world units (= PATH_TERRAIN_CLEARANCE_LEVELS * ELEVATION_UNIT = 0.5). */
+export const PATH_TERRAIN_CLEARANCE_Y = PATH_TERRAIN_CLEARANCE_LEVELS * ELEVATION_UNIT;
+
+/** Water clearance in world units (= PATH_WATER_CLEARANCE_LEVELS * ELEVATION_UNIT = 0.5). */
+export const PATH_WATER_CLEARANCE_Y = PATH_WATER_CLEARANCE_LEVELS * ELEVATION_UNIT;
+
+/** Extra whole dollars per elevation level above the tile's ground path elevation ($10/level). */
+export const PATH_ELEVATION_COST_PER_LEVEL = 10;
+
+/**
+ * One walkable park path node (owned by `WorldMap`, exposed read-only).
+ * `elevation` is an integer elevation LEVEL in [0, MAX_PATH_ELEVATION]; world
+ * Y at the tile centre is `elevation * ELEVATION_UNIT` (0.5/level), NEVER
+ * world Y stored directly. `key` is `${x},${elevation},${z}`. Consumers MUST
+ * treat nodes as immutable read-only records.
+ */
+export interface PathNode {
+  /** Integer tile column, 0..GRID_SIZE-1 (+X). */
+  readonly x: number;
+  /** Integer tile row, 0..GRID_SIZE-1 (+Z). */
+  readonly z: number;
+  /** Integer elevation LEVEL in [0, MAX_PATH_ELEVATION]; world y = elevation * ELEVATION_UNIT. */
+  readonly elevation: number;
+  /** Canonical key `${x},${elevation},${z}`. */
+  readonly key: PathNodeKey;
+}
+
+/** One serialized elevated path node in the optional `WorldMapSnapshot.elevatedPaths` section. */
+export interface SerializedPathNode {
+  readonly x: number;
+  readonly z: number;
+  /** Integer elevation LEVEL in [0, MAX_PATH_ELEVATION]; world y = elevation * ELEVATION_UNIT. */
+  readonly elevation: number;
+}
+
+/** Terrain brush footprint edge length in tiles (`1x1`, `2x2` or `3x3`). */
+export type TerrainBrushSize = 1 | 2 | 3;
+
+/** Canonical terrain brush order for HUD buttons/tests. */
+export const TERRAIN_BRUSH_SIZES: readonly TerrainBrushSize[] = [1, 2, 3];
+
+/** Default terrain brush size (`1x1`, preserves legacy single-tile edits). */
+export const TERRAIN_BRUSH_DEFAULT_SIZE: TerrainBrushSize = 1;
+
+/**
+ * Additive M10 map contract implemented by the concrete `WorldMap` class from
+ * T10.1 (`export class WorldMap implements ElevatedPathMap`). Construction
+ * stays `new WorldMap()` with no arguments. All new reads are pure; all new
+ * mutators require no money movement (the app loop charges the documented
+ * cost after success) and bump the inherited `revision` by exactly 1 on
+ * success, never on refusal/no-op.
+ *
+ * - `getPathNodes()` returns ALL walkable nodes — every `'path'` tile plus the
+ *   fixed park entrance node — in row-major tile order (z outer, x inner),
+ *   one node per tile, with immutable records. `getPathNodesAt(x, z)` returns
+ *   the 0-or-1 node on that tile; `getPathNodeAt(x, z, elevation)` returns the
+ *   node only when the tile is walkable at that exact elevation;
+ *   `getPathNodeByKey(key)` resolves a canonical key; `getPathElevation(x, z)`
+ *   returns the walkable node's elevation level or `null` for non-walkable /
+ *   invalid tiles; `getGroundPathElevation(x, z)` returns the derived ground
+ *   level as locked above (null out of bounds/invalid).
+ * - `canPlacePathAt(x, z, elevation)` implements the exact placement/collision
+ *   /clearance rules in section 4 above; `placePathAt(x, z, elevation)`
+ *   returns true iff it changed an empty tile into `'path'` (sets occupancy
+ *   `'path'`, stores the node elevation, leaves corners/surface untouched,
+ *   `revision += 1`); otherwise false with zero mutation. The legacy
+ *   `canPlacePath(x,z)` / `placePath(x,z)` keep their exact M2 dry-ground
+ *   semantics (equivalent to the ground elevation for that tile).
+ * - `getPathBuildCost(x, z, elevation)` returns the exact whole-dollar cost
+ *   formula from section 5 (0 for invalid arguments).
+ * - `isWalkable(x,z)` keeps its exact M2 meaning (tile occupancy `'path'` or
+ *   `'entrance'`), while connectivity queries (`stall`/bench/booth placement
+ *   reachability and `Pathfinder`) use the ramp-aware graph from section 6.
+ * - Terrain brush: `getTerrainBrushTiles(x, z, size)` returns the footprint
+ *   of the `size × size` square anchored at `(x, z)` as its minimum (NW) tile
+ *   — offsets `dx, dz ∈ [0, size - 1]` — clipped to in-bounds tiles, in
+ *   row-major order (dz outer, dx inner). Invalid `size` or an out-of-bounds
+ *   anchor returns `[]`. `applyTerrainBrush(x, z, size, mode)` for
+ *   `mode === 'raise' | 'lower'` seeds the ONE-LEVEL delta on the UNION of
+ *   unique lattice corners of all footprint tiles and applies the exact M1
+ *   `applyCornerDelta` rules atomically: all-or-nothing seed validation in
+ *   [0, 12], maximal ±1 slope propagation (MAX_SLOPE_DELTA), occupied-corner
+ *   protection (any changed corner belonging to any occupied tile — paths,
+ *   elevated bridges, stalls, track, booths, scenery, flat rides — refuses the
+ *   whole edit), surface reclassification, `revision += 1` once, and returns
+ *   true iff at least one corner changed. `size === 1` is identical to
+ *   `applyTool(x, z, mode)` / `raiseTile` / `lowerTile`. `inspect`/invalid
+ *   mode/size returns false with zero mutation. Cost is `TERRAIN_EDIT_COST`
+ *   once per successful call (any size).
+ */
+export interface ElevatedPathMap extends SaveableWorldMap {
+  /** All walkable nodes (placed `'path'` tiles + fixed entrance node), row-major, read-only. */
+  getPathNodes(): readonly PathNode[];
+  /** Walkable node(s) on tile (x, z): length 0 or 1, read-only. */
+  getPathNodesAt(x: number, z: number): readonly PathNode[];
+  /** Walkable node on tile (x, z) at exact elevation level, or null. */
+  getPathNodeAt(x: number, z: number, elevation: number): PathNode | null;
+  /** Walkable node matching a canonical PathNodeKey, or null. */
+  getPathNodeByKey(key: PathNodeKey): PathNode | null;
+  /** Elevation LEVEL of the walkable node on tile (x, z), or null when not walkable/invalid. */
+  getPathElevation(x: number, z: number): number | null;
+  /** Derived ground path elevation LEVEL for an in-bounds integer tile, or null. */
+  getGroundPathElevation(x: number, z: number): number | null;
+
+  /** True iff a path node may be placed at (x, z, elevation) under the M10 rules. */
+  canPlacePathAt(x: number, z: number, elevation: number): boolean;
+  /** Places a path node at explicit elevation level; true iff tile became `'path'`. */
+  placePathAt(x: number, z: number, elevation: number): boolean;
+  /** Whole-dollar build cost for a path node at (x, z, elevation); 0 for invalid args. */
+  getPathBuildCost(x: number, z: number, elevation: number): number;
+
+  /** In-bounds brush footprint tiles anchored at (x, z) as minimum corner (row-major). */
+  getTerrainBrushTiles(x: number, z: number, size: TerrainBrushSize): readonly GridPos[];
+  /** Atomically raises/lowers the brush footprint; true iff terrain changed. */
+  applyTerrainBrush(x: number, z: number, size: TerrainBrushSize, mode: ToolMode): boolean;
+}
+
+// -----------------------------------------------------------------------------
+// ELEVATED PATHFINDING CONTRACT (T10.1 Pathfinder.ts)
+// -----------------------------------------------------------------------------
+//
+// Exact module exports of `src/core/guests/Pathfinder.ts` from T10.1 onward:
+//   export function findPath(map: ParkMap, start: GridPos, goal: GridPos): GridPos[] | null;
+//   export function findNodePath(map: ElevatedPathMap, start: GridPos, goal: GridPos): PathNode[] | null;
+//   export function findNodePathByKey(map: ElevatedPathMap, startKey: PathNodeKey, goalKey: PathNodeKey): PathNode[] | null;
+//   export function findPathToAny(map: ParkMap, start: GridPos, goals: readonly GridPos[]): GridPos[] | null;
+//   export function computeReachable(map: ParkMap, origin: GridPos): Set<number>;
+//   export class Pathfinder implements PathfinderContract { constructor(map: ParkMap); }
+//
+// Semantics:
+//   • `findPath` keeps its existing signature and deterministic A* order but
+//     applies the M10 ramp-aware adjacency when the map exposes
+//     `getPathElevation` (all `ElevatedPathMap` maps); on a plain M2 `ParkMap`
+//     it behaves exactly as before. Returns tile coordinates including both
+//     endpoints, or null when either endpoint is not walkable or unreachable.
+//   • `findNodePath` returns the same route as `PathNode` records (including
+//     exact `elevation` and `key` for start and goal), or null.
+//   • `findNodePathByKey` resolves both keys via `getPathNodeByKey` (canonical
+//     `PathNodeKey`; entrance key resolves to the entrance node) and returns
+//     the `PathNode[]` route or null when unknown/unreachable.
+//   • `findPathToAny` returns the route with the fewest tiles (ties broken by
+//     the order of `goals`, existing M2 rule) using ramp-aware adjacency.
+//   • `computeReachable` returns row-major tile indices reachable from
+//     `origin` via ramp-aware 4-neighbour edges (includes origin when
+//     walkable). `Pathfinder.reachableFrom` and `.isConnected` wrap it.
+//   • Determinism: fixed N, E, S, W expansion; priority ties by lower f, lower
+//     h, then lower row-major tile index; no randomness/clock. Legacy flat
+//     maps return byte-identical results to M2 (`Δ = 0` or `±1` edge only).
+export interface PathfinderContract {
+  findPath(start: GridPos, goal: GridPos): GridPos[] | null;
+  findNodePath(start: GridPos, goal: GridPos): PathNode[] | null;
+  findNodePathByKey(startKey: PathNodeKey, goalKey: PathNodeKey): PathNode[] | null;
+  findPathToAny(start: GridPos, goals: readonly GridPos[]): GridPos[] | null;
+  reachableFrom(origin: GridPos): Set<number>;
+  isConnected(start: GridPos, goal: GridPos): boolean;
+}
+
+// -----------------------------------------------------------------------------
+// RENDERER READ-ONLY POSITION & SELECTION VIEWS (T10.2/T10.3)
+// -----------------------------------------------------------------------------
+//
+// Lane 2 reads elevated paths directly through `ElevatedPathMap` (structural
+// detection: `typeof map.getPathNodes === 'function'`), never mutating it:
+//   • for each `PathNode` returned by `getPathNodes()` in row-major order, the
+//     deck centre is `(node.x + 0.5, node.elevation * ELEVATION_UNIT,
+//     node.z + 0.5)`; render bridge decks/railings/support pillars for nodes
+//     whose `node.elevation > (map.getGroundPathElevation(node.x, node.z) ??
+//     node.elevation)`. Ground-level nodes (including the entrance node) keep
+//     the existing M2 curb/path rendering. Support pillars drop from the deck
+//     down to the bilinear terrain height under the tile centre.
+//   • `TerrainToolView` is the read-only live selection view Lane 3 implements
+//     and passes to `SceneManager` as the OPTIONAL 9th constructor argument
+//     `terrainTools?: TerrainToolView` (after `theme?: ThemePaletteView`).
+//     `SceneManager`/`ParkPropsMesh` read it per frame (no mutation) to draw
+//     the multi-tile selection highlight cursor over
+//     `map.getTerrainBrushTiles(hover.x, hover.z, view.brushSize)` for the
+//     terrain `'raise'`/`'lower'` tools, and may preview the selected path
+//     elevation from `view.pathElevation` for the `'path'` tool. All old
+//     1–8 argument `SceneManager` constructions remain valid (no view → no
+//     cursor, exact M9 rendering).
+//   • Path placement (app loop): check `map.canPlacePathAt(x, z, elevation)`
+//     and `economy.canAfford(map.getPathBuildCost(x, z, elevation))`, then
+//     call `map.placePathAt(x, z, elevation)` and spend the exact cost only on
+//     success. Terrain placement: `map.applyTerrainBrush(x, z, size, mode)`
+//     and spend `TERRAIN_EDIT_COST` once only on success.
+//   • `DioramaCamera.zoom(delta)` keeps its signature and damping; T10.2
+//     normalizes trackpad/pinch deltas internally (no shared type change).
+
+/** Read-only live terrain-tool selection view for Lane 2's cursor/preview. */
+export interface TerrainToolView {
+  /** Active terrain brush footprint size (1, 2 or 3). */
+  readonly brushSize: TerrainBrushSize;
+  /** Target path-node elevation LEVEL for the path tool (integer 0..MAX_PATH_ELEVATION). */
+  readonly pathElevation: number;
+  /** Currently selected HUD/app tool (cursor shown only for raise/lower/path). */
+  readonly toolMode: ExpansionBuildToolMode;
+  /**
+   * Tile currently under the pointer (the brush footprint anchor/minimum
+   * corner for raise/lower), or null when not hovering the diorama.
+   */
+  getHoverTile(): TileCoord | null;
+}
+
+// -----------------------------------------------------------------------------
+// DETERMINISTIC TRACK TELEMETRY (T10.1 CoasterPhysics.ts -> T10.3 RideInspector)
+// -----------------------------------------------------------------------------
+
+/**
+ * One deterministic speed/elevation telemetry point for a coaster run.
+ * `elevation` is WORLD Y in diorama units (same coordinate as
+ * `TrackSample.position.y` and `TrackNode.y`, NOT an elevation level; divide
+ * by `ELEVATION_UNIT` for levels). `speedKmh` is `speed * 3.6` (m/s → km/h).
+ * `verticalG` is rider normal acceleration in g units:
+ *   `cos(slopeAngle) + speed^2 * verticalCurvature / GRAVITY`
+ * (the existing physics `normalAcceleration / GRAVITY`; negative during
+ * airtime over a crest, > 1 in a valley). All values are finite numbers.
+ */
+export interface TrackTelemetrySample {
+  /**
+   * Cumulative lead-car arc-length distance travelled since dispatch in world
+   * units (monotonically non-decreasing; first sample is 0; a completed lap
+   * ends at <= `coaster.path.length`); it is NOT wrapped back to 0.
+   */
+  readonly distance: number;
+  /** Rail-top centreline world Y at the sample (`TrackSample.position.y`), world units (not levels). */
+  readonly elevation: number;
+  /** Lead-car speed in km/h (`speed * 3.6`). */
+  readonly speedKmh: number;
+  /** Rider vertical acceleration in g: cos(slopeAngle) + speed² * verticalCurvature / GRAVITY. */
+  readonly verticalG: number;
+}
+
+/** Deterministic telemetry sampling interval in simulated seconds (0.25 s). */
+export const TELEMETRY_SAMPLE_INTERVAL_SECONDS = 0.25;
+
+/** Maximum simulated seconds covered by telemetry (== RATINGS_SIM_MAX_SECONDS = 120 s). */
+export const TELEMETRY_MAX_SECONDS = RATINGS_SIM_MAX_SECONDS;
+
+/** Hard upper bound on returned telemetry samples (512; a full 120 s run yields <= 483). */
+export const TELEMETRY_MAX_SAMPLES = 512;
+
+/**
+ * Deterministic pure telemetry export of `src/core/coaster/CoasterPhysics.ts`
+ * (T10.1); exact signature:
+ *
+ *   export function sampleTrackTelemetry(coaster: Coaster): readonly TrackTelemetrySample[];
+ *
+ * Semantics (locked):
+ *   • Pure and read-only: never mutates `coaster`, any manager or global
+ *     physics; no wall-clock time, no PRNG, independent of render cadence.
+ *     Same `coaster` → identical samples every call. Returns a fresh frozen
+ *     read-only array of frozen samples (`[]` if the path length is not
+ *     positive / invalid coaster).
+ *   • Runs the EXACT same deterministic fixed-step 1D physics stepper used by
+ *     `calibrateRatings` (PHYSICS_DT = 0.016 s, dispatched start: cumulative
+ *     distance 0, speed STATION_LAUNCH_SPEED) until completed, stalled, or
+ *     TELEMETRY_MAX_SECONDS; one lap maximum. It does not drive `CoasterPhysics`.
+ *   • Deterministic times/range: sample 0 at t = 0 from the dispatch state;
+ *     after each fixed step, append a sample the first time simulated time
+ *     reaches each successive sample boundary `k * TELEMETRY_SAMPLE_INTERVAL_SECONDS`
+ *     (k = 1, 2, ...; at most one sample per boundary and per tick); when the
+ *     run ends, if the terminal state's time is later than the last appended
+ *     sample, append one final terminal sample (so completed/stalled speed 0 is
+ *     represented). Stop before exceeding TELEMETRY_MAX_SAMPLES.
+ *   • Each sample is derived from the state's cumulative travelled distance,
+ *     its wrapped path sample (for elevation/slopes) and speed:
+ *     `distance` = cumulative distance, `elevation` = path sample
+ *     `position.y`, `speedKmh` = speed * 3.6, `verticalG` =
+ *     `cos(slopeAngle) + speed^2 * verticalCurvature / GRAVITY`.
+ *   • Deterministic ranges: `distance` finite monotonic in [0, path.length];
+ *     `elevation` within the sample path's world-Y range (loop apex included);
+ *     `speedKmh >= 0`; `verticalG` finite (may be negative during airtime).
+ *   • T10.3 RideInspector calls this on `view.coaster` when non-null and graphs
+ *     `speedKmh` and `elevation` against `distance` (pure SVG).
+ */
+
+// -----------------------------------------------------------------------------
+// GUEST INSPECTION SNAPSHOT & ACTUAL-TRANSACTION CASH (T10.1/T10.3)
+// -----------------------------------------------------------------------------
+
+/** Ledger charge categories attributable to one guest (positive whole-dollar credits only). */
+export type GuestPaymentKind = 'admission' | 'ride-ticket' | 'stall-sale';
+
+/** Canonical guest payment kinds. */
+export const GUEST_PAYMENT_KINDS: readonly GuestPaymentKind[] = [
+  'admission',
+  'ride-ticket',
+  'stall-sale',
+];
+
+/**
+ * Immutable read-only snapshot for individual guest inspection (T10.3 Guest
+ * Inspector card). Produced fresh per call by
+ * `InspectableGuestManager.getGuestSnapshot(id)`; mutating it can never affect
+ * `GuestManager` state.
+ *
+ * `cash` is the **whole-dollar cash this guest has actually paid into the
+ * park**, sourced ONLY from committed ledger transactions attributable to this
+ * guest (never a fabricated/random wallet, never estimated, never derived from
+ * a non-transaction event):
+ *   • admission: the positive whole-dollar amount actually credited via
+ *     `FinanceManager.collectAdmissionFee` (or the fallback `'admission'`
+ *     `economy.earn` when no collector exists) when the guest spawned;
+ *     `$0` when free entry / zero fee / no finance binding (no transaction);
+ *   • stall sale: the positive actual sale price credited with
+ *     `economy.earn(price, 'stall-sale', ...)` when the guest completed a
+ *     stall service (marketing `shopPriceMultiplier` applied; `$0` when the
+ *     effective price is 0 and no ledger entry is appended);
+ *   • ride ticket: the positive actual fare credited with
+ *     `economy.earn(amount, 'ride-ticket', ...)` when the guest successfully
+ *     boarded (coaster RIDE_TICKET_PRICE = $10, flat ride actual
+ *     `ticketPrice`); $0 when not boarded / released without fare.
+ *   `cash` starts at 0 when the guest spawns and only increments when the
+ *   corresponding positive ledger transaction actually succeeds (recorded
+ *   exactly once per credit). It never decrements (refunds/aborted riders do
+ *   not refund fares in M4–M9) and is not persisted across save/load because
+ *   guests are transient (M7 reset policy).
+ *
+ * `thoughts` lists that guest's retained thoughts from the bounded global
+ * thought log (`GuestThought.guestId === id`), oldest → newest; at most
+ * GUEST_THOUGHT_LOG_MAX (64) entries and always a fresh frozen array.
+ */
+export interface GuestSnapshot {
+  /** 1-based guest creation id. */
+  readonly id: number;
+  /** Current behavioural state (existing closed GuestState union). */
+  readonly state: GuestState;
+  /** Fresh frozen continuous world-space position (world units; y = tile elevation * ELEVATION_UNIT). */
+  readonly position: WorldPoint;
+  /** Fresh frozen integer tile the guest occupies / stands on. */
+  readonly tile: GridPos;
+  /** Facing/travel direction (BuildRotation, 0/90/180/270). */
+  readonly heading: BuildRotation;
+  /** Fresh frozen guest needs, each in [0, 1]. */
+  readonly needs: GuestNeeds;
+  /** Whole-dollar cash actually paid by this guest via committed transactions (see above). */
+  readonly cash: number;
+  /** Target stall id while 'to-stall'/'using-stall', otherwise null. */
+  readonly targetStallId: number | null;
+  /** Coaster id the guest is targeting/riding, otherwise null. */
+  readonly targetRideId: number | null;
+  /** Flat-ride id the guest is targeting/riding, otherwise null. */
+  readonly targetFlatRideId: number | null;
+  /** Bench scenery id the guest is targeting/resting on, otherwise null. */
+  readonly targetSceneryId: number | null;
+  /** 0-based FIFO queue position while 'in-queue', otherwise null. */
+  readonly queuePosition: number | null;
+  /** Boarding/riding batch id while staging/riding, otherwise null. */
+  readonly boardingBatchId: number | null;
+  /** 0-based slot inside the boarding batch (0..5), otherwise null. */
+  readonly boardingSlot: number | null;
+  /** Completed coaster + flat-ride cycles for this guest. */
+  readonly ridesCompleted: number;
+  /** Completed flat-ride cycles for this guest. */
+  readonly flatRidesCompleted: number;
+  /** Deterministic ride affinity (id % 3 mapping). */
+  readonly rideAffinity: RideAffinity;
+  /** Retained thoughts of this guest in chronological order (oldest → newest, max 64). */
+  readonly thoughts: readonly GuestThought[];
+}
+
+/**
+ * Additive M10 guest-manager contract implemented by the concrete
+ * `GuestManager` class from T10.1 (`export class GuestManager implements
+ * InspectableGuestManager`). Construction and `reset(options?)` signatures are
+ * unchanged; existing `Guest`, `GuestView` and `GuestManager` shapes are NOT
+ * widened.
+ *
+ *   • `getGuestSnapshot(id)` returns a fresh frozen `GuestSnapshot` for an
+ *     active guest, or `null` for unknown/invalid/exited ids (no mutation).
+ *   • `getGuestSnapshots()` returns fresh frozen snapshots of every active
+ *     guest in creation/array order (no mutation).
+ *   • `recordGuestPayment(guestId, kind, amount)` is the ONLY accounting hook
+ *     for guest cash. It returns true iff `guestId` is an active guest, `kind`
+ *     is one of GUEST_PAYMENT_KINDS and `amount` is a positive finite whole-
+ *     dollar integer; it adds `amount` to that guest's `cash` and returns
+ *     true, otherwise false with zero mutation. It NEVER touches the economy/
+ *     ledger, needs, state or PRNG. Core callers invoke it exactly once
+ *     immediately after the corresponding actual positive ledger credit:
+ *       - GuestManager itself after admission credit (using the amount
+ *         actually credited) and after a positive stall sale credit;
+ *       - CoasterOperations after `economy.earn(RIDE_TICKET_PRICE,
+ *         'ride-ticket', RIDE_TICKET_LABEL)` for each successfully boarded
+ *         guest (`recordGuestPayment(guestId, 'ride-ticket',
+ *         RIDE_TICKET_PRICE)`);
+ *       - FlatRideManager after `economy.earn(record.ticketPrice,
+ *         'ride-ticket', FLAT_RIDE_TICKET_LABEL)` for each successfully
+ *         boarded guest (`recordGuestPayment(guestId, 'ride-ticket',
+ *         record.ticketPrice)`), when the bound guest manager exposes it.
+ *     Without those credits (free entry, zero price, unboarded/released
+ *     guests, aborted riders) nothing is recorded. Existing M2–M9 PRNG streams,
+ *     behavior and ledger entries stay bit-identical.
+ *   • `reset()` clears active guests and therefore their cash records (new
+ *     guests start at 0); bindings (`bindMarketing`/`bindFinance`) survive
+ *     reset as before; thoughts/litter resets stay unchanged.
+ */
+export interface InspectableGuestManager extends MarketingGuestManager {
+  /** Fresh frozen snapshot for one active guest, or null unknown/exited/invalid. */
+  getGuestSnapshot(id: number): GuestSnapshot | null;
+  /** Fresh frozen snapshots of all active guests in creation order. */
+  getGuestSnapshots(): readonly GuestSnapshot[];
+  /**
+   * Accounts one guest's actual positive ledger payment; true iff recorded.
+   * Pure guest accounting only (never mutates the economy/ledger).
+   */
+  recordGuestPayment(guestId: number, kind: GuestPaymentKind, amount: number): boolean;
+}

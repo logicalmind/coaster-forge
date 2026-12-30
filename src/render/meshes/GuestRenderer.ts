@@ -31,11 +31,23 @@
  *
  * All geometries/materials are created once and disposed once in `dispose()`;
  * `curbs`-style rebuilds never occur, so steady-state frames allocate nothing.
+ *
+ * Milestone 10 (T10.2):
+ *  - guest world positions are taken VERBATIM from the locked `Guest.position`
+ *    (core already resolves `position.y` to the ELEVATED path-node height
+ *    `elevation * ELEVATION_UNIT` on bridge decks — the renderer never
+ *    re-derives or clamps Y to terrain, so guests walk visibly on decks);
+ *  - `pickGuest(raycaster)` raycasts the VISIBLY rendered instances (the
+ *    same bodies/heads InstancedMeshes drawn this frame, so hidden 'riding'
+ *    guests and stale compacted slots are unpickable by construction) and
+ *    maps the hit instance slot back to the guest id via `slotGuestIds`
+ *    (maintained by `refresh`); a fixed generous `boundingSphere` keeps
+ *    raycasts correct as guests roam without per-frame recomputation.
  */
 
 import * as THREE from 'three';
 import type { GuestView } from '../../core/types.ts';
-import { GUEST_MAX_COUNT } from '../../core/types.ts';
+import { GRID_SIZE, GUEST_MAX_COUNT } from '../../core/types.ts';
 
 /** Head sphere center height above the guest's ground Y (unscaled). */
 const HEAD_Y = 0.46;
@@ -68,6 +80,10 @@ export class GuestRenderer {
 
   /** Guest id painted into each instance slot's color (-1 = never painted). */
   private readonly paintedIds: Int32Array;
+
+  /** Guest id currently drawn in each instance slot (-1 = empty slot).
+   * Backs `pickGuest`: only slots written by the latest `refresh` resolve. */
+  private readonly slotGuestIds: Int32Array;
 
   /** Animation clock (sim seconds); drives bob/waddle phase. */
   private clock = 0;
@@ -109,6 +125,19 @@ export class GuestRenderer {
     // Paint slots once so `instanceColor` exists before the first render.
     for (let i = 0; i < slots; i++) this.bodies.setColorAt(i, this.scratchColor.setHex(SKIN_COLOR));
     this.paintedIds = new Int32Array(slots).fill(-1);
+    this.slotGuestIds = new Int32Array(slots).fill(-1);
+
+    // M10 picking: a fixed, generous bounding sphere over the whole diorama
+    // keeps `InstancedMesh.raycast` working as guests roam (the auto-computed
+    // sphere would be a stale one-shot snapshot of the first frame).
+    this.bodies.boundingSphere = new THREE.Sphere(
+      new THREE.Vector3(GRID_SIZE / 2, 1, GRID_SIZE / 2),
+      GRID_SIZE * 1.5,
+    );
+    this.heads.boundingSphere = new THREE.Sphere(
+      new THREE.Vector3(GRID_SIZE / 2, 1, GRID_SIZE / 2),
+      GRID_SIZE * 1.5,
+    );
 
     this.group.name = 'guests';
     this.group.add(this.bodies, this.heads);
@@ -177,6 +206,7 @@ export class GuestRenderer {
       this.dummy.updateMatrix();
       this.heads.setMatrixAt(slot, this.dummy.matrix);
 
+      this.slotGuestIds[slot] = guest.id;
       if (this.paintedIds[slot] !== guest.id) {
         this.paintedIds[slot] = guest.id;
         // Golden-ratio hue spread keeps neighbours visually distinct.
@@ -188,6 +218,10 @@ export class GuestRenderer {
       slot += 1;
     }
 
+    // Slots beyond the compacted range hold stale matrices — mark them
+    // unpickable (slots [0, slot) were assigned fresh ids above).
+    this.slotGuestIds.fill(-1, slot);
+
     this.bodies.count = slot;
     this.heads.count = slot;
     this.bodies.instanceMatrix.needsUpdate = true;
@@ -195,6 +229,24 @@ export class GuestRenderer {
     if (repainted && this.bodies.instanceColor) {
       this.bodies.instanceColor.needsUpdate = true;
     }
+  }
+
+  /**
+   * Pick a VISIBLY rendered guest with a prepared raycaster (Lane 2 helper
+   * behind `SceneManager.pickGuest`): raycasts this frame's bodies/heads
+   * instances only — hidden 'riding' guests and compacted stale slots cannot
+   * be hit — and returns the nearest hit's guest id, or null.
+   */
+  pickGuest(raycaster: THREE.Raycaster): number | null {
+    if (this.bodies.count === 0) return null;
+    const hits = raycaster.intersectObjects([this.bodies, this.heads], false);
+    for (const hit of hits) {
+      const instanceId = hit.instanceId;
+      if (instanceId === undefined || instanceId === null) continue;
+      const guestId = this.slotGuestIds[instanceId] ?? -1;
+      if (guestId >= 0) return guestId;
+    }
+    return null;
   }
 
   dispose(): void {

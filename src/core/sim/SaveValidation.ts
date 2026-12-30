@@ -32,8 +32,12 @@ import {
   PARK_ENTRY_FEE_MAX,
   PARK_ENTRY_FEE_MIN,
   MAX_ELEVATION,
+  MAX_PATH_ELEVATION,
   MIN_ELEVATION,
   PARK_ENTRANCE,
+  PATH_RAMP_STEP,
+  PATH_TERRAIN_CLEARANCE_LEVELS,
+  PATH_WATER_CLEARANCE_LEVELS,
   RESEARCH_CATEGORIES,
   RESEARCH_FUNDING_LEVELS,
   RESEARCH_ITEMS,
@@ -66,6 +70,7 @@ import {
   type CoasterBuilderSnapshot,
   type CoasterOperationsSnapshot,
   type EconomySnapshot,
+  type ElevatedPathMap,
   type FinanceSnapshot,
   type FlatRideManagerSnapshot,
   type FlatRideType,
@@ -296,6 +301,29 @@ function latticeTileMaxWorldY(heights: readonly number[], x: number, z: number):
   return Math.max(nw, ne, se, sw) * ELEVATION_UNIT;
 }
 
+function latticeTileMaxCorner(heights: readonly number[], x: number, z: number): number {
+  const nw = heights[z * LATTICE + x];
+  const ne = heights[z * LATTICE + x + 1];
+  const se = heights[(z + 1) * LATTICE + x + 1];
+  const sw = heights[(z + 1) * LATTICE + x];
+  return Math.max(nw, ne, se, sw);
+}
+
+function clampPathElevation(value: number): number {
+  if (value < 0) return 0;
+  if (value > MAX_PATH_ELEVATION) return MAX_PATH_ELEVATION;
+  return value;
+}
+
+/** M10 ground path elevation derived from the corner lattice. */
+function latticeGroundPathElevation(heights: readonly number[], x: number, z: number): number {
+  const nw = heights[z * LATTICE + x];
+  const ne = heights[z * LATTICE + x + 1];
+  const se = heights[(z + 1) * LATTICE + x + 1];
+  const sw = heights[(z + 1) * LATTICE + x];
+  return clampPathElevation(Math.floor((nw + ne + se + sw + 2) / 4));
+}
+
 function checkLatticeSchema(value: unknown): SaveIssue | null {
   if (!Array.isArray(value)) return schema('cornerHeights must be an array');
   for (const level of value) {
@@ -356,9 +384,11 @@ function computeReachableTiles(
   originX: number,
   originZ: number,
   isWalkable: (x: number, z: number) => boolean,
+  elevationAt?: (x: number, z: number) => number | null,
 ): Set<number> {
   const reached = new Set<number>();
   if (!isWalkable(originX, originZ)) return reached;
+  if (elevationAt !== undefined && elevationAt(originX, originZ) === null) return reached;
   const total = width * height;
   const visited = new Uint8Array(total);
   const queue = new Int32Array(total);
@@ -372,6 +402,7 @@ function computeReachableTiles(
     const index = queue[head++];
     const x = index % width;
     const z = (index - x) / width;
+    const currentElevation = elevationAt === undefined ? 0 : (elevationAt(x, z) ?? 0);
     const neighbors: ReadonlyArray<readonly [number, number]> = [
       [x, z - 1],
       [x + 1, z],
@@ -383,6 +414,11 @@ function computeReachableTiles(
       const next = nz * width + nx;
       if (visited[next] === 1) continue;
       if (!isWalkable(nx, nz)) continue;
+      if (elevationAt !== undefined) {
+        const nextElevation = elevationAt(nx, nz);
+        if (nextElevation === null) continue;
+        if (Math.abs(nextElevation - currentElevation) > PATH_RAMP_STEP) continue;
+      }
       visited[next] = 1;
       reached.add(next);
       queue[tail++] = next;
@@ -396,8 +432,18 @@ export function makeLiveMapContext(map: ParkMap): MapValidationContext {
   const width = map.width;
   const height = map.height;
   const entrance = map.getEntrance();
-  const reachable = computeReachableTiles(width, height, entrance.x, entrance.z, (x, z) =>
-    map.isWalkable(x, z),
+  const candidate = map as Partial<ElevatedPathMap>;
+  const elevationAt =
+    typeof candidate.getPathElevation === 'function'
+      ? (x: number, z: number): number | null => candidate.getPathElevation!(x, z)
+      : undefined;
+  const reachable = computeReachableTiles(
+    width,
+    height,
+    entrance.x,
+    entrance.z,
+    (x, z) => map.isWalkable(x, z),
+    elevationAt,
   );
   const tileMinLevel = (x: number, z: number): number => {
     const tile = map.getTile(x, z);
@@ -455,6 +501,18 @@ const WORLD_KEYS = [
   'nextRideEntranceExitId',
   'nextSceneryId',
 ] as const;
+
+const WORLD_ELEVATED_KEYS = [...WORLD_KEYS, 'elevatedPaths'] as const;
+
+function checkSerializedPathNodeSchema(value: unknown, label: string): SaveIssue | null {
+  if (!isPlainRecord(value) || !hasExactKeys(value, ['x', 'z', 'elevation'])) {
+    return schema(`${label} must be an {x,z,elevation} object`);
+  }
+  if (!isInteger(value.x) || !isInteger(value.z) || !isInteger(value.elevation)) {
+    return schema(`${label} fields must be integers`);
+  }
+  return null;
+}
 
 function checkGridPosSchema(value: unknown, label: string): SaveIssue | null {
   if (!isPlainRecord(value) || !hasExactKeys(value, ['x', 'z'])) {
@@ -536,7 +594,13 @@ function checkScenerySchema(value: unknown, label: string): SaveIssue | null {
 
 export function checkWorldSnapshotSchema(raw: unknown): SaveIssue | null {
   if (!isPlainRecord(raw)) return schema('world snapshot must be an object');
-  if (!hasExactKeys(raw, WORLD_KEYS)) return schema('world snapshot has invalid keys');
+  if (hasOwn.call(raw, 'elevatedPaths')) {
+    if (!hasExactKeys(raw, WORLD_ELEVATED_KEYS)) {
+      return schema('world snapshot has invalid keys');
+    }
+  } else if (!hasExactKeys(raw, WORLD_KEYS)) {
+    return schema('world snapshot has invalid keys');
+  }
 
   const heightsSchema = checkLatticeSchema(raw.cornerHeights);
   if (heightsSchema !== null) return heightsSchema;
@@ -573,6 +637,17 @@ export function checkWorldSnapshotSchema(raw: unknown): SaveIssue | null {
     if (itemIssue !== null) return itemIssue;
   }
 
+  if (hasOwn.call(raw, 'elevatedPaths')) {
+    const elevated = raw.elevatedPaths;
+    if (!Array.isArray(elevated) || elevated.length > SAVE_GAME_MAX_PATHS) {
+      return schema('world.elevatedPaths must be a bounded array');
+    }
+    for (let i = 0; i < elevated.length; i++) {
+      const itemIssue = checkSerializedPathNodeSchema(elevated[i], 'world elevated path');
+      if (itemIssue !== null) return itemIssue;
+    }
+  }
+
   if (!isInteger(raw.nextStallId) || !isInteger(raw.nextRideEntranceExitId) || !isInteger(raw.nextSceneryId)) {
     return schema('world next ids must be integers');
   }
@@ -593,20 +668,79 @@ export function checkWorldSnapshotSemantic(raw: WorldMapSnapshot): SaveIssue | n
     return state('entrance tile must be dry');
   }
 
-  // Paths: unique, in-bounds, not the entrance, dry.
+  // Paths + optional elevated elevations: unique in-bounds non-entrance tiles.
+  const entranceIndex = tileIndex(PARK_ENTRANCE.x, PARK_ENTRANCE.z);
   const pathIndices = new Set<number>();
   for (const p of raw.paths) {
     if (!isTileInBounds(p.x, p.z)) return state('path tile is out of bounds');
     const index = tileIndex(p.x, p.z);
-    if (index === tileIndex(PARK_ENTRANCE.x, PARK_ENTRANCE.z)) {
+    if (index === entranceIndex) {
       return state('path cannot occupy the park entrance');
     }
     if (pathIndices.has(index)) return state('duplicate path tile');
-    if (!latticeTileDry(heights, p.x, p.z)) return state('path tile must be dry');
     pathIndices.add(index);
   }
 
-  const entranceIndex = tileIndex(PARK_ENTRANCE.x, PARK_ENTRANCE.z);
+  const elevatedByIndex = new Map<number, number>();
+  if (raw.elevatedPaths !== undefined) {
+    for (const elevated of raw.elevatedPaths) {
+      if (!isTileInBounds(elevated.x, elevated.z)) {
+        return state('elevated path tile is out of bounds');
+      }
+      const index = tileIndex(elevated.x, elevated.z);
+      if (index === entranceIndex) {
+        return state('elevated path cannot occupy the park entrance');
+      }
+      if (!pathIndices.has(index)) {
+        return state('elevated path tile must also be a path');
+      }
+      if (elevatedByIndex.has(index)) return state('duplicate elevated path tile');
+      if (
+        !isInteger(elevated.elevation) ||
+        elevated.elevation < 0 ||
+        elevated.elevation > MAX_PATH_ELEVATION
+      ) {
+        return state('elevated path elevation is out of range');
+      }
+      const ground = latticeGroundPathElevation(heights, elevated.x, elevated.z);
+      if (elevated.elevation <= ground) {
+        return state('elevated path must be above the ground elevation');
+      }
+      const maxCorner = latticeTileMaxCorner(heights, elevated.x, elevated.z);
+      if (elevated.elevation < maxCorner + PATH_TERRAIN_CLEARANCE_LEVELS) {
+        return state('elevated path does not clear terrain');
+      }
+      if (!latticeTileDry(heights, elevated.x, elevated.z)) {
+        if (elevated.elevation < WATER_LEVEL + PATH_WATER_CLEARANCE_LEVELS) {
+          return state('elevated path does not clear water');
+        }
+      }
+      elevatedByIndex.set(index, elevated.elevation);
+    }
+  }
+
+  // Every path tile must be dry ground OR an elevated node clearing the tile.
+  for (const p of raw.paths) {
+    const index = tileIndex(p.x, p.z);
+    if (!latticeTileDry(heights, p.x, p.z) && !elevatedByIndex.has(index)) {
+      return state('path tile must be dry');
+    }
+  }
+
+  const elevationByIndex = new Map<number, number>();
+  for (const p of raw.paths) {
+    const index = tileIndex(p.x, p.z);
+    const elevated = elevatedByIndex.get(index);
+    elevationByIndex.set(
+      index,
+      elevated !== undefined ? elevated : latticeGroundPathElevation(heights, p.x, p.z),
+    );
+  }
+  elevationByIndex.set(
+    entranceIndex,
+    latticeGroundPathElevation(heights, PARK_ENTRANCE.x, PARK_ENTRANCE.z),
+  );
+
   const walkable = new Set<number>(pathIndices);
   walkable.add(entranceIndex);
   const reachable = computeReachableTiles(
@@ -615,6 +749,10 @@ export function checkWorldSnapshotSemantic(raw: WorldMapSnapshot): SaveIssue | n
     PARK_ENTRANCE.x,
     PARK_ENTRANCE.z,
     (x, z) => walkable.has(tileIndex(x, z)),
+    (x, z) => {
+      if (!isTileInBounds(x, z)) return null;
+      return elevationByIndex.get(tileIndex(x, z)) ?? null;
+    },
   );
   const isAccessOk = (x: number, z: number): boolean =>
     isTileInBounds(x, z) && walkable.has(tileIndex(x, z)) && reachable.has(tileIndex(x, z));
@@ -774,12 +912,37 @@ function makeSnapshotMapContext(save: SerializedSaveGame): MapValidationContext 
   walkable.clear();
   walkable.add(tileIndex(PARK_ENTRANCE.x, PARK_ENTRANCE.z));
   for (const p of save.world.paths) walkable.add(tileIndex(p.x, p.z));
+
+  const elevationByIndex = new Map<number, number>();
+  const elevatedByIndex = new Map<number, number>();
+  if (save.world.elevatedPaths !== undefined) {
+    for (const elevated of save.world.elevatedPaths) {
+      elevatedByIndex.set(tileIndex(elevated.x, elevated.z), elevated.elevation);
+    }
+  }
+  for (const p of save.world.paths) {
+    const index = tileIndex(p.x, p.z);
+    const elevated = elevatedByIndex.get(index);
+    elevationByIndex.set(
+      index,
+      elevated !== undefined ? elevated : latticeGroundPathElevation(heights, p.x, p.z),
+    );
+  }
+  const entranceIndex = tileIndex(PARK_ENTRANCE.x, PARK_ENTRANCE.z);
+  elevationByIndex.set(
+    entranceIndex,
+    latticeGroundPathElevation(heights, PARK_ENTRANCE.x, PARK_ENTRANCE.z),
+  );
   const reachable = computeReachableTiles(
     GRID_SIZE,
     GRID_SIZE,
     PARK_ENTRANCE.x,
     PARK_ENTRANCE.z,
     (x, z) => walkable.has(tileIndex(x, z)),
+    (x, z) => {
+      if (!isTileInBounds(x, z)) return null;
+      return elevationByIndex.get(tileIndex(x, z)) ?? null;
+    },
   );
 
   return {

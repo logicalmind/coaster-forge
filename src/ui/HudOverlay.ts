@@ -54,10 +54,15 @@
  */
 
 import {
+  BUILD_TOOL_COSTS,
   COASTER_PIECE_KINDS,
   EXPANSION_BUILD_TOOL_COSTS,
   EXPANSION_BUILD_TOOL_MODES,
+  PATH_ELEVATION_COST_PER_LEVEL,
   SIM_SPEEDS,
+  TERRAIN_BRUSH_DEFAULT_SIZE,
+  TERRAIN_BRUSH_SIZES,
+  TERRAIN_EDIT_COST,
 } from '../core/types';
 import type {
   AudioEvent,
@@ -73,6 +78,7 @@ import type {
   ScenarioView,
   SceneryType,
   SimSpeed,
+  TerrainBrushSize,
   TrackPieceKind,
   TrackPieceType,
   TrackPlacementError,
@@ -162,6 +168,23 @@ export interface HudCoasterState
    * `src/audio/SoundEngine.ts`.
    */
   readonly audioEvents?: AudioEvent[];
+  /**
+   * M10 T10.3: current terrain brush footprint size (1/2/3 tiles). Drives
+   * the dock's Brush group (keys 1/2/3 set it too). Optional so older
+   * callers keep compiling; the group falls back to the locked default.
+   */
+  readonly terrainBrushSize?: TerrainBrushSize;
+  /**
+   * M10 T10.3: target path deck LEVEL (integer 0..MAX_PATH_ELEVATION) for
+   * the Path tool; the dock's −/+ group and PageUp/PageDown adjust it.
+   */
+  readonly pathLiftLevels?: number;
+  /**
+   * M9 advisory (T10.3): effective park admission fee in whole dollars
+   * (`ParkState.parkEntryFee` / the finance view). Rendered on the Finances
+   * button tooltip; optional during the lock window.
+   */
+  readonly parkEntryFee?: number;
 }
 
 /** User-intent callbacks routed back to the app (main.ts owns selection). */
@@ -202,6 +225,12 @@ export interface HudHandlers {
   onAudioMuteToggled(muted: boolean): void;
   /** M8 T8.3: master volume in [0, 1] (native labeled range input). */
   onAudioVolumeChanged(volume: number): void;
+  /** M10 T10.3: terrain brush size selection (dock buttons or keys 1/2/3). */
+  onTerrainBrushSizeSelected(size: TerrainBrushSize): void;
+  /** M10 T10.3: path deck target −/+ one level (dock buttons or PgUp/PgDn). */
+  onPathElevationDelta(delta: number): void;
+  /** M10 T10.3: reopen the onboarding guide (top-bar Guide button). */
+  onTutorialGuideRequested(): void;
 }
 
 const SPEED_LABELS: Record<SimSpeed, string> = { 0: 'Pause', 1: '1×', 3: '3×' };
@@ -245,6 +274,19 @@ const TOOL_LABELS: Record<ExpansionBuildToolMode, string> = {
   restroom: 'Restroom',
   ...FLAT_RIDE_LABELS,
   ...SCENERY_LABELS,
+};
+
+/**
+ * M10 T10.3: visible hover/focus tooltips for the dock tools that carry a
+ * hotkey or a non-obvious rule (atomic brush cost, elevated path decks).
+ * Tools without an entry fall back to "label — $cost per placement".
+ */
+const TOOL_TOOLTIPS: Partial<Record<ExpansionBuildToolMode, string>> = {
+  inspect:
+    'Inspect — pick flat rides and guests for the inspector cards; never edits the park',
+  raise: `Raise terrain — atomic ${TERRAIN_BRUSH_SIZES.join('/')} brush (keys 1/2/3), $${TERRAIN_EDIT_COST} per edit at any size`,
+  lower: `Lower terrain — atomic ${TERRAIN_BRUSH_SIZES.join('/')} brush (keys 1/2/3), $${TERRAIN_EDIT_COST} per edit at any size`,
+  path: `Build footpath — PageUp/PageDown or −/+ set the deck level; $${BUILD_TOOL_COSTS.path} base + $${PATH_ELEVATION_COST_PER_LEVEL} per level above ground`,
 };
 
 /**
@@ -437,6 +479,10 @@ const ICONS = {
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 4.5v6h-6"/><path d="M20.9 15a9 9 0 1 1-21.4-9.36L21.5 10.5"/></svg>',
   // M8 T8.3: speaker glyph for the mute toggle (decorative; the button text
   // carries the state: "Sound on" / "Sound off").
+  // M10 T10.3: open-book glyph for the Guide button (decorative; the button
+  // text carries the label).
+  guide:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6c-1.8-1.6-4.2-2-7-2v14c2.8 0 5.2.4 7 2 1.8-1.6 4.2-2 7-2V4c-2.8 0-5.2.4-7 2Z"/><path d="M12 6v14"/></svg>',
   audio:
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5v5h3.5L12 19V5L7.5 9.5H4Z"/><path d="M15.5 9.2a4 4 0 0 1 0 5.6"/><path d="M18 6.8a7.5 7.5 0 0 1 0 10.4"/></svg>',
   // --- M3 coaster pieces + controls (procedural, decorative) ----------------
@@ -537,6 +583,18 @@ export class HudOverlay {
     HTMLButtonElement
   >;
 
+  // --- M10 T10.3 terrain brush + path deck controls --------------------------
+  /** Context dock row (hidden unless Raise/Lower or Path is the active tool). */
+  private readonly terrainToolGroup: HTMLElement;
+  /** Brush-size subgroup (1×1 / 2×2 / 3×3 toggle buttons, keys 1/2/3). */
+  private readonly terrainBrushGroup: HTMLElement;
+  private readonly brushButtons: ReadonlyMap<TerrainBrushSize, HTMLButtonElement>;
+  /** Elevate-Path subgroup (− / + deck-level buttons, PageDown / PageUp). */
+  private readonly terrainElevGroup: HTMLElement;
+  private readonly pathLiftValue: HTMLElement;
+  /** M9 advisory: Finances button (tooltip carries the live admission fee). */
+  private readonly financesButton: HTMLButtonElement;
+
   // --- M3/M5 coaster dock elements ---------------------------------------------
   private readonly coasterToggleButton: HTMLButtonElement;
   private readonly coasterPanel: HTMLElement;
@@ -585,6 +643,12 @@ export class HudOverlay {
   /** M7 T7.3: cached rendered objective pill (change-cached DOM writes). */
   private lastScenarioKey: string | null = null;
   private lastTool: ExpansionBuildToolMode | null = null;
+  // M10 T10.3 change caches (brush size / deck level / group visibility /
+  // admission-fee tooltip).
+  private lastTerrainBrush: TerrainBrushSize | null = null;
+  private lastPathLift: number | null = null;
+  private lastTerrainGroup: 'terrain' | 'path' | 'none' | null = null;
+  private lastEntryFee: number | null = null;
   private lastSpeed: SimSpeed | null = null;
   private lastRotation: BuildRotation | null = null;
   private lastCoasterActive: boolean | null = null;
@@ -621,6 +685,7 @@ export class HudOverlay {
     this.audioMuteButton = top.audioMuteButton;
     this.audioMuteLabel = top.audioMuteLabel;
     this.audioVolumeInput = top.audioVolumeInput;
+    this.financesButton = top.financesButton;
 
     const dock = this.buildToolDock(mount.bottom);
     this.toolButtons = dock.toolButtons;
@@ -628,6 +693,11 @@ export class HudOverlay {
     this.coasterToggleButton = dock.coasterToggleButton;
     this.objectiveGroup = dock.objectiveGroup;
     this.objectivePill = dock.objectivePill;
+    this.terrainToolGroup = dock.terrainToolGroup;
+    this.terrainBrushGroup = dock.terrainBrushGroup;
+    this.brushButtons = dock.brushButtons;
+    this.terrainElevGroup = dock.terrainElevGroup;
+    this.pathLiftValue = dock.pathLiftValue;
 
     const panel = this.buildCoasterPanel(mount.bottom);
     this.coasterPanel = panel.panel;
@@ -660,6 +730,7 @@ export class HudOverlay {
     audioMuteButton: HTMLButtonElement;
     audioMuteLabel: HTMLElement;
     audioVolumeInput: HTMLInputElement;
+    financesButton: HTMLButtonElement;
   } {
     const bar = document.createElement('div');
     bar.className = 'hud-bar';
@@ -702,6 +773,14 @@ export class HudOverlay {
       button.dataset.speed = String(speed);
       button.setAttribute('aria-pressed', 'false');
       button.setAttribute('aria-label', SPEED_ARIA_LABELS[speed]);
+      // M10 T10.3: Space toggles pause/resume — expose the shortcut on the
+      // Pause button so keyboard users can discover it (main.ts owns the key).
+      if (speed === 0) {
+        button.setAttribute('aria-keyshortcuts', 'Space');
+        button.title = 'Pause simulation (Space)';
+      } else {
+        button.title = `Simulation speed ${SPEED_LABELS[speed]}`;
+      }
       button.innerHTML =
         (speed === 0 ? ICONS.pause : '') +
         `<span class="btn-label">${SPEED_LABELS[speed]}</span>`;
@@ -877,6 +956,23 @@ export class HudOverlay {
     audioGroup.append(audioMuteButton, volumeLabel, volumeInput);
     bar.append(this.makeSeparator(), audioGroup);
 
+    // M10 T10.3: Guide button — reopens the four-step onboarding card
+    // (src/ui/TutorialGuide.ts). Appended LAST (after the audio group) so the
+    // existing toolbar button order — and its e2e selectors — stays intact.
+    const guideButton = document.createElement('button');
+    guideButton.type = 'button';
+    guideButton.id = 'guide-button';
+    guideButton.dataset.action = 'tutorial';
+    guideButton.setAttribute('aria-controls', 'tutorial-card');
+    guideButton.title = 'Reopen the onboarding guide (four steps)';
+    guideButton.innerHTML = ICONS.guide + '<span class="btn-label">Guide</span>';
+    guideButton.addEventListener(
+      'click',
+      () => this.handlers.onTutorialGuideRequested(),
+      listenerOptions,
+    );
+    bar.append(this.makeSeparator(), guideButton);
+
     top.replaceChildren(bar);
     return {
       cashValue,
@@ -889,6 +985,7 @@ export class HudOverlay {
       audioMuteButton,
       audioMuteLabel: audioMuteButton.querySelector<HTMLElement>('.btn-label')!,
       audioVolumeInput: volumeInput,
+      financesButton,
     };
   }
 
@@ -928,6 +1025,12 @@ export class HudOverlay {
     coasterToggleButton: HTMLButtonElement;
     objectiveGroup: HTMLElement;
     objectivePill: HTMLElement;
+    /** M10 T10.3: contextual brush/deck row + its child references. */
+    terrainToolGroup: HTMLElement;
+    terrainBrushGroup: HTMLElement;
+    brushButtons: Map<TerrainBrushSize, HTMLButtonElement>;
+    terrainElevGroup: HTMLElement;
+    pathLiftValue: HTMLElement;
   } {
     const bar = document.createElement('div');
     bar.className = 'hud-bar';
@@ -969,6 +1072,98 @@ export class HudOverlay {
       if (index > 0) bar.append(this.makeSeparator());
       bar.append(this.buildToolCategory(category.label, category.tools, buttons));
     });
+
+    // M10 T10.3: contextual terrain/path controls (hidden unless Raise,
+    // Lower or Path is the active tool — `update()` toggles the row):
+    //   • Brush size group — 1×1 / 2×2 / 3×3 toggle buttons (keys 1/2/3).
+    //     Atomic: one $20 terrain edit per click regardless of footprint.
+    //   • Elevate Path group — − / + deck-level buttons (PageDown / PageUp)
+    //     setting the target path-node level ($15 base + $10 per level above
+    //     the tile's ground path elevation).
+    const terrainGroup = document.createElement('div');
+    terrainGroup.className = 'hud-cat hud-group--terrain-tools';
+    terrainGroup.hidden = true;
+
+    const brushCaption = document.createElement('span');
+    brushCaption.className = 'hud-cat-label';
+    brushCaption.setAttribute('aria-hidden', 'true');
+    brushCaption.textContent = 'Brush';
+    const brushGroup = document.createElement('div');
+    brushGroup.className = 'hud-brush-group';
+    brushGroup.setAttribute('role', 'group');
+    brushGroup.setAttribute('aria-label', 'Terrain brush size');
+    const brushButtons = new Map<TerrainBrushSize, HTMLButtonElement>();
+    for (const size of TERRAIN_BRUSH_SIZES) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'hud-button';
+      button.dataset.brush = String(size);
+      button.setAttribute(
+        'aria-pressed',
+        String(size === TERRAIN_BRUSH_DEFAULT_SIZE),
+      );
+      button.setAttribute('aria-keyshortcuts', String(size));
+      button.title =
+        `Terrain brush ${size}×${size} tiles (key ${size}) — ` +
+        `$${TERRAIN_EDIT_COST} per edit at any size`;
+      button.innerHTML =
+        `${size}×${size}<span class="hud-key" aria-hidden="true">${size}</span>`;
+      button.addEventListener(
+        'click',
+        () => this.handlers.onTerrainBrushSizeSelected(size),
+        listenerOptions,
+      );
+      brushGroup.append(button);
+      brushButtons.set(size, button);
+    }
+
+    const elevCaption = document.createElement('span');
+    elevCaption.className = 'hud-cat-label';
+    elevCaption.setAttribute('aria-hidden', 'true');
+    elevCaption.textContent = 'Elevate path';
+    const elevGroup = document.createElement('div');
+    elevGroup.className = 'hud-brush-group';
+    elevGroup.setAttribute('role', 'group');
+    elevGroup.setAttribute('aria-label', 'Path deck height');
+    const minusButton = document.createElement('button');
+    minusButton.type = 'button';
+    minusButton.className = 'hud-button';
+    minusButton.dataset.pathElev = '-1';
+    minusButton.setAttribute('aria-keyshortcuts', 'PageDown');
+    minusButton.setAttribute('aria-label', 'Lower path deck target one level');
+    minusButton.title =
+      'Lower the path deck target one level (Page Down) — ground level is $' +
+      BUILD_TOOL_COSTS.path;
+    minusButton.textContent = '−';
+    minusButton.addEventListener(
+      'click',
+      () => this.handlers.onPathElevationDelta(-1),
+      listenerOptions,
+    );
+    const liftValue = document.createElement('span');
+    liftValue.className = 'hud-lift-value';
+    liftValue.dataset.hud = 'path-lift';
+    liftValue.textContent = 'L0';
+    const plusButton = document.createElement('button');
+    plusButton.type = 'button';
+    plusButton.className = 'hud-button';
+    plusButton.dataset.pathElev = '1';
+    plusButton.setAttribute('aria-keyshortcuts', 'PageUp');
+    plusButton.setAttribute('aria-label', 'Raise path deck target one level');
+    plusButton.title =
+      'Raise the path deck target one level (Page Up) — +$' +
+      PATH_ELEVATION_COST_PER_LEVEL +
+      ' per level above ground';
+    plusButton.textContent = '+';
+    plusButton.addEventListener(
+      'click',
+      () => this.handlers.onPathElevationDelta(1),
+      listenerOptions,
+    );
+    elevGroup.append(minusButton, liftValue, plusButton);
+
+    terrainGroup.append(brushCaption, brushGroup, elevCaption, elevGroup);
+    bar.append(this.makeSeparator(), terrainGroup);
 
     bar.append(this.makeSeparator());
 
@@ -1037,7 +1232,7 @@ export class HudOverlay {
     const hint = document.createElement('p');
     hint.className = 'hud-hint';
     hint.innerHTML =
-      '<kbd>W A S D</kbd> or right-drag pan &nbsp;·&nbsp; <kbd>Q</kbd>/<kbd>E</kbd> rotate camera &nbsp;·&nbsp; <kbd>R</kbd> rotate build &nbsp;·&nbsp; scroll to zoom &nbsp;·&nbsp; click terrain to use the selected tool &nbsp;·&nbsp; Inspect a flat ride to price it &nbsp;·&nbsp; <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo track (coaster mode) &nbsp;·&nbsp; <kbd>Esc</kbd> exit coaster / booths';
+      '<kbd>W A S D</kbd> or right-drag pan &nbsp;·&nbsp; <kbd>Q</kbd>/<kbd>E</kbd> rotate camera &nbsp;·&nbsp; scroll or pinch to zoom &nbsp;·&nbsp; <kbd>Space</kbd> pause &nbsp;·&nbsp; <kbd>R</kbd> rotate build &nbsp;·&nbsp; <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> terrain brush size &nbsp;·&nbsp; <kbd>PgUp</kbd>/<kbd>PgDn</kbd> path deck height &nbsp;·&nbsp; Inspect a flat ride or guest &nbsp;·&nbsp; <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo track &nbsp;·&nbsp; <kbd>Esc</kbd> exit coaster / booths / cards';
 
     bottom.replaceChildren(bar, hint);
     return {
@@ -1046,6 +1241,11 @@ export class HudOverlay {
       coasterToggleButton: coasterToggle,
       objectiveGroup,
       objectivePill,
+      terrainToolGroup: terrainGroup,
+      terrainBrushGroup: brushGroup,
+      brushButtons,
+      terrainElevGroup: elevGroup,
+      pathLiftValue: liftValue,
     };
   }
 
@@ -1080,6 +1280,13 @@ export class HudOverlay {
       button.innerHTML =
         ICONS[tool] +
         `<span class="btn-label">${TOOL_LABELS[tool]}</span>${costChip}`;
+      // M10 T10.3: visible hover/focus tooltip — the action description plus
+      // the hotkey/cost facts (the cost chip stays visible on the face).
+      const baseTip =
+        cost > 0
+          ? `${TOOL_LABELS[tool]} — $${cost} per placement`
+          : `${TOOL_LABELS[tool]} — free`;
+      button.title = TOOL_TOOLTIPS[tool] ?? baseTip;
       button.addEventListener(
         'click',
         () => this.handlers.onToolSelected(tool),
@@ -1396,6 +1603,45 @@ export class HudOverlay {
       if (current !== String(pressed)) {
         button.setAttribute('aria-pressed', String(pressed));
       }
+    }
+
+    // --- M10 T10.3: terrain brush + path deck controls -----------------------
+    // The contextual row shows the brush group for Raise/Lower and the deck
+    // group for Path; everything else hides it. All writes change-cached.
+    const brushSize = state.terrainBrushSize ?? TERRAIN_BRUSH_DEFAULT_SIZE;
+    const liftLevels = state.pathLiftLevels ?? 0;
+    const terrainGroupTool: 'terrain' | 'path' | 'none' =
+      state.toolMode === 'raise' || state.toolMode === 'lower'
+        ? 'terrain'
+        : state.toolMode === 'path'
+          ? 'path'
+          : 'none';
+    if (terrainGroupTool !== this.lastTerrainGroup) {
+      this.lastTerrainGroup = terrainGroupTool;
+      this.terrainToolGroup.hidden = terrainGroupTool === 'none';
+      this.terrainBrushGroup.hidden = terrainGroupTool !== 'terrain';
+      this.terrainElevGroup.hidden = terrainGroupTool !== 'path';
+    }
+    if (brushSize !== this.lastTerrainBrush) {
+      this.lastTerrainBrush = brushSize;
+      for (const [size, button] of this.brushButtons) {
+        button.setAttribute('aria-pressed', String(size === brushSize));
+      }
+    }
+    if (liftLevels !== this.lastPathLift) {
+      this.lastPathLift = liftLevels;
+      this.pathLiftValue.textContent = `L${liftLevels}`;
+    }
+    // M9 advisory: surface the effective admission fee on the Finances
+    // button tooltip (change-cached; optional during the lock window).
+    if (
+      state.parkEntryFee !== undefined &&
+      state.parkEntryFee !== this.lastEntryFee
+    ) {
+      this.lastEntryFee = state.parkEntryFee;
+      this.financesButton.title =
+        `Finances & marketing — admission fee $${state.parkEntryFee}, ` +
+        'bank loan, monthly cash flow and campaigns';
     }
     if (state.buildRotation !== this.lastRotation) {
       const face = ROTATION_FACES[state.buildRotation];

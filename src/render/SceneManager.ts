@@ -14,6 +14,7 @@
  *   update(dt: number): void   // revision sync + resize + draw
  *   setThemePalette(palette: ThemePalette): void  // M7 (idempotent)
  *   pickTile(clientX, clientY): TileCoord | null
+ *   pickGuest(clientX, clientY): number | null   // M10 (visible instances only)
  *   dispose(): void
  *  M8 camera surface (on `scene.camera`, locked `RidePovView` contract):
  *   camera.setRidePov(active: boolean): void  // Ride POV toggle (idempotent;
@@ -58,6 +59,16 @@
  *    the water shimmer, the flat-ride idle sway / fountain jet pulse and the
  *    M8 Ride POV shake / cross-fades (cycle-driven rig motion still follows
  *    the simulation timers).
+ *  - Milestone 10 (T10.2): elevated path decks/railings/supports and the
+ *    multi-tile terrain-brush cursor are drawn by `ParkPropsMesh` from the
+ *    map's `ElevatedPathMap` surface; the OPTIONAL 9th constructor argument
+ *    `terrainTools?: TerrainToolView` (locked T10.0 renderer view, after
+ *    `theme`) drives the per-frame grounded brush highlight (no view → no
+ *    cursor, exact M9 rendering; all old 1–8 argument constructions are
+ *    unchanged). `pickTile` now raycasts elevated deck/ramp tops BEFORE the
+ *    terrain so clicks on bridges resolve to the deck tile, and `pickGuest`
+ *    resolves client coordinates to a VISIBLY rendered guest instance id.
+ *    Guest rendering follows the locked elevated `Guest.position` verbatim.
  *
  * The renderer only READS WorldMap/ParkMap/GuestView state; input handling
  * lives in Lane 3.
@@ -71,6 +82,7 @@ import type {
   ParkMap as ParkMapContract,
   RideParticleView,
   SceneryView,
+  TerrainToolView,
   ThemePalette,
   ThemePaletteView,
   TileCoord,
@@ -176,6 +188,12 @@ export class SceneManager {
   /** Scenery surface of `map` (non-null iff it implements SceneryView). */
   private readonly sceneryView: SceneryView | null;
   private readonly sceneryRenderer: SceneryRenderer | null;
+  /**
+   * Read-only M10 terrain-tool view supplied by Lane 3 as the OPTIONAL 9th
+   * argument (brush size / path elevation / hover tile; never mutated here).
+   * Drives `ParkPropsMesh.refreshSelection` each frame; null = no cursor.
+   */
+  private readonly terrainTools: TerrainToolView | null;
   private readonly particles: ParticleSystem | null;
   /** Cached `map.revision` used to re-seed steam emitters when stalls change. */
   private lastPropRevision = -1;
@@ -241,6 +259,19 @@ export class SceneManager {
     staff?: ParkManagementView,
     theme?: ThemePaletteView,
   );
+  /** M10 surface: adds the optional read-only terrain-tool view (T10.2
+   * brush cursor / path-elevation preview; absent = exact M9 rendering). */
+  constructor(
+    container: HTMLElement,
+    map: ParkMapContract,
+    guests?: GuestView,
+    coasterView?: CoasterRenderView,
+    operations?: RideParticleView,
+    flatRides?: FlatRideView,
+    staff?: ParkManagementView,
+    theme?: ThemePaletteView,
+    terrainTools?: TerrainToolView,
+  );
   constructor(
     container: HTMLElement,
     map: WorldMapContract,
@@ -250,6 +281,7 @@ export class SceneManager {
     flatRides?: FlatRideView,
     staff?: ParkManagementView,
     theme?: ThemePaletteView,
+    terrainTools?: TerrainToolView,
   ) {
     this.container = container;
     this.map = map;
@@ -261,6 +293,7 @@ export class SceneManager {
     this.management = staff ?? null;
     this.sceneryView = asSceneryView(map);
     this.themeView = theme ?? null;
+    this.terrainTools = terrainTools ?? null;
     this.themePalette = theme?.themePalette ?? DEFAULT_PALETTE;
     this.reducedMotion = prefersReducedMotion();
 
@@ -407,6 +440,11 @@ export class SceneManager {
     if (this.props && this.parkMap && this.management) {
       this.props.refreshLitter(this.parkMap, this.management);
     }
+    // M10: grounded multi-tile brush cursor / path-elevation ghost (only
+    // when Lane 3 wired the optional TerrainToolView; strictly read-only).
+    if (this.props && this.parkMap && this.terrainTools) {
+      this.props.refreshSelection(this.parkMap, this.terrainTools);
+    }
     if (this.particles && this.management) {
       this.particles.pollBreakdowns(this.management, dt);
     }
@@ -421,7 +459,10 @@ export class SceneManager {
   // ---------------------------------------------------------------------------
 
   /**
-   * Raycast client (CSS px) coordinates onto the terrain surface.
+   * Raycast client (CSS px) coordinates onto the diorama. M10: elevated
+   * path DECKS and ramp aprons are raycast alongside the terrain/water so a
+   * click on top of a bridge resolves to the deck's tile (nearest hit wins)
+   * instead of raycasting through to the ground below.
    * @returns the tile under the pointer, or null when off-map / not on terrain.
    */
   pickTile(clientX: number, clientY: number): TileCoord | null {
@@ -433,13 +474,41 @@ export class SceneManager {
       -((clientY - rect.top) / rect.height) * 2 + 1,
     );
     this.raycaster.setFromCamera(this.pointerNdc, this.camera.perspective);
-    const hits = this.raycaster.intersectObjects(
-      [this.terrain.top, this.terrain.water],
-      false,
-    );
+    const targets: THREE.Object3D[] = [
+      ...(this.props ? this.props.getPickableMeshes() : []),
+      this.terrain.top,
+      this.terrain.water,
+    ];
+    const hits = this.raycaster.intersectObjects(targets, false);
     const hit = hits[0];
     if (!hit) return null;
+    if (this.props) {
+      const deckTile = this.props.pickDeckTile(hit);
+      if (deckTile) return deckTile;
+    }
     return this.map.worldToTile(hit.point.x, hit.point.z);
+  }
+
+  /**
+   * M10 (T10.2) guest drill-down picking: raycast client (CSS px)
+   * coordinates against the VISIBLY rendered guest instances (this frame's
+   * compaction-packed bodies/heads; hidden 'riding' guests are never
+   * pickable). The nearest guest instance ALONG the ray wins; terrain/deck
+   * occlusion is intentionally NOT tested, so a partially hidden guest stays
+   * clickable (matches Guest Inspector UX intent).
+   * @returns the clicked guest's id, or null when nothing was hit (or no
+   *   guest view was wired into this scene).
+   */
+  pickGuest(clientX: number, clientY: number): number | null {
+    if (this.disposed || !this.guestRenderer || !this.guests) return null;
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return null;
+    this.pointerNdc.set(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1,
+    );
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera.perspective);
+    return this.guestRenderer.pickGuest(this.raycaster);
   }
 
   // ---------------------------------------------------------------------------

@@ -37,6 +37,7 @@ import {
   type CoasterTrain,
   type EconomyManager as EconomyManagerContract,
   type GridPos,
+  type InspectableGuestManager,
   type RideEntranceExit,
   type RideFacilityPosition,
   type RideGuestManager as RideGuestManagerContract,
@@ -51,6 +52,19 @@ import { validateOperationsSnapshot } from '../sim/SaveValidation.ts';
 /** True for the M4 guest states owned by CoasterOperations. */
 function isRideBoundState(state: string): boolean {
   return state === 'to-ride' || state === 'in-queue' || state === 'boarding' || state === 'riding';
+}
+
+/** Records an actual ride-ticket credit on a guest manager when it exposes M10 accounting. */
+function recordGuestPayment(
+  guests: RideGuestManagerContract | null,
+  guestId: number,
+  amount: number,
+): void {
+  if (guests === null) return;
+  const recorder = guests as unknown as Partial<InspectableGuestManager>;
+  if (typeof recorder.recordGuestPayment === 'function') {
+    recorder.recordGuestPayment(guestId, 'ride-ticket', amount);
+  }
 }
 
 /** Immutable snapshot of a `TrainStats` record. */
@@ -631,6 +645,7 @@ export class CoasterOperations implements SaveableCoasterOperations {
               guests !== null && guests.boardRideGuest(guestId, rideId, batchId);
             if (boardedOk) {
               this.economy.earn(RIDE_TICKET_PRICE, 'ride-ticket', RIDE_TICKET_LABEL);
+              recordGuestPayment(guests, guestId, RIDE_TICKET_PRICE);
               this.statBoardings += 1;
               this.statRevenue += RIDE_TICKET_PRICE;
               boarded.push(guestId);

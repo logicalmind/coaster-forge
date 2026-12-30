@@ -26,6 +26,7 @@ import {
   GUEST_DEFAULT_SEED,
   GUEST_LITTER_CHANCE_PER_SECOND,
   GUEST_MAX_COUNT,
+  GUEST_PAYMENT_KINDS,
   GUEST_THOUGHT_LOG_MAX,
   GUEST_THOUGHT_TOP_DEFAULT,
   GUEST_VOMIT_CHANCE_PER_SECOND,
@@ -51,13 +52,15 @@ import {
   type GridPos,
   type Guest,
   type GuestManagerOptions,
+  type GuestPaymentKind,
+  type GuestSnapshot,
   type GuestState,
   type GuestThought,
   type GuestThoughtSentiment,
   type GuestThoughtSource,
+  type InspectableGuestManager,
   type LitterItem,
   type LitterType,
-  type MarketingGuestManager as MarketingGuestManagerContract,
   type MarketingView,
   type ParkMap,
   type RideAffinity,
@@ -289,7 +292,7 @@ function headingBetween(from: GridPos, to: GridPos): BuildRotation {
  * Deterministic fixed-tick guest simulation implementing the `GuestManager`
  * contract. Construct with `new GuestManager(map, economy, options?)`.
  */
-export class GuestManager implements MarketingGuestManagerContract {
+export class GuestManager implements InspectableGuestManager {
   private readonly map: ParkMap;
   private readonly economy: EconomyManagerContract;
   /** Optional scenery view when the map implements ParkExpansionMap (T5.1). */
@@ -324,6 +327,9 @@ export class GuestManager implements MarketingGuestManagerContract {
 
   /** Active guests in stable creation order. */
   private readonly guests: InternalGuest[] = [];
+
+  /** Per-guest actual-transaction cash records (0 at spawn; cleared on reset). */
+  private readonly guestCash = new Map<number, number>();
 
   /** Cached connected-component of the entrance, keyed by map revision. */
   private reachabilityRevision = -1;
@@ -392,6 +398,114 @@ export class GuestManager implements MarketingGuestManagerContract {
       if (guest.id === id) return guest;
     }
     return null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 10 — InspectableGuestManager: snapshots & actual guest cash
+  // ---------------------------------------------------------------------------
+
+  /** Fresh frozen snapshot for one active guest, or null unknown/exited/invalid. */
+  getGuestSnapshot(id: number): GuestSnapshot | null {
+    if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) return null;
+    const guest = this.findGuest(id);
+    if (guest === null) return null;
+    return this.buildGuestSnapshot(guest);
+  }
+
+  /** Fresh frozen snapshots of all active guests in creation/array order. */
+  getGuestSnapshots(): readonly GuestSnapshot[] {
+    const snapshots = this.guests.map((guest) => this.buildGuestSnapshot(guest));
+    return Object.freeze(snapshots);
+  }
+
+  /**
+   * Accounts one guest's actual positive ledger payment. Pure guest cash
+   * accounting: never mutates economy/ledger, needs, state or PRNG.
+   */
+  recordGuestPayment(guestId: number, kind: GuestPaymentKind, amount: number): boolean {
+    if (typeof guestId !== 'number' || !Number.isInteger(guestId) || guestId <= 0) return false;
+    if (typeof kind !== 'string' || !(GUEST_PAYMENT_KINDS as readonly string[]).includes(kind)) {
+      return false;
+    }
+    if (typeof amount !== 'number' || !Number.isFinite(amount) || !Number.isInteger(amount) || amount <= 0) {
+      return false;
+    }
+    const guest = this.findGuest(guestId);
+    if (guest === null) return false;
+    this.guestCash.set(guestId, (this.guestCash.get(guestId) ?? 0) + amount);
+    return true;
+  }
+
+  private buildGuestSnapshot(guest: InternalGuest): GuestSnapshot {
+    const thoughts = this.thoughts.filter((thought) => thought.guestId === guest.id);
+    const position = Object.freeze({
+      x: guest.position.x,
+      y: guest.position.y,
+      z: guest.position.z,
+    });
+    const tile = Object.freeze({ x: guest.tile.x, z: guest.tile.z });
+    const needs = Object.freeze({
+      happiness: guest.needs.happiness,
+      hunger: guest.needs.hunger,
+      thirst: guest.needs.thirst,
+      nausea: guest.needs.nausea,
+      energy: guest.needs.energy,
+    });
+    return Object.freeze({
+      id: guest.id,
+      state: guest.state,
+      position,
+      tile,
+      heading: guest.heading,
+      needs,
+      cash: this.guestCash.get(guest.id) ?? 0,
+      targetStallId: guest.targetStallId,
+      targetRideId: guest.targetRideId,
+      targetFlatRideId: guest.targetFlatRideId,
+      targetSceneryId: guest.targetSceneryId,
+      queuePosition: guest.queuePosition,
+      boardingBatchId: guest.boardingBatchId,
+      boardingSlot: guest.boardingSlot,
+      ridesCompleted: guest.ridesCompleted,
+      flatRidesCompleted: guest.flatRidesCompleted,
+      rideAffinity: guest.rideAffinity,
+      thoughts: Object.freeze(thoughts.slice(-GUEST_THOUGHT_LOG_MAX)),
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Path-node elevation helper (M10)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * World-height elevation level for a tile. A raised path deck uses its
+   * canonical node elevation, but legacy ground paths (including sloped ground
+   * fractions and terrain above the capped path level) stay at the exact
+   * tile-mean elevation they had before elevated paths existed.
+   */
+  private pathElevationAt(x: number, z: number): number {
+    const tileElevation = this.map.getTileElevation(x, z);
+    const candidate = this.map as Partial<{
+      getPathElevation(x: number, z: number): number | null;
+      getGroundPathElevation(x: number, z: number): number | null;
+    }>;
+    if (
+      typeof candidate.getPathElevation === 'function' &&
+      typeof candidate.getGroundPathElevation === 'function'
+    ) {
+      const nodeElevation = candidate.getPathElevation(x, z);
+      const groundPathElevation = candidate.getGroundPathElevation(x, z);
+      if (
+        typeof nodeElevation === 'number' &&
+        Number.isFinite(nodeElevation) &&
+        typeof groundPathElevation === 'number' &&
+        Number.isFinite(groundPathElevation) &&
+        nodeElevation > groundPathElevation
+      ) {
+        return nodeElevation;
+      }
+    }
+    return tileElevation ?? 0;
   }
 
   // ---------------------------------------------------------------------------
@@ -877,6 +991,7 @@ export class GuestManager implements MarketingGuestManagerContract {
         guest.tile.x === entrance.x && guest.tile.z === entrance.z && guest.pathIndex >= guest.path.length;
       const gone = guest.state === 'leaving' && reachedEntrance;
       if (!gone) this.guests[write++] = guest;
+      else this.guestCash.delete(guest.id);
     }
     this.guests.length = write;
 
@@ -903,6 +1018,7 @@ export class GuestManager implements MarketingGuestManagerContract {
     this.nextGuestId = 1;
     this.spawnTimer = 0;
     this.guests.length = 0;
+    this.guestCash.clear();
     this.litter.length = 0;
     this.nextLitterId = 1;
     this.thoughts.length = 0;
@@ -1060,7 +1176,8 @@ export class GuestManager implements MarketingGuestManagerContract {
     hideInternalGuestFields(guest);
     this.placeAtTileCenter(guest, entrance.x, entrance.z);
     this.guests.push(guest);
-    this.chargeAdmission();
+    this.guestCash.set(id, 0);
+    this.chargeAdmission(id);
     return true;
   }
 
@@ -1298,8 +1415,8 @@ export class GuestManager implements MarketingGuestManagerContract {
       } else {
         guest.moveProgress += remaining;
         remaining = 0;
-        const fromElevation = this.map.getTileElevation(guest.tile.x, guest.tile.z) ?? 0;
-        const toElevation = this.map.getTileElevation(next.x, next.z) ?? 0;
+        const fromElevation = this.pathElevationAt(guest.tile.x, guest.tile.z);
+        const toElevation = this.pathElevationAt(next.x, next.z);
         const t = guest.moveProgress;
         guest.position.x = guest.tile.x + TILE_SIZE / 2 + (next.x - guest.tile.x) * t;
         guest.position.z = guest.tile.z + TILE_SIZE / 2 + (next.z - guest.tile.z) * t;
@@ -1314,7 +1431,7 @@ export class GuestManager implements MarketingGuestManagerContract {
   }
 
   private placeAtTileCenter(guest: InternalGuest, x: number, z: number): void {
-    const elevation = this.map.getTileElevation(x, z) ?? 0;
+    const elevation = this.pathElevationAt(x, z);
     guest.position.x = x + TILE_SIZE / 2;
     guest.position.z = z + TILE_SIZE / 2;
     guest.position.y = elevation * ELEVATION_UNIT;
@@ -1485,6 +1602,7 @@ export class GuestManager implements MarketingGuestManagerContract {
       const price = this.stallSalePrice(stall.type);
       if (price > 0) {
         this.economy.earn(price, 'stall-sale', STALL_SALE_LABELS[stall.type]);
+        this.recordGuestPayment(guest.id, 'stall-sale', price);
       }
       if (stall.type === 'burger') {
         this.appendThought(guest.id, 'That burger hit the spot!', 'positive', 'stall');
@@ -1561,7 +1679,7 @@ export class GuestManager implements MarketingGuestManagerContract {
   }
 
   /** Charges exactly one admission fee for a successfully spawned guest. */
-  private chargeAdmission(): void {
+  private chargeAdmission(guestId: number): void {
     const finance = this.financeView;
     if (finance === null) return;
     const rawFee = finance.parkEntryFee;
@@ -1573,10 +1691,19 @@ export class GuestManager implements MarketingGuestManagerContract {
       collectAdmissionFee?: (feeOverride?: number) => number;
     };
     if (typeof withCollector.collectAdmissionFee === 'function') {
-      withCollector.collectAdmissionFee(fee);
+      const credited = withCollector.collectAdmissionFee(fee);
+      if (
+        typeof credited === 'number' &&
+        Number.isFinite(credited) &&
+        Number.isInteger(credited) &&
+        credited > 0
+      ) {
+        this.recordGuestPayment(guestId, 'admission', credited);
+      }
     } else if (fee > 0) {
       const ledger = this.economy as unknown as FinanceManager;
       ledger.earn(fee, 'admission', PARK_ADMISSION_LABEL);
+      this.recordGuestPayment(guestId, 'admission', fee);
     }
   }
 
