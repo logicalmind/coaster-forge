@@ -56,7 +56,8 @@ test.describe('CoasterForge WebGL & HUD Smoke Tests', () => {
   });
 
   test('opens ride controls from a completed blueprint without Escape', async ({ page }) => {
-    await page.setViewportSize({ width: 1280, height: 800 });
+    // Use a roomy desktop here; the separate mobile test covers the compact HUD.
+    await page.setViewportSize({ width: 1600, height: 1000 });
     await page.goto('/');
     await page.getByRole('button', { name: 'Skip tour' }).click();
     await page.locator('button[data-action="coaster"]').click();
@@ -69,25 +70,31 @@ test.describe('CoasterForge WebGL & HUD Smoke Tests', () => {
     // preview to find a legal tile that isn't covered by an overlay.
     const guide = page.locator('[data-hud="coaster-guide"]');
     let placement: { x: number; y: number } | undefined;
-    for (const y of [245, 280, 315, 350]) {
-      for (const x of [460, 530, 600, 660, 730, 800]) {
-        const onCanvas = await page.evaluate(
-          ({ x, y }) => document.elementFromPoint(x, y)?.tagName === 'CANVAS',
-          { x, y },
-        );
-        if (!onCanvas) continue;
+    const sampled: string[] = [];
+    for (const y of [308, 350, 400, 450]) {
+      for (const x of [575, 650, 725, 800, 875, 950, 1025, 1100]) {
+        const target = await page.evaluate(({ x, y }) => {
+          const el = document.elementFromPoint(x, y);
+          return el?.closest('.hud-bar')?.className ?? el?.tagName;
+        }, { x, y });
+        if (target !== 'CANVAS') {
+          sampled.push(`${x},${y}: ${target}`);
+          continue;
+        }
         await page.mouse.move(x, y);
         await page.evaluate(() => new Promise<void>((resolve) => {
           requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
         }));
-        if ((await guide.textContent())?.includes('Ready to place')) {
+        const preview = await guide.textContent();
+        if (preview?.includes('Ready to place')) {
           placement = { x, y };
           break;
         }
+        sampled.push(`${x},${y}: ${preview}`);
       }
       if (placement) break;
     }
-    expect(placement, 'The blueprint picker should leave a legal tile reachable').toBeDefined();
+    expect(placement, `No legal blueprint tile found:\n${sampled.join('\n')}`).toBeDefined();
     await page.mouse.click(placement!.x, placement!.y);
     await expect(status).toHaveText(/^Meadow Runner built at \d+, \d+ facing north — \$1,530 charged\.$/);
     const controls = page.getByRole('button', { name: 'Ride controls', exact: true });
