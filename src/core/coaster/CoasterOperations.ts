@@ -30,9 +30,9 @@ import {
   RIDE_STALL_RECOVERY_SECONDS,
   RIDE_TICKET_LABEL,
   RIDE_TICKET_PRICE,
-  type BreakdownCoasterOperations,
   type BuildRotation,
   type Coaster,
+  type CoasterOperationsSnapshot,
   type CoasterPhysics as CoasterPhysicsContract,
   type CoasterTrain,
   type EconomyManager as EconomyManagerContract,
@@ -43,8 +43,10 @@ import {
   type RideMap as RideMapContract,
   type RidePhase,
   type RideStats,
+  type SaveableCoasterOperations,
   type TrainStats,
 } from '../types.ts';
+import { validateOperationsSnapshot } from '../sim/SaveValidation.ts';
 
 /** True for the M4 guest states owned by CoasterOperations. */
 function isRideBoundState(state: string): boolean {
@@ -66,7 +68,7 @@ function snapshotTrainStats(stats: TrainStats): TrainStats {
  * entrance/exit booth pair. Construct with
  * `new CoasterOperations(map, economy, physics)`.
  */
-export class CoasterOperations implements BreakdownCoasterOperations {
+export class CoasterOperations implements SaveableCoasterOperations {
   private readonly map: RideMapContract;
   private readonly economy: EconomyManagerContract;
   private readonly physics: CoasterPhysicsContract;
@@ -433,6 +435,69 @@ export class CoasterOperations implements BreakdownCoasterOperations {
     this.brokenDownValue = false;
     this.resumeOpenValue = false;
     this.brokenRideIdValue = null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 7 — snapshot save/load
+  // ---------------------------------------------------------------------------
+
+  /** Plain independent snapshot of durable cumulative stats only. */
+  exportOperationsSnapshot(): CoasterOperationsSnapshot {
+    const s = this.statsView;
+    const last = s.lastRideStats;
+    return {
+      stats: {
+        boardings: s.boardings,
+        completedRides: s.completedRides,
+        ridersCompleted: s.ridersCompleted,
+        abortedRiders: s.abortedRiders,
+        revenue: s.revenue,
+        stalledRuns: s.stalledRuns,
+        lastRideRiders: s.lastRideRiders,
+        lastRideDurationSeconds: s.lastRideDurationSeconds,
+        lastRideStats:
+          last === null
+            ? null
+            : {
+                maxSpeed: last.maxSpeed,
+                maxDrop: last.maxDrop,
+                airtimeSeconds: last.airtimeSeconds,
+                maxLateralG: last.maxLateralG,
+              },
+      },
+    };
+  }
+
+  /**
+   * Validates stats, resets live operations (closed/idle, empty queues, parked
+   * train, event counters zeroed, batch id 1, broken flag clear), then restores
+   * exact cumulative stats. Invalid input returns false with no mutation.
+   */
+  importOperationsSnapshot(snapshot: CoasterOperationsSnapshot): boolean {
+    const issue = validateOperationsSnapshot(snapshot);
+    if (issue !== null) return false;
+    const snap = snapshot as CoasterOperationsSnapshot;
+
+    this.reset();
+    const s = snap.stats;
+    this.statBoardings = s.boardings;
+    this.statCompletedRides = s.completedRides;
+    this.statRidersCompleted = s.ridersCompleted;
+    this.statAbortedRiders = s.abortedRiders;
+    this.statRevenue = s.revenue;
+    this.statStalledRuns = s.stalledRuns;
+    this.statLastRideRiders = s.lastRideRiders;
+    this.statLastRideDurationSeconds = s.lastRideDurationSeconds;
+    this.statLastRideStats =
+      s.lastRideStats === null
+        ? null
+        : Object.freeze({
+            maxSpeed: s.lastRideStats.maxSpeed,
+            maxDrop: s.lastRideStats.maxDrop,
+            airtimeSeconds: s.lastRideStats.airtimeSeconds,
+            maxLateralG: s.lastRideStats.maxLateralG,
+          });
+    return true;
   }
 
   // ---------------------------------------------------------------------------

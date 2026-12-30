@@ -20,28 +20,59 @@
  * geometry churn — and skips everything under reduced-motion preferences.
  * `'ride-entrance'` / `'ride-exit'` booth tiles get distinct pale pad colors
  * so booth footprints read clearly beneath the procedural booth meshes.
+ *
+ * Milestone 7 (T7.2): `ThemePalette` support. All terrain/water/earth colors
+ * come from the locked `THEME_PALETTES` table in `src/core/types.ts` (single
+ * source of truth). `setThemePalette(palette)` is idempotent and MUST refresh
+ * the vertex-colored surface + tinted materials even when `map.revision` is
+ * unchanged (scenario switches/save loads bump revision separately, but the
+ * palette can also change in isolation). The class keeps a read-only
+ * reference to the last map for palette-only rebuilds; core state is never
+ * mutated.
  */
 
 import * as THREE from 'three';
-import type { WorldMap as WorldMapContract } from '../../core/types.ts';
+import type {
+  ThemePalette,
+  ThemePaletteColors,
+  WorldMap as WorldMapContract,
+} from '../../core/types.ts';
 import {
   ELEVATION_UNIT,
+  THEME_PALETTES,
   WATER_LEVEL_Y,
 } from '../../core/types.ts';
 
 /** World Y of the cutaway base underside. */
 const BASE_BOTTOM_Y = -2.0;
 
-// Palette (AGENTS.md §3) -------------------------------------------------------
-const COLOR_GRASS_A = new THREE.Color(0x56b870);
-const COLOR_GRASS_B = new THREE.Color(0x4ea866);
-const COLOR_DIRT = new THREE.Color(0x8c6d53);
-const COLOR_SAND = new THREE.Color(0xe6d19f);
-const COLOR_LAKEBED = new THREE.Color(0xb59a6b);
-const COLOR_PATH = new THREE.Color(0xe2e8f0);
-const COLOR_WATER = new THREE.Color(0x38bdf8);
-const COLOR_EARTH = new THREE.Color(0x4a3728);
-/** Pale service pads under ride entrance/exit booths (M4). */
+// Palette (AGENTS.md §3 / locked THEME_PALETTES table) -------------------------
+/** TerrainMesh-side THREE.Color view of a locked `ThemePaletteColors` row. */
+interface PaletteColors {
+  readonly grassA: THREE.Color;
+  readonly grassB: THREE.Color;
+  readonly dirt: THREE.Color;
+  readonly sand: THREE.Color;
+  readonly lakebed: THREE.Color;
+  readonly water: THREE.Color;
+  readonly earth: THREE.Color;
+  readonly path: THREE.Color;
+}
+
+function toPaletteColors(theme: ThemePaletteColors): PaletteColors {
+  return {
+    grassA: new THREE.Color(theme.grassA),
+    grassB: new THREE.Color(theme.grassB),
+    dirt: new THREE.Color(theme.dirt),
+    sand: new THREE.Color(theme.sand),
+    lakebed: new THREE.Color(theme.lakebed),
+    water: new THREE.Color(theme.water),
+    earth: new THREE.Color(theme.earth),
+    path: new THREE.Color(theme.path),
+  };
+}
+
+/** Pale service pads under ride entrance/exit booths (M4; palette-agnostic). */
 const COLOR_RIDE_ENTRANCE_PAD = new THREE.Color(0xbfdbfe);
 const COLOR_RIDE_EXIT_PAD = new THREE.Color(0x99f6e4);
 
@@ -53,10 +84,7 @@ const WATER_EMISSIVE_SWING = 0.1;
 /** Vertical swell of the water plane (world units; plane verts stay flat). */
 const WATER_SWELL_Y = 0.012;
 
-/** Slightly darken a scratch color by `amount` (0..1) toward the earth tone. */
-function shade(out: THREE.Color, base: THREE.Color, amount: number): THREE.Color {
-  return out.copy(base).lerp(COLOR_EARTH, amount);
-}
+
 
 export class TerrainMesh {
   readonly group = new THREE.Group();
@@ -82,7 +110,17 @@ export class TerrainMesh {
 
   private readonly scratchColor = new THREE.Color();
 
-  constructor(map: WorldMapContract) {
+  /** Active theme (M7); `temperate` reproduces the locked M1–M6 look. */
+  private palette: ThemePalette;
+  /** THREE.Color view of `THEME_PALETTES[this.palette]` (rebuilt on change). */
+  private colors: PaletteColors;
+  /** Read-only handle on the last-built map for palette-only rebuilds. */
+  private lastMap: WorldMapContract;
+
+  constructor(map: WorldMapContract, palette: ThemePalette = 'temperate') {
+    this.palette = palette;
+    this.colors = toPaletteColors(THEME_PALETTES[palette]);
+    this.lastMap = map;
     this.topMaterial = new THREE.MeshStandardMaterial({
       vertexColors: true,
       flatShading: true,
@@ -90,18 +128,18 @@ export class TerrainMesh {
       metalness: 0.1,
     });
     this.waterMaterial = new THREE.MeshStandardMaterial({
-      color: COLOR_WATER,
+      color: this.colors.water.clone(),
       transparent: true,
       opacity: WATER_BASE_OPACITY,
       roughness: 0.35,
       metalness: 0.1,
       depthWrite: false,
       // Emissive tint driven per-frame by animate() for the M4 shimmer.
-      emissive: COLOR_WATER.clone(),
+      emissive: this.colors.water.clone(),
       emissiveIntensity: WATER_EMISSIVE_BASE,
     });
     this.baseMaterial = new THREE.MeshStandardMaterial({
-      color: COLOR_EARTH,
+      color: this.colors.earth.clone(),
       roughness: 0.9,
       metalness: 0.0,
       side: THREE.DoubleSide,
@@ -124,13 +162,46 @@ export class TerrainMesh {
     this.rebuild(map);
   }
 
+  /** Active palette (read-only accessor for the scene layer). */
+  get themePalette(): ThemePalette {
+    return this.palette;
+  }
+
   /**
    * Rebuild geometry iff `map.revision` changed since the last build.
+   * A different map instance at an equal revision number (in-place park
+   * replacement / save-load edge cases) also forces a rebuild so stale
+   * visuals can never survive a park swap.
    * @returns true when geometry was regenerated.
    */
   refresh(map: WorldMapContract): boolean {
-    if (map.revision === this.revision) return false;
+    if (map === this.lastMap && map.revision === this.revision) return false;
     this.rebuild(map);
+    return true;
+  }
+
+  /**
+   * Switch the active `ThemePalette` (M7). Idempotent: no-op when unchanged.
+   * On change, retints the water/earth materials and regenerates the
+   * vertex-colored surface mesh from the last-built map EVEN IF
+   * `map.revision` is unchanged (locked T7.2 contract). Disposes the old
+   * surface geometry via `swapGeometry`.
+   * @returns true when the palette actually changed (and visuals refreshed).
+   */
+  setThemePalette(palette: ThemePalette): boolean {
+    if (palette === this.palette) return false;
+    this.palette = palette;
+    this.colors = toPaletteColors(THEME_PALETTES[palette]);
+    // Material-tinted layers refresh in place (no geometry attribute holds
+    // these colors): water surface/emissive and the cutaway earth walls.
+    this.waterMaterial.color.copy(this.colors.water);
+    this.waterMaterial.emissive.copy(this.colors.water);
+    this.baseMaterial.color.copy(this.colors.earth);
+    // Vertex-colored surface must be regenerated from the palette — palette
+    // colors are baked into the `color` attribute, so revision equality is
+    // deliberately ignored here.
+    this.swapGeometry(this.top, this.buildTopGeometry(this.lastMap));
+    this.revision = this.lastMap.revision;
     return true;
   }
 
@@ -167,6 +238,7 @@ export class TerrainMesh {
   // ---------------------------------------------------------------------------
 
   private rebuild(map: WorldMapContract): void {
+    this.lastMap = map;
     this.revision = map.revision;
     this.swapGeometry(this.top, this.buildTopGeometry(map));
     this.swapGeometry(this.water, this.buildWaterGeometry(map));
@@ -232,21 +304,24 @@ export class TerrainMesh {
     surface: string,
     occupancy: string,
   ): THREE.Color {
-    if (occupancy === 'path') return COLOR_PATH;
+    if (occupancy === 'path') return this.colors.path;
     if (occupancy === 'ride-entrance') return COLOR_RIDE_ENTRANCE_PAD;
     if (occupancy === 'ride-exit') return COLOR_RIDE_EXIT_PAD;
     switch (surface) {
       case 'dirt':
-        return COLOR_DIRT;
+        return this.colors.dirt;
       case 'sand':
-        return COLOR_SAND;
+        return this.colors.sand;
       case 'water':
         // Lake bed under the translucent water plane.
-        return shade(this.scratchColor, COLOR_LAKEBED, 0.25);
+        return this.scratchColor
+          .copy(this.colors.lakebed)
+          .lerp(this.colors.earth, 0.25);
       case 'grass':
       default: {
-        // Checkerboard grass with a faint height tint for readability.
-        const base = (tx + tz) % 2 === 0 ? COLOR_GRASS_A : COLOR_GRASS_B;
+        // Checkerboard grass on the active theme's twin greens.
+        const base =
+          (tx + tz) % 2 === 0 ? this.colors.grassA : this.colors.grassB;
         return this.scratchColor.copy(base);
       }
     }

@@ -15,19 +15,31 @@
  *   • `StaffManager` (src/core/staff)         — M6 staff AI, wages, ride
  *     breakdowns/dispatch/repairs, handyman litter patrol and the cached
  *     0–999 park rating (Lane 1, T6.1)
+ *   • `ResearchManager` (src/core/economy)    — M7 monthly R&D funding,
+ *     points and deterministic unlocks (Lane 1, T7.1)
+ *   • `ScenarioManager` (src/core/scenarios)  — M7 scenario lifecycle,
+ *     objectives, win/defeat status and the theme-palette source (Lane 1,
+ *     T7.1); also the `ThemePaletteView` for Lane 2
+ *   • `SaveLoadManager` (src/core/sim)        — M7 bounded JSON capture /
+ *     validate / atomic hydration (Lane 1, T7.1)
  *   • `SceneManager` (src/render)             — WebGL diorama + camera + coaster
  *     + flat-ride/scenery/staff views (Lane 2)
- *   • `HudOverlay` + `RideInspector` + `StaffPanel` (src/ui) — frosted-glass
- *     HUD (rating badge + staff toggle), floating ride card (breakdown
- *     banner) and the Staff & Guest Thoughts drawer (Lane 3)
+ *   • `HudOverlay` + `RideInspector` + `StaffPanel` + `ResearchPanel` +
+ *     `ScenarioModal`/`ScenarioOutcomeDialog` + `SaveLoadDialog` (src/ui) —
+ *     frosted-glass HUD (rating badge + staff/research toggles + scenario
+ *     objective pill + save/load), floating ride card (breakdown banner),
+ *     Staff & Guest Thoughts drawer, R&D drawer, scenario selector /
+ *     win-defeat overlay / load-park native dialogs (Lane 3)
  *
  * Responsibilities owned here:
  *   • fixed-step simulation clock (sim time advances in PHYSICS_DT = 0.016 s
  *     steps scaled by the selected speed; `GuestManager.tick`,
- *     `FlatRideManager.tick`, `CoasterOperations.tick`, `StaffManager.tick`
- *     AND `CoasterPhysics.tick` each run once per fixed step — guests →
- *     flatRides → operations → staff → physics (the locked M6 order) — with
- *     that constant; rendering uses the real frame delta);
+ *     `FlatRideManager.tick`, `CoasterOperations.tick`, `StaffManager.tick`,
+ *     `CoasterPhysics.tick`, `ResearchManager.tick` AND `ScenarioManager.tick`
+ *     each run once per fixed step — guests → flatRides → operations → staff
+ *     → physics → research → scenario (the locked M6/M7 order) — with that
+ *     constant, paused while an M7 native dialog is open; rendering uses the
+ *     real frame delta);
  *   • input routing: WASD / right-drag pan, Q/E camera rotate, R build /
  *     booth rotation, wheel zoom, Ctrl+Z undo (gated to coaster mode), Esc
  *     cancels booth placement, the staff drawer, flat-ride selection or exits
@@ -68,6 +80,25 @@
  *     the inspector breakdown banner and Lane 2's staff/litter/breakdown
  *     effects (7th `SceneManager` argument). Discrete breakdown lifecycle
  *     events are announced once each through the polite live region.
+ *   • scenarios, R&D research & save/load (M7/T7.3): `research` is constructed
+ *     with the locked `new ResearchManager(economy)` contract and ticked after
+ *     physics (step 6; monthly funding spend → points → deterministic unlocks);
+ *     `scenario` is constructed with the locked `ScenarioManager(runtime)`
+ *     contract (the app `ParkClock` adapter is shared with `SaveLoadManager`),
+ *     ticked last in the fixed step, and is the single source for the HUD
+ *     objective pill, the scenario selector modal, the win/defeat overlay and
+ *     Lane 2's theme re-sync (8th `SceneManager` argument). The default
+ *     preset is applied at startup; starting/retrying a scenario and loading
+ *     a save repaint the palette, clear stale transient selections only on
+ *     success and resync the discrete announcement trackers. `saveLoad` is
+ *     constructed with the locked `SaveLoadManager(context)` contract; the
+ *     Save button serializes to the `localStorage` slot (storage denial
+ *     degrades to a disclosed .json-only save) and downloads a .json copy,
+ *     while the Load dialog reads the slot or an uploaded .json file and
+ *     routes through the manager's atomic `loadJson`. While any M7 native
+ *     dialog is open the simulation is paused and app shortcuts are
+ *     suppressed; locked flat rides / track specials route the player to the
+ *     R&D drawer from every placement path.
  */
 
 import { WorldMap } from './core/grid/WorldMap';
@@ -78,16 +109,22 @@ import { CoasterOperations } from './core/coaster/CoasterOperations';
 import { CoasterPhysics } from './core/coaster/CoasterPhysics';
 import { FlatRideManager } from './core/rides/FlatRideManager';
 import { StaffManager } from './core/staff/StaffManager';
+import { ResearchManager } from './core/economy/ResearchManager';
+import { ScenarioManager } from './core/scenarios/ScenarioManager';
+import { SaveLoadManager } from './core/sim/SaveLoadManager';
 import { SceneManager } from './render/SceneManager';
 import {
   BUILD_ROTATIONS,
   BUILD_TOOL_COSTS,
+  DEFAULT_SCENARIO_ID,
   FLAT_RIDE_BUILD_COSTS,
   PHYSICS_DT,
+  RESEARCH_FUNDING_LABELS,
   SCENERY_BUILD_COSTS,
   STAFF_MAX_COUNT,
   STAFF_WAGES,
   TERRAIN_EDIT_COST,
+  TRACK_SPECIAL_TYPES,
 } from './core/types';
 import type {
   BuildRotation,
@@ -96,8 +133,14 @@ import type {
   FlatRideType,
   GridPos,
   ParkExpansionMap,
+  ParkClock,
+  ResearchCategory,
+  ResearchFundingLevel,
   RideKind,
   RidePhase,
+  ScenarioId,
+  ScenarioLoseReason,
+  ScenarioStatus,
   SceneryType,
   SimSpeed,
   StallType,
@@ -105,6 +148,7 @@ import type {
   TrackPieceKind,
   TrackPlacementError,
   TrackPreview,
+  TrackSpecialType,
   TrainState,
 } from './core/types';
 import {
@@ -118,6 +162,17 @@ import {
 import type { HudCoasterState } from './ui/HudOverlay';
 import { RideInspector, BREAKDOWN_KIND_LABELS } from './ui/RideInspector';
 import { StaffPanel, STAFF_TYPE_LABELS } from './ui/StaffPanel';
+import {
+  ScenarioModal,
+  ScenarioOutcomeDialog,
+  formatMonths,
+} from './ui/ScenarioModal';
+import {
+  ResearchPanel,
+  RESEARCH_CATEGORY_LABELS,
+} from './ui/ResearchPanel';
+import { SaveLoadDialog } from './ui/SaveLoadDialog';
+import type { SaveLoadDialogMeta } from './ui/SaveLoadDialog';
 
 /**
  * Fixed simulation clock step (docs/SPEC.md §3): 0.016 s, shared by the guest
@@ -162,6 +217,8 @@ interface SelectionState {
   selectedFlatRideId: number | null;
   /** M6 T6.3: Staff & Guest Thoughts drawer open state. */
   staffPanelOpen: boolean;
+  /** M7 T7.3: Research & development drawer open state. */
+  researchPanelOpen: boolean;
 }
 
 /**
@@ -187,6 +244,7 @@ function bootstrap(): void {
   const statusMount = requireElement<HTMLElement>('#hud-status');
   const inspectorMount = requireElement<HTMLElement>('#inspector-root');
   const staffMount = requireElement<HTMLElement>('#staff-root');
+  const researchMount = requireElement<HTMLElement>('#research-root');
 
   // --- Lanes 1 & 2: simulation truth + renderer -----------------------------
   const world = new WorldMap();
@@ -225,6 +283,82 @@ function bootstrap(): void {
   staff.bindGuests(guests);
   staff.bindRides(operations, flatRides);
 
+  // --- M7: R&D research manager (T7.3 wiring) ----------------------------------
+  // Locked contract: `new ResearchManager(economy)`. The default state keeps
+  // M6 play fully unlocked and uncharged (`freeUnlocks = true`,
+  // `researchEnabled = false`); `ScenarioManager.startScenario` applies each
+  // scenario's research policy via `research.applyScenario(definition)`. The
+  // monthly funding spend/points/unlocks run inside `research.tick` in the
+  // fixed step (after staff wages, before the scenario evaluator).
+  const research = new ResearchManager(economy);
+
+  // --- Lane 3: app state --------------------------------------------------------
+  // (Declared before the renderer: the scenario manager's clock adapter and
+  // the save/load context both read it.)
+  const selection: SelectionState = {
+    simSpeed: 1,
+    toolMode: 'inspect',
+    buildRotation: 0,
+    elapsedSeconds: 0,
+    coasterActive: false,
+    coasterPiece: 'station',
+    selectedFlatRideId: null,
+    staffPanelOpen: false,
+    researchPanelOpen: false,
+  };
+
+  /**
+   * App-owned park clock adapter (locked ParkClock contract): a scenario
+   * start resets the clock to 0 and a save load restores the saved elapsed
+   * seconds — the HUD elapsed readout and the scenario evaluator share it.
+   */
+  const parkClock: ParkClock = {
+    getElapsedSeconds: () => selection.elapsedSeconds,
+    setElapsedSeconds: (seconds) => {
+      selection.elapsedSeconds = seconds;
+    },
+  };
+
+  // --- M7: scenario lifecycle + objectives (T7.3 wiring) ------------------------
+  // Locked contract: `new ScenarioManager(runtime)`. The manager IS the
+  // `ScenarioView` (status/objectives/definitions/theme palette) consumed by
+  // the HUD objective pill, the scenario selector modal, the win/defeat
+  // overlay and Lane 2's per-frame theme re-sync (8th SceneManager argument).
+  // The constructor does NOT mutate the runtime — `startScenario(...)` below
+  // applies the default preset (terrain, starting cash, research policy,
+  // guest/staff seeds, clock reset) before the first frame.
+  const scenario = new ScenarioManager({
+    map: world,
+    economy,
+    guests,
+    builder,
+    physics,
+    operations,
+    flatRides,
+    staff,
+    research,
+    clock: parkClock,
+  });
+
+  // --- M7: save/load manager (T7.3 wiring) --------------------------------------
+  // Locked contract: `new SaveLoadManager(context)` — pure, bounded JSON
+  // capture/validate/apply with atomic hydration + rollback. The browser slot
+  // (localStorage) and the .json file download/upload live in the Lane 3
+  // handlers below; the manager never touches browser storage itself.
+  const saveLoad = new SaveLoadManager({
+    scenario,
+    world,
+    economy,
+    builder,
+    physics,
+    operations,
+    flatRides,
+    staff,
+    guests,
+    research,
+    clock: parkClock,
+  });
+
   /** Latest hover ghost preview (null when nothing is hovered / inactive). */
   let hoverPreview: TrackPreview | null = null;
 
@@ -241,7 +375,10 @@ function bootstrap(): void {
   // the read-only flat-ride view (Lane 2's FlatRideRenderer consumes it);
   // M6 T6.3 adds the 7th argument — the read-only `ParkManagementView`
   // (implemented by StaffManager) driving Lane 2's staff figures, litter
-  // decals and breakdown smoke/sparks; rendering stays read-only.
+  // decals and breakdown smoke/sparks; M7 T7.3 adds the 8th argument — the
+  // ScenarioManager as the read-only `ThemePaletteView`, so the scene
+  // re-themes itself whenever the active scenario palette changes (Lane 3
+  // also calls `setThemePalette` explicitly after scenario start / load).
   const scene = new SceneManager(
     sceneRoot,
     park,
@@ -250,21 +387,10 @@ function bootstrap(): void {
     operations,
     flatRides,
     staff,
+    scenario,
   );
   const camera = scene.camera;
   const canvas = scene.canvas;
-
-  // --- Lane 3: HUD -----------------------------------------------------------
-  const selection: SelectionState = {
-    simSpeed: 1,
-    toolMode: 'inspect',
-    buildRotation: 0,
-    elapsedSeconds: 0,
-    coasterActive: false,
-    coasterPiece: 'station',
-    selectedFlatRideId: null,
-    staffPanelOpen: false,
-  };
 
   /**
    * Announcement deferred until after `hud.update()` has run.
@@ -519,6 +645,19 @@ function bootstrap(): void {
       onStaffPanelToggled: (open) => {
         setStaffPanelOpen(open);
       },
+      // --- M7 T7.3: scenario / research / save-load controls -------------------
+      onResearchPanelToggled: (open) => {
+        setResearchPanelOpen(open);
+      },
+      onScenariosRequested: () => {
+        // Destructive action (starting a scenario resets the park): the
+        // selector opens with Cancel focused.
+        scenarioModal.open(true, scenario.scenarioId);
+      },
+      onSaveRequested: () => handleSaveRequested(),
+      onLoadRequested: () => {
+        saveLoadDialog.open(readBrowserSaveMeta());
+      },
       onUndoRequested: () => handleUndo(),
       onClearRequested: () => handleClear(),
       onRunTestRequested: () => {
@@ -534,6 +673,16 @@ function bootstrap(): void {
       },
     },
   );
+
+  // --- M7 T7.3: apply the default scenario preset at startup -------------------
+  // The ScenarioManager constructor only records the active id; startScenario
+  // applies the preset (terrain, starting cash, research policy, guest/staff
+  // seeds, clock reset) and returns false only on unknown/invalid terrain.
+  // The theme palette is repainted explicitly once (the scene also re-themes
+  // itself from the scenario view every frame).
+  scenario.startScenario(DEFAULT_SCENARIO_ID);
+  scene.setThemePalette(scenario.themePalette);
+  announceAfterHud(`Welcome to ${scenario.definition.name}.`);
 
   // --- Lane 3: floating non-modal Ride Inspector (T4.3) -----------------------
   const inspector = new RideInspector({ root: inspectorMount }, {
@@ -659,6 +808,344 @@ function bootstrap(): void {
     selection.staffPanelOpen = open;
     staffPanel.setOpen(open);
     if (!open && focusInsideDrawer) hud.focusStaffToggle();
+  }
+
+  // --- M7 T7.3: Research & development drawer -----------------------------------
+  // Non-modal disclosure panel (centered under the top bar); the top-bar
+  // toggle owns `aria-expanded`/`aria-controls` (synced from
+  // `selection.researchPanelOpen` via HudOverlay.update). The panel is pure
+  // presentation over the live `ResearchView` (ResearchManager) — funding /
+  // focus routing goes through the handlers below and outcomes are announced
+  // once each. Locked placement attempts route here too (see
+  // `announceLockedUnlock`).
+  const researchPanel = new ResearchPanel({ root: researchMount }, {
+    onFundingSelected: (level: ResearchFundingLevel) => {
+      if (research.setFunding(level)) {
+        hud.announce(
+          `R&D funding set to ${RESEARCH_FUNDING_LABELS[level]} — ` +
+            'points accrue monthly and unlock the focused category in order.',
+        );
+      } else {
+        hud.announce(
+          'R&D funding cannot change — this scenario has research disabled ' +
+            '(every unlock is already free).',
+        );
+      }
+    },
+    onCategorySelected: (category: ResearchCategory) => {
+      if (research.setActiveCategory(category)) {
+        hud.announce(
+          `Research focus set to ${RESEARCH_CATEGORY_LABELS[category]} — ` +
+            'banked points carry across a switch.',
+        );
+      } else {
+        hud.announce(
+          'That research category is already complete — pick another focus.',
+        );
+      }
+    },
+    onCloseRequested: () => {
+      setResearchPanelOpen(false);
+    },
+  });
+
+  /**
+   * Open/close the research drawer (top-bar toggle, Esc, panel Close button,
+   * locked-placement routing). Non-modal focus handling: if a drawer control
+   * has focus when it closes, focus falls back to the top-bar toggle.
+   */
+  function setResearchPanelOpen(open: boolean): void {
+    if (selection.researchPanelOpen === open) return;
+    const focusInsideDrawer = researchPanel.drawerContainsFocus();
+    selection.researchPanelOpen = open;
+    researchPanel.setOpen(open);
+    if (!open && focusInsideDrawer) hud.focusResearchToggle();
+  }
+
+  // --- M7 T7.3: scenario selector / outcome overlay / load dialog ---------------
+  // Native <dialog> surfaces (showModal): native focus containment + Escape
+  // handling. While ANY of them is open the simulation is paused and every
+  // app shortcut is suppressed (the keydown guard + the frame-loop gate);
+  // held pan keys are cleared on open so the camera never drifts.
+
+  /** True while any M7 native dialog owns the screen (sim paused). */
+  function anyModalOpen(): boolean {
+    return (
+      scenarioModal.isOpen() ||
+      outcomeDialog.isOpen() ||
+      saveLoadDialog.isOpen()
+    );
+  }
+
+  const scenarioModal = new ScenarioModal(scenario.getDefinitions(), {
+    onScenarioConfirmed: (id) => startScenarioFromUi(id),
+    onOpened: () => heldPanKeys.clear(),
+    onClosed: () => {
+      // The sim resumes automatically: anyModalOpen() is false again.
+    },
+  });
+
+  /** Last seen scenario status (outcome overlay shown once per transition). */
+  let lastScenarioStatus: ScenarioStatus = scenario.status;
+
+  const outcomeDialog = new ScenarioOutcomeDialog({
+    onRetryRequested: () => {
+      if (scenario.restartScenario()) {
+        afterScenarioReset();
+        hud.announce(`Restarting ${scenario.definition.name}.`);
+      } else {
+        hud.announce('The scenario could not be restarted.');
+      }
+    },
+    onOpened: () => heldPanKeys.clear(),
+    onClosed: () => {
+      // "Continue" leaves the terminal park in place (sandbox-style play).
+    },
+  });
+
+  const saveLoadDialog = new SaveLoadDialog({
+    onBrowserLoadRequested: () => {
+      const slot = readBrowserSaveSlot();
+      if (slot === null) {
+        hud.announce('No browser save slot found in this browser.');
+        return;
+      }
+      loadParkFromJson(slot.json, 'browser save');
+    },
+    onFileChosen: (file) => {
+      file.text().then(
+        (text) => loadParkFromJson(text, 'file'),
+        () => {
+          hud.announce('Could not read that file.');
+        },
+      );
+    },
+    onOpened: () => heldPanKeys.clear(),
+    onClosed: () => {
+      // Closing without loading mutates nothing.
+    },
+  });
+
+  /** M7 T7.3: discrete outcome announcement + overlay (never per-frame). */
+  const LOSE_REASON_TEXT: Record<ScenarioLoseReason, string> = {
+    deadline: 'the deadline passed',
+    park_rating: 'the park rating fell below the scenario minimum',
+  };
+
+  function announceScenarioOutcome(): void {
+    const status = scenario.status;
+    if (status === lastScenarioStatus) return;
+    lastScenarioStatus = status;
+    if (status !== 'won' && status !== 'lost') return;
+    outcomeDialog.show({
+      status,
+      definition: scenario.definition,
+      reason: scenario.statusReason,
+      objectives: scenario.getObjectiveProgress(),
+      elapsedSeconds: scenario.elapsedSeconds,
+    });
+    hud.announce(
+      status === 'won'
+        ? `Scenario complete — ${scenario.definition.name} won in ` +
+            `${formatMonths(scenario.elapsedSeconds)}. Retry or continue playing.`
+        : `Scenario failed — ${scenario.definition.name}: ` +
+            (scenario.statusReason !== null
+              ? LOSE_REASON_TEXT[scenario.statusReason]
+              : 'the scenario ended') +
+            '. Retry or continue playing.',
+    );
+  }
+
+  // --- M7 T7.3: browser slot (localStorage) + .json file save/load -------------
+  // SaveLoadManager is pure JSON (capture/serialize/parse/apply); the browser
+  // slot and the file download/upload are Lane 3 responsibilities. All
+  // storage access is try/catch-wrapped: private mode / quota denial degrades
+  // to a .json-only save (disclosed), never a crash.
+
+  const SAVE_SLOT_KEY = 'coasterforge:save:v1';
+  const SAVE_SAVED_AT_KEY = 'coasterforge:save:v1:savedAt';
+
+  /** Read the browser save slot; null when absent or storage is denied.
+   * Never throws. */
+  function readBrowserSaveSlot(): { json: string; savedAt: number } | null {
+    try {
+      const json = window.localStorage.getItem(SAVE_SLOT_KEY);
+      if (json === null) return null;
+      const rawSavedAt = window.localStorage.getItem(SAVE_SAVED_AT_KEY);
+      const savedAt = rawSavedAt !== null ? Number(rawSavedAt) : Number.NaN;
+      return { json, savedAt };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Metadata for the load dialog (browser-slot row + saved-at label). */
+  function readBrowserSaveMeta(): SaveLoadDialogMeta {
+    const slot = readBrowserSaveSlot();
+    return {
+      hasBrowserSave: slot !== null,
+      savedAtLabel:
+        slot !== null && Number.isFinite(slot.savedAt) && slot.savedAt > 0
+          ? formatSavedAtLabel(slot.savedAt)
+          : null,
+    };
+  }
+
+  function formatSavedAtLabel(savedAt: number): string {
+    const deltaSeconds = Math.max(
+      0,
+      Math.round((Date.now() - savedAt) / 1000),
+    );
+    if (deltaSeconds < 60) return 'Saved just now';
+    const minutes = Math.round(deltaSeconds / 60);
+    if (minutes < 60) return `Saved ${minutes} min ago`;
+    const hours = Math.round(minutes / 60);
+    if (hours < 24) return `Saved ${hours} h ago`;
+    return `Saved ${new Date(savedAt).toLocaleDateString()}`;
+  }
+
+  /** Save: serialize → browser slot (best effort) + .json download. */
+  function handleSaveRequested(): void {
+    const result = saveLoad.serialize();
+    if (!result.ok || result.json === null) {
+      hud.announce(
+        result.message !== ''
+          ? `Save failed: ${result.message}`
+          : 'Save failed — the park could not be serialized.',
+      );
+      return;
+    }
+    let browserSaved = false;
+    try {
+      window.localStorage.setItem(SAVE_SLOT_KEY, result.json);
+      window.localStorage.setItem(SAVE_SAVED_AT_KEY, String(Date.now()));
+      browserSaved = true;
+    } catch {
+      // Quota exceeded or storage denied (private mode): the .json download
+      // below still gives the player a durable copy — disclose that.
+      browserSaved = false;
+    }
+    let fileDownloaded = false;
+    try {
+      const blob = new Blob([result.json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `coasterforge-${scenario.scenarioId}.save.json`;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      fileDownloaded = true;
+    } catch {
+      fileDownloaded = false;
+    }
+    if (browserSaved && fileDownloaded) {
+      hud.announce(
+        'Park saved — browser slot updated and a .json copy downloaded.',
+      );
+    } else if (browserSaved) {
+      hud.announce(
+        'Park saved to the browser slot — the .json download was unavailable.',
+      );
+    } else if (fileDownloaded) {
+      hud.announce(
+        'Park saved as .json — browser storage is unavailable (private mode ' +
+          'or quota), so the browser slot was not updated.',
+      );
+    } else {
+      hud.announce(
+        'Save failed — neither browser storage nor file download is available.',
+      );
+    }
+  }
+
+  /** Load from JSON text (browser slot or uploaded file); atomic via the
+   * manager — invalid input never mutates live state. */
+  function loadParkFromJson(json: string, sourceLabel: string): void {
+    const result = saveLoad.loadJson(json);
+    if (!result.ok || result.save === null) {
+      hud.announce(
+        `Could not load the ${sourceLabel}` +
+          (result.message !== '' ? `: ${result.message}` : '.'),
+      );
+      return;
+    }
+    afterParkLoaded();
+  }
+
+  /** Post-load UI sync: theme repaint, stale transient selection clearing
+   * (only on success), announcement-tracker resync (no phantom transitions
+   * or test trains) and outcome-overlay suppression for restored terminals. */
+  function afterParkLoaded(): void {
+    scene.setThemePalette(scenario.themePalette);
+    selection.selectedFlatRideId = null;
+    if (booth.active) exitBoothMode();
+    selection.coasterActive = false;
+    hoverPreview = null;
+    coasterIssue = null;
+    // applySave already restored the coaster into physics (parked idle);
+    // mirror the binding id so the next placement does not re-dispatch a
+    // test train or re-announce the circuit.
+    boundCoasterId = builder.getCoaster()?.id ?? null;
+    lastRidePhase = operations.phase;
+    lastTrainState = physics.train !== null ? physics.train.state : null;
+    lastAnnouncedBreakdownEventId = staff.lastBreakdownEventId;
+    // A terminal status restored by a save is never re-shown as an outcome.
+    lastScenarioStatus = scenario.status;
+    hud.announce(
+      `Park loaded — ${scenario.definition.name}, $${economy.cash} on hand.`,
+    );
+  }
+
+  /** Scenario start from the selector modal (destructive: resets the park —
+   * the modal discloses this and focuses Cancel). */
+  function startScenarioFromUi(id: ScenarioId): void {
+    if (!scenario.startScenario(id)) {
+      hud.announce(
+        'That scenario could not be started — its terrain failed validation.',
+      );
+      return;
+    }
+    afterScenarioReset();
+    hud.announce(
+      `${scenario.definition.name} started — the park has been reset to its ` +
+        'starting state.',
+    );
+  }
+
+  /** Shared post-reset UI sync (scenario start / retry). */
+  function afterScenarioReset(): void {
+    scene.setThemePalette(scenario.themePalette);
+    // The park was rebuilt: clear stale transient selections (only here, on
+    // success — a failed start mutates nothing and keeps the player's state).
+    selection.selectedFlatRideId = null;
+    if (booth.active) exitBoothMode();
+    selection.coasterActive = false;
+    hoverPreview = null;
+    coasterIssue = null;
+    // startScenario cleared the builder and released the coaster.
+    boundCoasterId = null;
+    lastRidePhase = operations.phase;
+    lastTrainState = physics.train !== null ? physics.train.state : null;
+    lastAnnouncedBreakdownEventId = staff.lastBreakdownEventId;
+    lastScenarioStatus = scenario.status;
+  }
+
+  /** M7 T7.3: locked-unlock refusal — announce + open the R&D drawer so the
+   * funding/focus controls are reachable from every action path, not just
+   * the HUD toggle. */
+  function announceLockedUnlock(nameLabel: string): void {
+    setResearchPanelOpen(true);
+    hud.announce(
+      `${nameLabel} is locked behind R&D — the research panel is open: set ` +
+        'funding and a focus category to research and unlock it.',
+    );
+  }
+
+  /** True for the four research-gated track specials (M5 pieces). */
+  function isTrackSpecialPiece(kind: TrackPieceKind): kind is TrackSpecialType {
+    return (TRACK_SPECIAL_TYPES as readonly string[]).includes(kind);
   }
 
   // --- Coaster chain ↔ physics binding ---------------------------------------
@@ -834,6 +1321,12 @@ function bootstrap(): void {
   }
 
   function dispatchFlatRideAt(x: number, z: number, type: FlatRideType): void {
+    // M7 T7.3: research-gated flat rides route the player to the R&D drawer
+    // (funding + focus category) instead of silently refusing.
+    if (!research.isFlatRideUnlocked(type)) {
+      announceLockedUnlock(`A ${FLAT_RIDE_LABELS[type]}`);
+      return;
+    }
     const cost = FLAT_RIDE_BUILD_COSTS[type];
     const rotation = selection.buildRotation;
     if (!flatRides.canPlaceFlatRide(x, z, type, rotation)) {
@@ -901,6 +1394,16 @@ function bootstrap(): void {
     if (builder.isClosed()) {
       coasterIssue = 'already-closed';
       hud.announce(describePlacementError('already-closed'));
+      return;
+    }
+    // M7 T7.3: the four track specials (bank L/R, brakes, loop) are
+    // research-gated — a locked pick routes to the R&D drawer.
+    const piece = selection.coasterPiece;
+    if (
+      isTrackSpecialPiece(piece) &&
+      !research.isTrackSpecialUnlocked(piece)
+    ) {
+      announceLockedUnlock(`The ${PIECE_LABELS[piece]} piece`);
       return;
     }
     const heading = candidateHeading();
@@ -990,6 +1493,13 @@ function bootstrap(): void {
   const PAN_KEY_CODES = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD']);
 
   window.addEventListener('keydown', (event) => {
+    // M7 T7.3: while a native dialog is open the app is paused and every app
+    // shortcut is suppressed — the dialog owns the keyboard (its own Escape
+    // cancel closes it); held pan keys never drift the camera behind it.
+    if (anyModalOpen()) {
+      heldPanKeys.clear();
+      return;
+    }
     if (event.code === 'KeyQ') {
       if (!event.repeat) camera.rotate(-1);
       return;
@@ -1281,22 +1791,30 @@ function bootstrap(): void {
     // Simulation time advances only in fixed steps, scaled by sim speed; the
     // guest simulation AND the coaster physics each tick once per fixed step
     // with the constant PHYSICS_DT (0.016 s) per the locked M3 contract.
-    if (selection.simSpeed > 0) {
+    // M7 T7.3: an open native dialog pauses the whole simulation (no fixed
+    // steps run until it closes).
+    if (selection.simSpeed > 0 && !anyModalOpen()) {
       simAccumulator += frameDt * selection.simSpeed;
       while (simAccumulator >= FIXED_STEP) {
         simAccumulator -= FIXED_STEP;
         selection.elapsedSeconds += FIXED_STEP;
-        // Locked M5/M6 step order: guests → flatRides → operations → staff →
-        // physics, so flat-ride cycles/invites claim affinity guests before the
-        // coaster tick, staff step 4 rolls breakdowns/dispatches/repairs, runs
-        // the handyman patrol and refreshes the park rating, and a batch
-        // dispatched in any manager advances on the same fixed step (locked M6
-        // contract order in docs/types.ts).
+        // Locked M5/M6/M7 step order: guests → flatRides → operations →
+        // staff → physics → research → scenario, so flat-ride
+        // cycles/invites claim affinity guests before the coaster tick, staff
+        // step 4 rolls breakdowns/dispatches/repairs, runs the handyman
+        // patrol and refreshes the park rating, physics step 5 advances the
+        // 1D coaster train, research step 6 spends the monthly R&D budget
+        // (after wages) and banks/unlocks points, a batch dispatched in any
+        // manager advances on the same fixed step, and the scenario evaluator
+        // runs last (step 7) so its objectives see every manager's state for
+        // this step.
         guests.tick(PHYSICS_DT);
         flatRides.tick(PHYSICS_DT);
         operations.tick(PHYSICS_DT);
         staff.tick(PHYSICS_DT);
         physics.tick(PHYSICS_DT);
+        research.tick(PHYSICS_DT);
+        scenario.tick(PHYSICS_DT);
       }
     }
     const coaster = builder.getCoaster();
@@ -1328,8 +1846,15 @@ function bootstrap(): void {
       // top-bar toggle's aria-expanded + one discrete announcement.
       parkRating: staff.parkRating,
       staffPanelOpen: selection.staffPanelOpen,
+      // M7 T7.3: research drawer disclosure state (toggle aria-expanded +
+      // one discrete announcement per transition).
+      researchPanelOpen: selection.researchPanelOpen,
     };
     hud.update(hudState);
+    // M7 T7.3: scenario objective pill (change-cached; hidden for
+    // definition-less views — the manager always has a definition, so the
+    // pill shows the active scenario name + goals + deadline clock).
+    hud.updateScenario(scenario);
     // Discrete announcements land AFTER hud.update() so HudOverlay's own
     // side-effect announcements (tool/speed/builder transitions) cannot
     // clobber user-facing ones in the shared polite live region; the deferred
@@ -1337,6 +1862,8 @@ function bootstrap(): void {
     announceTrainTransitions();
     announceRideTransitions();
     announceBreakdownEvents();
+    // M7 T7.3: one win/defeat overlay + announcement per status transition.
+    announceScenarioOutcome();
     if (pendingAnnouncement !== null) {
       hud.announce(pendingAnnouncement);
       pendingAnnouncement = null;
@@ -1380,6 +1907,9 @@ function bootstrap(): void {
     // M6 T6.3: staff drawer reads the live ParkManagementView (no-op while
     // hidden; change-cached DOM writes while open).
     staffPanel.update(staff);
+    // M7 T7.3: research drawer reads the live ResearchView (no-op while
+    // hidden; change-cached DOM writes while open).
+    researchPanel.update(research);
     scene.update(frameDt);
 
     requestAnimationFrame(frame);

@@ -100,6 +100,8 @@ export class SceneryRenderer {
 
   /** Serialized scenery state; '' forces the first rebuild. */
   private signature = '';
+  /** Last map INSTANCE seen (guards in-place park replacement at equal revision). */
+  private sourceMap: WorldMapContract | null = null;
   /** Animation clock for the water-jet pulse (visual only). */
   private clock = 0;
   /** `prefers-reduced-motion` snapshot (suppresses the jet pulse). */
@@ -180,8 +182,12 @@ export class SceneryRenderer {
       signature += `|${item.id}:${item.type}:${item.pos.x},${item.pos.z}:${item.rotation}`;
     }
     let rebuilt = false;
-    if (signature !== this.signature) {
+    // A swapped map INSTANCE forces a rebuild even at an equal revision +
+    // identical roster signature (terrain heights may differ after an
+    // in-place park replacement / save-load hydration).
+    if (signature !== this.signature || map !== this.sourceMap) {
       this.signature = signature;
+      this.sourceMap = map;
       this.rebuild(view, map);
       rebuilt = true;
     }

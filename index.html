@@ -14,7 +14,8 @@
   <body>
     <div id="app">
       <!-- Frosted top bar: Cash / Guests / Park Rating (0–999, plain text,
-           never a live region) stats + Pause / 1× / 3× speed buttons + the M6
+           never a live region) stats + Pause / 1× / 3× speed buttons + the M7
+           Research toggle, Scenarios / Save / Load controls + the M6
            Staff & Guest Thoughts disclosure toggle (aria-controls
            "staff-drawer"). Populated by src/ui/HudOverlay.ts. -->
       <header id="hud-top" class="hud hud--top"></header>
@@ -27,9 +28,10 @@
            $300), Flat rides (Ferris wheel / Swing carousel / Drop tower) and
            Scenery (pine / oak / fountain / bench / lamp) — plus the M3 Coaster
            builder toggle with its track-piece palette (including the M5 Bank
-           L/R, Brakes and Loop specials) and the build orientation indicator
-           (R rotates flat rides, benches and scenery too). Populated by
-           src/ui/HudOverlay.ts. -->
+           L/R, Brakes and Loop specials), the build orientation indicator
+           (R rotates flat rides, benches and scenery too) and the M7 scenario
+           objective pill (scenario name, live goal chips, deadline clock).
+           Populated by src/ui/HudOverlay.ts. -->
       <footer id="hud-bottom" class="hud hud--bottom"></footer>
 
       <!-- Floating non-modal frosted-glass Ride Inspector (T4.3, extended in
@@ -49,6 +51,15 @@
            src/ui/StaffPanel.ts; the wrapper keeps the pointer passthrough,
            only the drawer panel accepts input. -->
       <div id="staff-root" class="hud hud--staff"></div>
+
+      <!-- M7 T7.3: Research & development drawer — a non-modal frosted-glass
+           disclosure panel opened by the top-bar #research-toggle button.
+           Monthly R&D funding (None/Low/Medium/High), the focus category
+           (Flat rides / Track specials), the full seven-project unlock list
+           and the funding ledger. Built by src/ui/ResearchPanel.ts; the
+           wrapper keeps the pointer passthrough, only the drawer panel
+           accepts input. -->
+      <div id="research-root" class="hud hud--research"></div>
 
       <!-- Polite live region for discrete announcements (tool/speed changes,
            rejected edits). Never written every frame. -->

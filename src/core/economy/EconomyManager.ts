@@ -22,11 +22,14 @@
  *    WorldMap contract docs in `src/core/types.ts`).
  */
 import {
+  SAVE_GAME_MAX_TRANSACTIONS,
   STARTING_CASH,
-  type EconomyManager as EconomyManagerContract,
+  type EconomySnapshot,
+  type SaveableEconomyManager,
   type Transaction,
   type TransactionKind,
 } from '../types.ts';
+import { validateEconomySnapshot } from '../sim/SaveValidation.ts';
 
 /** Generic fallback labels used when a caller omits `label`. */
 const DEFAULT_LABELS: Record<TransactionKind, string> = {
@@ -58,7 +61,7 @@ function resolveLabel(label: string | undefined, kind: TransactionKind): string 
  * Authoritative park-cash ledger. Implements the `EconomyManager` contract
  * declared in `src/core/types.ts`.
  */
-export class EconomyManager implements EconomyManagerContract {
+export class EconomyManager implements SaveableEconomyManager {
   private _cash = STARTING_CASH;
   private _startingCash = STARTING_CASH;
   private _totalSpent = 0;
@@ -162,6 +165,67 @@ export class EconomyManager implements EconomyManagerContract {
     // Clear in place so previously obtained `transactions` references observe
     // the reset as well.
     this._ledger.length = 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 7 — snapshot save/load
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Plain independent snapshot. Keeps at most the most recent
+   * `SAVE_GAME_MAX_TRANSACTIONS` (500) ledger entries; cash, starting cash,
+   * totals and `nextTransactionId` remain exact.
+   */
+  exportEconomySnapshot(): EconomySnapshot {
+    const start =
+      this._ledger.length > SAVE_GAME_MAX_TRANSACTIONS
+        ? this._ledger.length - SAVE_GAME_MAX_TRANSACTIONS
+        : 0;
+    const transactions: Transaction[] = [];
+    for (let i = start; i < this._ledger.length; i++) {
+      const tx = this._ledger[i];
+      transactions.push({
+        id: tx.id,
+        kind: tx.kind,
+        amount: tx.amount,
+        balanceAfter: tx.balanceAfter,
+        label: tx.label,
+      });
+    }
+    return {
+      cash: this._cash,
+      startingCash: this._startingCash,
+      totalSpent: this._totalSpent,
+      totalEarned: this._totalEarned,
+      nextTransactionId: this._nextId,
+      transactions,
+    };
+  }
+
+  /** Validates and atomically replaces cash/totals/next id/ledger. */
+  importEconomySnapshot(snapshot: EconomySnapshot): boolean {
+    const issue = validateEconomySnapshot(snapshot);
+    if (issue !== null) return false;
+    const snap = snapshot as EconomySnapshot;
+
+    this._cash = snap.cash;
+    this._startingCash = snap.startingCash;
+    this._totalSpent = snap.totalSpent;
+    this._totalEarned = snap.totalEarned;
+    this._nextId = snap.nextTransactionId;
+    this._ledger.length = 0;
+    for (const tx of snap.transactions) {
+      this._ledger.push(
+        Object.freeze({
+          id: tx.id,
+          kind: tx.kind,
+          amount: tx.amount,
+          balanceAfter: tx.balanceAfter,
+          label: tx.label,
+        }),
+      );
+    }
+    return true;
   }
 
   /** Appends one frozen ledger entry capturing the post-transaction balance. */

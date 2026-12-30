@@ -230,6 +230,8 @@ export class CoasterRenderer {
 
   /** Signature of the last built track state ('' forces the first build). */
   private signature = '';
+  /** Last map INSTANCE seen (guards in-place park replacement at equal revision). */
+  private sourceMap: WorldMapContract | null = null;
   /** Signature of the last ghost state (avoids per-frame attribute writes). */
   private ghostSignature = '';
   /** Ghost pulse clock (visual only; never affects simulation). */
@@ -389,9 +391,13 @@ export class CoasterRenderer {
       `${map.revision}`;
 
     let rebuilt = false;
-    if (signature !== this.signature) {
+    // A swapped map INSTANCE forces a track rebuild even at an equal
+    // signature (support heights follow the NEW terrain after an in-place
+    // park replacement / save-load hydration).
+    if (signature !== this.signature || map !== this.sourceMap) {
       this.rebuildTrack(nodes, coaster, map);
       this.signature = signature;
+      this.sourceMap = map;
       rebuilt = true;
     }
 

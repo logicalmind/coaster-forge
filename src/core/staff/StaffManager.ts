@@ -52,13 +52,15 @@ import {
   type RideKind,
   type StaffEntity,
   type StaffGuestManager,
-  type StaffManager as StaffManagerContract,
   type StaffManagerOptions,
+  type SaveableStaffManager,
+  type StaffManagerSnapshot,
   type StaffState,
   type StaffStats,
   type StaffType,
   type WorldPoint,
 } from '../types.ts';
+import { makeLiveMapContext, validateStaffSnapshot } from '../sim/SaveValidation.ts';
 import { PATH_DIRECTIONS, findPath, tileIndexOf } from '../guests/Pathfinder.ts';
 import { ParkRating } from '../sim/ParkRating.ts';
 
@@ -232,7 +234,7 @@ function snapshotStatus(record: StatusRecord): BreakdownStatus {
  * Deterministic staff AI / breakdown / park-rating manager implementing
  * `StaffManager`. Construct with `new StaffManager(map, economy, options?)`.
  */
-export class StaffManager implements StaffManagerContract {
+export class StaffManager implements SaveableStaffManager {
   private readonly map: ParkMap;
   private readonly economy: EconomyManagerContract;
 
@@ -819,6 +821,96 @@ export class StaffManager implements StaffManagerContract {
     this.nextEventId = 1;
     this.rngState = this.configuredSeed;
     this.ratingCalculator.reset();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 7 — snapshot save/load
+  // ---------------------------------------------------------------------------
+
+  /** Plain independent snapshot of durable roster, stats and configured seed. */
+  exportStaffSnapshot(): StaffManagerSnapshot {
+    const s = this.statsView;
+    return {
+      staff: this.staff.map((member) => ({
+        id: member.id,
+        type: member.type,
+        x: member.tile.x,
+        z: member.tile.z,
+      })),
+      nextStaffId: this.nextStaffId,
+      stats: {
+        hired: s.hired,
+        fired: s.fired,
+        wagesPaid: s.wagesPaid,
+        litterCleaned: s.litterCleaned,
+        breakdownsTriggered: s.breakdownsTriggered,
+        breakdownsDispatched: s.breakdownsDispatched,
+        repairsCompleted: s.repairsCompleted,
+        autoRecoveries: s.autoRecoveries,
+      },
+      seed: this.configuredSeed,
+    };
+  }
+
+  /**
+   * Validates against the current map and atomically replaces staff state:
+   * exact roster restored idle at tile centres, stats/nextStaffId/seed
+   * restored, breakdown statuses/events/timers cleared, PRNG reseeded, park
+   * rating immediately refreshed. Invalid input returns false with no mutation.
+   */
+  importStaffSnapshot(snapshot: StaffManagerSnapshot): boolean {
+    const issue = validateStaffSnapshot(snapshot, makeLiveMapContext(this.map));
+    if (issue !== null) return false;
+    const snap = snapshot as StaffManagerSnapshot;
+
+    this.reset({
+      seed: snap.seed,
+      autoBreakdowns: true,
+      breakdownChancePerSecond: STAFF_BREAKDOWN_CHANCE_PER_SECOND,
+      forcedBreakdown: null,
+    });
+
+    for (const member of snap.staff) {
+      const elevation = this.map.getTileElevation(member.x, member.z) ?? 0;
+      const internal: InternalStaff = {
+        id: member.id,
+        type: member.type,
+        state: 'idle',
+        tile: { x: member.x, z: member.z },
+        position: {
+          x: member.x + TILE_SIZE / 2,
+          y: elevation * ELEVATION_UNIT,
+          z: member.z + TILE_SIZE / 2,
+        },
+        heading: 0,
+        targetTile: null,
+        targetLitterId: null,
+        targetRideKind: null,
+        targetRideId: null,
+        sweepRemainingSeconds: 0,
+        repairRemainingSeconds: 0,
+        path: [],
+        pathIndex: 0,
+        moveProgress: 0,
+        view: undefined as unknown as StaffEntity,
+      };
+      internal.view = createStaffView(internal);
+      this.staff.push(internal);
+      this.staffViews.push(internal.view);
+    }
+
+    this.nextStaffId = snap.nextStaffId;
+    const st = snap.stats;
+    this.statHired = st.hired;
+    this.statFired = st.fired;
+    this.statWagesPaid = st.wagesPaid;
+    this.statLitterCleaned = st.litterCleaned;
+    this.statBreakdownsTriggered = st.breakdownsTriggered;
+    this.statBreakdownsDispatched = st.breakdownsDispatched;
+    this.statRepairsCompleted = st.repairsCompleted;
+    this.statAutoRecoveries = st.autoRecoveries;
+    this.refreshRating();
+    return true;
   }
 
   // ---------------------------------------------------------------------------

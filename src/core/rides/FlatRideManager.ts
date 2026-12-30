@@ -26,12 +26,12 @@ import {
   FLAT_RIDE_TICKET_PRICE_MIN,
   FLAT_RIDE_TYPES,
   RIDE_MAX_RIDES_PER_GUEST,
-  type BreakdownFlatRideManager,
   type BuildRotation,
   type EconomyManager as EconomyManagerContract,
   type FlatRideEntity,
   type FlatRideFacilityPosition,
   type FlatRideGuestManager,
+  type FlatRideManagerSnapshot,
   type FlatRidePhase,
   type FlatRideRatings,
   type FlatRideStats,
@@ -39,7 +39,9 @@ import {
   type GridPos,
   type ParkExpansionMap,
   type RideBooth,
+  type SaveableFlatRideManager,
 } from '../types.ts';
+import { makeLiveMapContext, validateFlatRideSnapshot } from '../sim/SaveValidation.ts';
 import { computeReachable } from '../guests/Pathfinder.ts';
 
 // -----------------------------------------------------------------------------
@@ -166,7 +168,7 @@ function createRideView(record: RideRecord): FlatRideEntity {
  * Deterministic flat-ride manager implementing `FlatRideManager`.
  * Construct with `new FlatRideManager(map, economy)`.
  */
-export class FlatRideManager implements BreakdownFlatRideManager {
+export class FlatRideManager implements SaveableFlatRideManager {
   private readonly map: ParkExpansionMap;
   private readonly economy: EconomyManagerContract;
 
@@ -537,6 +539,153 @@ export class FlatRideManager implements BreakdownFlatRideManager {
     this.statRevenue = 0;
     this.statLastCycleRiders = 0;
     this.statLastCycleDurationSeconds = 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 7 — snapshot save/load
+  // ---------------------------------------------------------------------------
+
+  /** Plain independent snapshot of durable rides, prices, next id and stats. */
+  exportFlatRideSnapshot(): FlatRideManagerSnapshot {
+    const s = this.statsView;
+    return {
+      flatRides: this.rides.map((record) => ({
+        id: record.id,
+        type: record.type,
+        x: record.pos.x,
+        z: record.pos.z,
+        rotation: record.rotation,
+        ticketPrice: record.ticketPrice,
+      })),
+      nextRideId: this.nextRideId,
+      stats: {
+        boardings: s.boardings,
+        completedCycles: s.completedCycles,
+        ridersCompleted: s.ridersCompleted,
+        abortedRiders: s.abortedRiders,
+        revenue: s.revenue,
+        lastCycleRiders: s.lastCycleRiders,
+        lastCycleDurationSeconds: s.lastCycleDurationSeconds,
+      },
+    };
+  }
+
+  /**
+   * Validates against the current map and atomically replaces flat-ride state.
+   * Exact ids/types/anchors/rotations/prices/footprints are restored idle,
+   * stats and nextRideId restored, scenery boost/effective ratings recomputed.
+   * Invalid input returns false with no mutation.
+   */
+  importFlatRideSnapshot(snapshot: FlatRideManagerSnapshot): boolean {
+    const issue = validateFlatRideSnapshot(snapshot, makeLiveMapContext(this.map));
+    if (issue !== null) return false;
+    const snap = snapshot as FlatRideManagerSnapshot;
+
+    this.reset();
+
+    const sortedRides = snap.flatRides.slice().sort((a, b) => a.id - b.id);
+    for (const ride of sortedRides) {
+      const layout = FLAT_RIDE_LAYOUTS[ride.rotation];
+      const footprint = layout.footprint.map((offset) =>
+        freezePos({ x: ride.x + offset.x, z: ride.z + offset.z }),
+      );
+      if (!this.map.reserveTiles('flat-ride', ride.id, footprint)) return false;
+
+      const entranceAccess = freezePos({
+        x: ride.x + layout.entranceAccess.x,
+        z: ride.z + layout.entranceAccess.z,
+      });
+      const exitAccess = freezePos({
+        x: ride.x + layout.exitAccess.x,
+        z: ride.z + layout.exitAccess.z,
+      });
+      const entrancePos = freezePos({
+        x: ride.x + layout.entranceBooth.x,
+        z: ride.z + layout.entranceBooth.z,
+      });
+      const exitPos = freezePos({
+        x: ride.x + layout.exitBooth.x,
+        z: ride.z + layout.exitBooth.z,
+      });
+
+      const base = FLAT_RIDE_BASE_RATINGS[ride.type];
+      const ratings: FlatRideRatings = Object.freeze({
+        excitement: base.excitement,
+        intensity: base.intensity,
+        nausea: base.nausea,
+      });
+      const sceneryBoost = this.map.getSceneryExcitementBoost(footprint);
+      const effectiveRatings: FlatRideRatings = Object.freeze({
+        excitement: round2(clamp(base.excitement + sceneryBoost, 0, 10)),
+        intensity: base.intensity,
+        nausea: base.nausea,
+      });
+      const entrance: RideBooth = Object.freeze({
+        kind: 'entrance',
+        pos: entrancePos,
+        rotation: ride.rotation,
+        accessTile: freezePos(entranceAccess),
+      });
+      const exit: RideBooth = Object.freeze({
+        kind: 'exit',
+        pos: exitPos,
+        rotation: ride.rotation,
+        accessTile: freezePos(exitAccess),
+      });
+
+      const record: RideRecord = {
+        id: ride.id,
+        type: ride.type,
+        pos: freezePos({ x: ride.x, z: ride.z }),
+        rotation: ride.rotation,
+        footprint: Object.freeze(footprint),
+        entrance,
+        exit,
+        entranceAccess: freezePos(entranceAccess),
+        exitAccess: freezePos(exitAccess),
+        capacity: FLAT_RIDE_CAPACITIES[ride.type],
+        queueCapacity: FLAT_RIDE_QUEUE_CAPACITIES[ride.type],
+        cycleSeconds: FLAT_RIDE_CYCLE_SECONDS[ride.type],
+        boardingSeconds: FLAT_RIDE_BOARDING_SECONDS,
+        ticketPrice: ride.ticketPrice,
+        ratings,
+        sceneryBoost,
+        effectiveRatings,
+        phase: 'idle',
+        cycleTimer: 0,
+        boardingTimer: 0,
+        queue: [],
+        boardingBatchId: null,
+        boardingIds: [],
+        ridingBatchId: null,
+        ridingIds: [],
+        nextBatchId: 1,
+        boostRevision: this.map.revision,
+        broken: false,
+        view: undefined as unknown as FlatRideEntity,
+      };
+      record.view = createRideView(record);
+      this.rides.push(record);
+      this.rideViews.push(record.view);
+      this.rideById.set(ride.id, record);
+      for (const pos of footprint) {
+        this.rideByTile.set(pos.z * this.map.width + pos.x, record);
+      }
+    }
+
+    const finalRevision = this.map.revision;
+    for (const record of this.rides) record.boostRevision = finalRevision;
+
+    this.nextRideId = snap.nextRideId;
+    const st = snap.stats;
+    this.statBoardings = st.boardings;
+    this.statCompletedCycles = st.completedCycles;
+    this.statRidersCompleted = st.ridersCompleted;
+    this.statAbortedRiders = st.abortedRiders;
+    this.statRevenue = st.revenue;
+    this.statLastCycleRiders = st.lastCycleRiders;
+    this.statLastCycleDurationSeconds = st.lastCycleDurationSeconds;
+    return true;
   }
 
   // ---------------------------------------------------------------------------

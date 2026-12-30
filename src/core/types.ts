@@ -4541,3 +4541,1569 @@ export interface StaffManager extends ParkManagementView {
 //     a mechanic walking to the corresponding access tile; without a reachable
 //     mechanic the 30 s failsafe auto-recovers the ride.
 
+// =============================================================================
+// Milestone 7 — Scenarios, R&D research & versioned save/load (T7.0 contract)
+// =============================================================================
+//
+// This section is strictly additive and backward-compatible with M1–M6. It
+// locks the shared contract only: concrete behaviour lands in T7.1
+// (`src/core/scenarios/ScenarioCatalog.ts`, `src/core/scenarios/ScenarioManager.ts`,
+// `src/core/economy/ResearchManager.ts`, `src/core/sim/SaveLoadManager.ts`,
+// additive snapshot/hydration methods on the existing `WorldMap`,
+// `EconomyManager`, `CoasterBuilder`, `CoasterOperations`, `FlatRideManager`
+// and `StaffManager`, and `tests/scenariosAndSave.test.ts`), T7.2 (renderer
+// palette support in `TerrainMesh.ts` / `SceneManager.ts`) and T7.3 (scenario
+// selector modal, objective pill/overlays, R&D panel and save/load UI in
+// `src/ui/**` + `src/main.ts`). No M1–M6 union is widened
+// (`TransactionKind`, `RidePhase`, `FlatRidePhase`, `GuestState`,
+// `TrackPieceKind`, `BreakdownState`, `StaffState`, etc. keep their exact M6
+// members so every existing exhaustive table keeps compiling); every M7
+// addition is a new type, constant, additive interface or additive method
+// interface.
+//
+// -----------------------------------------------------------------------------
+// M7 OWNERSHIP, CONSTRUCTION & FIXED-STEP INTEGRATION (deterministic)
+// -----------------------------------------------------------------------------
+// Construction (Lane 3 app loop, T7.3), after the locked M6 construction order:
+//
+//   const world      = new WorldMap();                       // implements SaveableWorldMap in T7.1
+//   const economy    = new EconomyManager();                 // implements SaveableEconomyManager in T7.1
+//   const guests     = new GuestManager(park, economy);      // unchanged M6 StaffGuestManager
+//   const builder    = new CoasterBuilder(park);             // implements SaveableCoasterBuilder in T7.1
+//   const physics    = new CoasterPhysics();
+//   const operations = new CoasterOperations(park, economy, physics); // implements SaveableCoasterOperations in T7.1
+//   const flatRides  = new FlatRideManager(park, economy);   // implements SaveableFlatRideManager in T7.1
+//   const staff      = new StaffManager(park, economy, { seed: 11 }); // implements SaveableStaffManager in T7.1
+//   const research   = new ResearchManager(economy);
+//   operations.bindGuests(guests);
+//   flatRides.bindGuests(guests);
+//   staff.bindGuests(guests);
+//   staff.bindRides(operations, flatRides);
+//   const scenario   = new ScenarioManager({ map: world, economy, guests, builder, physics,
+//                                            operations, flatRides, staff, research, clock });
+//   const saveLoad   = new SaveLoadManager({ scenario, world, economy, builder, physics,
+//                                            operations, flatRides, staff, guests, research, clock });
+//   scenario.startScenario('meadows_sandbox');               // resets to the locked sandbox preset
+//   // ... scene.setThemePalette(scenario.themePalette) per M7 render wiring below.
+//
+// `clock` implements `ParkClock` over the app's existing `selection.elapsedSeconds`
+// (the same value the HUD top bar shows):
+//   const clock: ParkClock = {
+//     getElapsedSeconds: () => selection.elapsedSeconds,
+//     setElapsedSeconds: (seconds) => { selection.elapsedSeconds = seconds; },
+//   };
+//
+// Independent ownership (no new cyclic references):
+//   • `WorldMap` owns terrain + map objects; M7 adds `applyScenarioTerrain`
+//     and `exportWorldSnapshot`/`importWorldSnapshot` (in-place replace).
+//   • `EconomyManager` owns cash/ledger; M7 adds `exportEconomySnapshot` /
+//     `importEconomySnapshot`.
+//   • `CoasterBuilder` owns the track chain + closed `Coaster`; M7 adds
+//     `exportCoasterSnapshot` / `importCoasterSnapshot`.
+//   • `CoasterOperations` owns ride lifecycle/queues/stats; M7 adds
+//     `exportOperationsSnapshot` / `importOperationsSnapshot` (snapshot carries
+//     durable stats; live queue/phase state is reset on import).
+//   • `FlatRideManager` owns flat-ride entities/prices/stats; M7 adds
+//     `exportFlatRideSnapshot` / `importFlatRideSnapshot` (durable entities,
+//     prices, stats; live phases/queues reset on import).
+//   • `StaffManager` owns roster/stats/breakdowns; M7 adds `exportStaffSnapshot`
+//     / `importStaffSnapshot` (durable roster, stats, seed; live states reset).
+//   • `ResearchManager` owns R&D funding, points and unlock state.
+//   • `ScenarioManager` owns active scenario id/definition, status, scenario
+//     clock, objective progress reads and scenario start orchestration. It
+//     holds one-way read references to the runtime managers and never owns
+//     their state; it is the ONLY object that applies scenario terrain/cash/
+//     research presets through `startScenario(id)`.
+//   • `SaveLoadManager` owns JSON validation/serialization and hydration
+//     orchestration only; it holds the context references and mutates them only
+//     through the locked snapshot/hydration methods during `applySave`.
+//
+// M7 fixed simulation step while unpaused (dt = PHYSICS_DT = 0.016 s), exact
+// order (extends the locked M6 order without changing it):
+//
+//   guests.tick(PHYSICS_DT);       // 1. M6 step 1
+//   flatRides.tick(PHYSICS_DT);    // 2. M6 step 2
+//   operations.tick(PHYSICS_DT);   // 3. M6 step 3
+//   staff.tick(PHYSICS_DT);        // 4. M6 step 4 (wages at month boundaries)
+//   physics.tick(PHYSICS_DT);      // 5. M6 step 5
+//   research.tick(PHYSICS_DT);     // 6. M7 R&D billing/points at month boundaries
+//   scenario.tick(PHYSICS_DT);     // 7. M7 objective win/lose + deadline checks
+//
+// Determinism: research and scenario use NO randomness and NO wall-clock time;
+// `ResearchManager.tick` charges the R&D budget through `economy.spend` after
+// staff wages of the same month boundary (staff is step 4, research step 6),
+// and `ScenarioManager.tick` evaluates the post-step state in step 7. The app
+// loop's own `elapsedSeconds += PHYSICS_DT` happens before these steps exactly
+// as in M6. `startScenario` and successful save hydration are the only cold
+// resets; both are deterministic.
+//
+// -----------------------------------------------------------------------------
+// M7 PERSISTENCE POLICY (EXACT, EXPLICIT — NO VAGUE SAVE PROMISES)
+// -----------------------------------------------------------------------------
+// A versioned `SerializedSaveGame` (format `coasterforge-save`, version 1) is
+// a bounded, validated, plain-JSON snapshot. It preserves the durable park:
+//   • terrain corner lattice (33×33 heights; derived surfaces recomputed),
+//     park entrance, all paths, stalls (id/type/tile/rotation), ride booth
+//     pairs (id/rideId/both tiles+rotations), scenery (id/type/tile/rotation)
+//     and the next map entity ids; world revision bumps by 1 on import;
+//   • the complete coaster builder chain (including an open, unclosed chain),
+//     closure flag, closed `Coaster.id`, next coaster id — the closed `Coaster`
+//     path and ratings are recomputed bit-identically from the same nodes;
+//   • flat rides (exact ids, types, anchors, rotations, ticket prices), next
+//     flat-ride id, cumulative flat-ride stats; scenery boost/effective ratings
+//     are recomputed deterministically from the restored map;
+//   • staff roster (exact ids, types, tiles), next staff id, cumulative staff
+//     stats and configured breakdown seed;
+//   • finances: exact cash, startingCash, totalSpent, totalEarned,
+//     nextTransactionId and the MOST RECENT up to `SAVE_GAME_MAX_TRANSACTIONS`
+//     (500) ledger entries (older ledger history is intentionally truncated by
+//     `exportEconomySnapshot`; totals/cash/next id remain exact);
+//   • research: exact funding level, flags, active category, banked points,
+//     unlocked flat rides/track specials, completed categories, month timer,
+//     months elapsed, total funds spent and total points earned;
+//   • scenario: active scenario id, status, scenario elapsed seconds, won/lost
+//     timestamps + lose reason, and guest seed;
+//   • cumulative ride stats (`CoasterOperations.stats` and `FlatRideStats`) and
+//     the app park clock seconds.
+//
+// Explicitly NOT serialized — transient live simulation state resets on load:
+//   • Guests, litter and guest thoughts are cleared: `guests.reset({ seed:
+//     snapshot.scenario.guestSeed })`; guest PRNG restarts from that seed,
+//     guest ids/spawn timer/sim clock start fresh. No guest position, path,
+//     need, queue membership or thought is saved.
+//   • Coaster ride operations reset via `reset()`: phase `'closed'`, empty
+//     queue/boarding/riding, batch id 1, `openEventId = 0`, `openedRideId = null`,
+//     stall recovery 0, broken flag cleared; the train is parked idle at the
+//     station (`CoasterPhysics.setCoaster(coaster)` then `physics.reset()`; or
+//     `setCoaster(null)` when no closed coaster). Only cumulative `RideStats`
+//     are restored afterwards.
+//   • Flat rides reset to live phase `'idle'` with zero timers, empty queues and
+//     batch ids 1; broken flags cleared; entity/prices/stats restored.
+//   • Staff reset to live state `'idle'` at their saved tiles (heading 0, no
+//     targets/paths/timers); wage/elapsed accumulators 0; all active breakdown
+//     statuses cleared (all rides operational); breakdown event log cleared and
+//     next event id 1; breakdown PRNG reseeded from the saved seed; park rating
+//     immediately recomputed from the restored (empty guest/thought/litter)
+//     state and restored staff roster.
+//   • Scenario terminal status is preserved verbatim (won/lost remains frozen
+//     until a new `startScenario`); an in-progress scenario resumes at its
+//     saved elapsed time and evaluates objectives on the next tick, from the
+//     reset clean checkpoint.
+// Consequence: all restored durable state continues deterministically from the
+// same inputs (exact continuation for terrain/objects/finances/research/
+// scenario clock/coaster geometry/roster/stats); in-flight guest movement,
+// ride cycles, queue contents and repair timers are deliberately reset to the
+// documented clean idle state, not promised as resumable.
+//
+// ATOMIC REJECTION: `SaveLoadManager` validates the complete payload (JSON
+// syntax + UTF-8 byte bound + strict schema shape + bounds + all semantic,
+// occupancy, connectivity, id and cross-field invariants listed on the
+// snapshot types/SaveLoadManager below) BEFORE mutating any live state. Any
+// rejection returns `{ ok: false }` and leaves every live manager, scenario,
+// research state and the park clock unchanged. If an unexpected hydration step
+// fails, SaveLoadManager restores a pre-apply rollback snapshot and returns
+// error `'hydrate_failed'` (still no partial load).
+//
+// -----------------------------------------------------------------------------
+// M7 RENDER PALETTE WIRING (T7.2 + T7.3)
+// -----------------------------------------------------------------------------
+// `THEME_PALETTES` below is the single source of truth for all palette colors.
+// `ScenarioManager` implements `ThemePaletteView` (`themePalette` getter derived
+// from the active scenario definition, restored by save load). Lane 2 (T7.2):
+//   • `SceneManager` gains an optional 8th constructor argument
+//     `theme?: ThemePaletteView` and a public method
+//     `setThemePalette(palette: ThemePalette): void` (idempotent; no-op when
+//     unchanged).
+//   • `TerrainMesh` rebuilds vertex colors using `THEME_PALETTES[palette]`
+//     (grass checkerboard grassA/grassB, dirt, sand, lakebed water bed,
+//     `'path'` tiles path, cutaway base earth) and its water material color/
+//     emissive from `water`; the rebuild MUST trigger on a palette change even
+//     when `map.revision` is unchanged.
+//   • `SceneManager` sets `scene.background` and its `FogExp2` color/density
+//     from `sky`/`fogDensity`, the `DirectionalLight` color/intensity from
+//     `sun`/`sunIntensity`, and the `HemisphereLight` sky/ground colors and
+//     intensity from `hemisphereSky`/`hemisphereGround`/`hemisphereIntensity`.
+// Lane 3 (T7.3): pass `scenario` as the 8th SceneManager argument (or call
+// `scene.setThemePalette(scenario.themePalette)` at startup), call
+// `scene.setThemePalette(scenario.themePalette)` after `scenario.startScenario`
+// and after any successful save load (which restores `ScenarioManager`).
+// `terrain`/render must never mutate core state.
+//
+// RESEARCH GATING NOTE: `ResearchManager` publishes unlock state; Lane 3 uses
+// `isFlatRideUnlocked` / `isTrackSpecialUnlocked` to disable/lock palette
+// entries. Core builders/managers remain ungated at the API level so direct
+// placements and all M1–M6 tests keep their exact existing behaviour. Meadows
+// Sandbox is `freeUnlocks: true` + `researchEnabled: false` (all flat rides and
+// track specials unlocked, no R&D charges), preserving current play.
+
+// -----------------------------------------------------------------------------
+// M7 THEME PALETTES (render palette wiring + scenario identity)
+// -----------------------------------------------------------------------------
+
+/** Terrain/lighting palette theme selectable by scenarios (docs/TASKS_EXPANSION T7). */
+export type ThemePalette = 'temperate' | 'desert' | 'alpine';
+
+/** Canonical HUD/test order of theme palettes. */
+export const THEME_PALETTE_IDS: readonly ThemePalette[] = ['temperate', 'desert', 'alpine'];
+
+/**
+ * Complete color/lighting preset consumed by Lane 2 (`TerrainMesh`,
+ * `SceneManager`). All colors are 6-digit `#rrggbb` hex strings.
+ * `temperate` reproduces the locked M1–M6 diorama look exactly so the default
+ * Meadows Sandbox scenario keeps current play visually unchanged.
+ */
+export interface ThemePaletteColors {
+  readonly grassA: string;
+  readonly grassB: string;
+  readonly dirt: string;
+  readonly sand: string;
+  readonly lakebed: string;
+  readonly water: string;
+  readonly earth: string;
+  readonly path: string;
+  readonly sky: string;
+  readonly sun: string;
+  readonly hemisphereSky: string;
+  readonly hemisphereGround: string;
+  readonly sunIntensity: number;
+  readonly hemisphereIntensity: number;
+  readonly fogDensity: number;
+}
+
+/** Locked palette values (`temperate` = existing M1–M6 palette). */
+export const THEME_PALETTES: Readonly<Record<ThemePalette, ThemePaletteColors>> = {
+  temperate: {
+    grassA: '#56b870',
+    grassB: '#4ea866',
+    dirt: '#8c6d53',
+    sand: '#e6d19f',
+    lakebed: '#b59a6b',
+    water: '#38bdf8',
+    earth: '#4a3728',
+    path: '#e2e8f0',
+    sky: '#fde6c8',
+    sun: '#ffdfae',
+    hemisphereSky: '#fff1dc',
+    hemisphereGround: '#5a6b4a',
+    sunIntensity: 2.4,
+    hemisphereIntensity: 0.85,
+    fogDensity: 0.007,
+  },
+  desert: {
+    grassA: '#d9a95e',
+    grassB: '#cc974b',
+    dirt: '#a06a3c',
+    sand: '#f0d59a',
+    lakebed: '#b48a5e',
+    water: '#2ea7d9',
+    earth: '#5b3d24',
+    path: '#f3e6cf',
+    sky: '#f7d9a8',
+    sun: '#ffe0a3',
+    hemisphereSky: '#fff0d2',
+    hemisphereGround: '#8a6a4a',
+    sunIntensity: 2.7,
+    hemisphereIntensity: 0.8,
+    fogDensity: 0.006,
+  },
+  alpine: {
+    grassA: '#e8f1f5',
+    grassB: '#d8e6ee',
+    dirt: '#8a8f96',
+    sand: '#cdd8de',
+    lakebed: '#8fa6b3',
+    water: '#5cc6ee',
+    earth: '#3f4a52',
+    path: '#f5f7fa',
+    sky: '#dbeafe',
+    sun: '#eaf4ff',
+    hemisphereSky: '#f0f8ff',
+    hemisphereGround: '#6b7f8f',
+    sunIntensity: 2.1,
+    hemisphereIntensity: 0.95,
+    fogDensity: 0.009,
+  },
+};
+
+/** Minimal read-only source for the active render palette (implemented by ScenarioManager). */
+export interface ThemePaletteView {
+  readonly themePalette: ThemePalette;
+}
+
+// -----------------------------------------------------------------------------
+// M7 SCENARIO TYPES, OBJECTIVES & FIVE LOCKED PRESETS
+// -----------------------------------------------------------------------------
+
+/** Stable scenario identifiers in canonical HUD order. */
+export type ScenarioId =
+  | 'meadows_sandbox'
+  | 'canyon_rush'
+  | 'alpine_peaks'
+  | 'tight_budget'
+  | 'thrill_seeker';
+
+/** Canonical scenario order for the New Scenario selector modal (default first). */
+export const SCENARIO_IDS: readonly ScenarioId[] = [
+  'meadows_sandbox',
+  'canyon_rush',
+  'alpine_peaks',
+  'tight_budget',
+  'thrill_seeker',
+];
+
+/** Default scenario (`meadows_sandbox` keeps the current M6 sandbox play). */
+export const DEFAULT_SCENARIO_ID: ScenarioId = 'meadows_sandbox';
+
+/** Difficulty badge label for the scenario selector. */
+export type ScenarioDifficulty = 'sandbox' | 'easy' | 'medium' | 'hard' | 'expert';
+
+/** Deterministic terrain generator preset keyed by scenario. */
+export type ScenarioTerrainPreset =
+  | 'meadows'
+  | 'canyon'
+  | 'alpine'
+  | 'budget_plains'
+  | 'thrill_hills';
+
+/** Water-feature class produced by a scenario terrain generator. */
+export type ScenarioWaterFeature = 'basin' | 'river' | 'lake' | 'ponds' | 'twin_lake';
+
+/**
+ * Deterministic terrain generator parameters. `ScenarioCatalog.generateTerrain`
+ * maps this spec (plus the scenario id) to a 33×33 corner-height lattice using
+ * only deterministic arithmetic (no `Math.random`, no clock). Guarantees for
+ * every preset:
+ *  • `cornerHeights` length = `CORNER_LATTICE_SIZE * CORNER_LATTICE_SIZE` (1089),
+ *    row-major `index = cz * 33 + cx`, integer levels in [MIN_ELEVATION,
+ *    MAX_ELEVATION] (0..12), adjacent ±X/±Z corners differ by at most 1;
+ *  • all tiles within `entranceDryRadius` (Chebyshev tiles) of PARK_ENTRANCE
+ *    `(16, 0)` are dry (every corner >= `WATER_LEVEL` = 2) so the entrance and
+ *    starting plaza are buildable;
+ *  • the water feature yields at least one `'water'` tile (some corner < 2);
+ *  • the five presets produce pairwise-distinct lattices and the
+ *    `meadows_sandbox` lattice equals the default `WorldMap` seed: flat level 3
+ *    with lattice basin at (22,22) — dist <= 1 → 0, <= 2 → 1, <= 3 → 2, else 3.
+ */
+export interface ScenarioTerrainSpec {
+  readonly preset: ScenarioTerrainPreset;
+  /** Deterministic generator seed (integer 0..0xffffffff). */
+  readonly seed: number;
+  /** Nominal dry ground elevation level (integer 0..12). */
+  readonly baseLevel: number;
+  /** Maximum relief amplitude above base in levels (integer 0..7). */
+  readonly relief: number;
+  /** Waterline elevation used by the generator (WATER_LEVEL = 2). */
+  readonly waterLevel: number;
+  readonly waterFeature: ScenarioWaterFeature;
+  /** Dry radius (in tiles, >= 1) around PARK_ENTRANCE guaranteed buildable. */
+  readonly entranceDryRadius: number;
+}
+
+/** Metric kinds evaluated by ScenarioManager for win objectives. */
+export type ScenarioObjectiveKind =
+  | 'guest_count'
+  | 'cash'
+  | 'park_rating'
+  | 'ride_count'
+  | 'flat_ride_count'
+  | 'coaster_count'
+  | 'scenery_count'
+  | 'stall_count'
+  | 'staff_count'
+  | 'riders_completed'
+  | 'completed_rides'
+  | 'coaster_excitement'
+  | 'research_unlocked';
+
+/** Canonical order of scenario objective metric kinds. */
+export const SCENARIO_OBJECTIVE_KINDS: readonly ScenarioObjectiveKind[] = [
+  'guest_count',
+  'cash',
+  'park_rating',
+  'ride_count',
+  'flat_ride_count',
+  'coaster_count',
+  'scenery_count',
+  'stall_count',
+  'staff_count',
+  'riders_completed',
+  'completed_rides',
+  'coaster_excitement',
+  'research_unlocked',
+];
+
+/** Display unit hint for objective progress UI. */
+export type ScenarioObjectiveUnit =
+  | 'guests'
+  | 'dollars'
+  | 'rating'
+  | 'rides'
+  | 'riders'
+  | 'points'
+  | 'excitement';
+
+/**
+ * One win-condition threshold. An objective is complete iff
+ * `current >= target`; non-finite or negative current metrics count as 0.
+ * Objective metrics are derived live from the bound ScenarioRuntime:
+ *   • guest_count          = guests.guestCount (max GUEST_MAX_COUNT = 64)
+ *   • cash                 = economy.cash
+ *   • park_rating          = staff.parkRating (0..999)
+ *   • ride_count           = flatRides.getFlatRides().length + (builder.getCoaster() !== null ? 1 : 0)
+ *   • flat_ride_count      = flatRides.getFlatRides().length
+ *   • coaster_count        = builder.getCoaster() !== null ? 1 : 0
+ *   • scenery_count        = map.getSceneryStats().total
+ *   • stall_count          = map.getStalls().length
+ *   • staff_count          = staff.staffCount
+ *   • riders_completed     = operations.stats.ridersCompleted + flatRides.stats.ridersCompleted
+ *   • completed_rides      = operations.stats.completedRides + flatRides.stats.completedCycles
+ *   • coaster_excitement   = builder.getCoaster()?.ratings.excitement ?? 0
+ *   • research_unlocked    = research.unlockedCount
+ */
+export interface ScenarioObjective {
+  /** Stable objective id (unique within a scenario definition). */
+  readonly id: string;
+  readonly kind: ScenarioObjectiveKind;
+  /** Short human-readable label (e.g. 'Reach park rating 600'). */
+  readonly label: string;
+  readonly target: number;
+  readonly unit?: ScenarioObjectiveUnit;
+}
+
+/** Live, read-only objective progress snapshot consumed by the HUD. */
+export interface ScenarioObjectiveProgress {
+  readonly id: string;
+  readonly kind: ScenarioObjectiveKind;
+  readonly label: string;
+  readonly current: number;
+  readonly target: number;
+  readonly unit?: ScenarioObjectiveUnit;
+  readonly completed: boolean;
+  /** Clamped progress ratio in [0, 1]; 1 when target <= 0. */
+  readonly fraction: number;
+}
+
+/** Scenario lifecycle status. Terminal states stay frozen until a new scenario starts. */
+export type ScenarioStatus = 'in_progress' | 'won' | 'lost';
+
+/** Canonical status order. */
+export const SCENARIO_STATUSES: readonly ScenarioStatus[] = ['in_progress', 'won', 'lost'];
+
+/** Why a scenario was lost. */
+export type ScenarioLoseReason = 'deadline' | 'park_rating';
+
+/** Complete immutable scenario preset definition. */
+export interface ScenarioDefinition {
+  readonly id: ScenarioId;
+  readonly name: string;
+  readonly description: string;
+  readonly difficulty: ScenarioDifficulty;
+  readonly palette: ThemePalette;
+  readonly terrain: ScenarioTerrainSpec;
+  /** Whole-dollar starting cash; `startScenario` calls `economy.reset(startingCash)`. */
+  readonly startingCash: number;
+  /** Initial R&D funding level applied by `research.applyScenario(definition)`. */
+  readonly startingFunding: ResearchFundingLevel;
+  /** False only for the free-play sandbox; disables R&D billing on `ResearchManager.tick`. */
+  readonly researchEnabled: boolean;
+  /** True only for Meadows Sandbox: every flat ride and track special unlocked from the start. */
+  readonly freeUnlocks: boolean;
+  /** Positive whole simulated seconds deadline, or null for no deadline (sandbox). */
+  readonly timeLimitSeconds: number | null;
+  /** Win conditions; ALL must complete. Empty + sandbox never auto-wins. */
+  readonly objectives: readonly ScenarioObjective[];
+  /** Immediate-loss park-rating threshold in 0..999, or null when none. */
+  readonly failBelowParkRating: number | null;
+  /** Deterministic guest PRNG seed handed to `guests.reset({ seed })`. */
+  readonly guestSeed: number;
+  /** Deterministic staff breakdown PRNG seed handed to `staff.reset({ seed })`. */
+  readonly staffSeed: number;
+}
+
+/** Simulated seconds in one scenario/research month (60 s = STAFF_WAGE_PERIOD_SECONDS). */
+export const SCENARIO_SECONDS_PER_MONTH = STAFF_WAGE_PERIOD_SECONDS;
+
+/**
+ * LOCKED five scenario presets (Meadows Sandbox first). Values are immutable
+ * data; `ScenarioCatalog.definitions` must expose these exact definitions in
+ * `SCENARIO_IDS` order. Notes:
+ *  • Meadows Sandbox keeps current play: `STARTING_CASH` ($10,000), existing
+ *    default `WorldMap` terrain, no deadline, no fail threshold, no objectives,
+ *    free unlocks (all rides/track specials) and no R&D charges; seeds match
+ *    the M6 app defaults (guest seed 1, staff seed 11).
+ *  • Time deadlines are simulated seconds at 60 s per month: Canyon Rush 8
+ *    months, Alpine Peaks 10 months, Tight Budget 6 months, Thrill Seeker 9.
+ *  • Guest-count targets stay <= GUEST_MAX_COUNT (64).
+ */
+export const SCENARIO_DEFINITIONS: Readonly<Record<ScenarioId, ScenarioDefinition>> = {
+  meadows_sandbox: {
+    id: 'meadows_sandbox',
+    name: 'Meadows Sandbox',
+    description:
+      'A relaxed green meadow with free unlocks, unlimited time and no fail conditions. Build freely — the classic CoasterForge park.',
+    difficulty: 'sandbox',
+    palette: 'temperate',
+    terrain: {
+      preset: 'meadows',
+      seed: 0,
+      baseLevel: 3,
+      relief: 0,
+      waterLevel: WATER_LEVEL,
+      waterFeature: 'basin',
+      entranceDryRadius: 5,
+    },
+    startingCash: STARTING_CASH,
+    startingFunding: 'none',
+    researchEnabled: false,
+    freeUnlocks: true,
+    timeLimitSeconds: null,
+    objectives: [],
+    failBelowParkRating: null,
+    guestSeed: GUEST_DEFAULT_SEED,
+    staffSeed: 11,
+  },
+  canyon_rush: {
+    id: 'canyon_rush',
+    name: 'Canyon Rush',
+    description:
+      'Carve a thriving oasis into an ochre canyon. Attract 40 guests and raise the park rating to 600 within 8 months.',
+    difficulty: 'easy',
+    palette: 'desert',
+    terrain: {
+      preset: 'canyon',
+      seed: 101,
+      baseLevel: 3,
+      relief: 6,
+      waterLevel: WATER_LEVEL,
+      waterFeature: 'river',
+      entranceDryRadius: 5,
+    },
+    startingCash: 12_000,
+    startingFunding: 'medium',
+    researchEnabled: true,
+    freeUnlocks: false,
+    timeLimitSeconds: 480,
+    objectives: [
+      {
+        id: 'guests',
+        kind: 'guest_count',
+        label: 'Attract 40 guests',
+        target: 40,
+        unit: 'guests',
+      },
+      {
+        id: 'rating',
+        kind: 'park_rating',
+        label: 'Reach park rating 600',
+        target: 600,
+        unit: 'rating',
+      },
+    ],
+    failBelowParkRating: 200,
+    guestSeed: 17,
+    staffSeed: 23,
+  },
+  alpine_peaks: {
+    id: 'alpine_peaks',
+    name: 'Alpine Peaks',
+    description:
+      'Tame a snowy mountain valley. Build 3 rides, attract 45 guests and reach a 650 park rating within 10 months.',
+    difficulty: 'medium',
+    palette: 'alpine',
+    terrain: {
+      preset: 'alpine',
+      seed: 202,
+      baseLevel: 3,
+      relief: 7,
+      waterLevel: WATER_LEVEL,
+      waterFeature: 'lake',
+      entranceDryRadius: 5,
+    },
+    startingCash: 14_000,
+    startingFunding: 'medium',
+    researchEnabled: true,
+    freeUnlocks: false,
+    timeLimitSeconds: 600,
+    objectives: [
+      {
+        id: 'rides',
+        kind: 'ride_count',
+        label: 'Build 3 rides',
+        target: 3,
+        unit: 'rides',
+      },
+      {
+        id: 'guests',
+        kind: 'guest_count',
+        label: 'Attract 45 guests',
+        target: 45,
+        unit: 'guests',
+      },
+      {
+        id: 'rating',
+        kind: 'park_rating',
+        label: 'Reach park rating 650',
+        target: 650,
+        unit: 'rating',
+      },
+    ],
+    failBelowParkRating: 250,
+    guestSeed: 29,
+    staffSeed: 31,
+  },
+  tight_budget: {
+    id: 'tight_budget',
+    name: 'Tight Budget',
+    description:
+      'Start with only $3,500. Grow the bank to $6,000 while serving 30 guests within 6 months.',
+    difficulty: 'hard',
+    palette: 'temperate',
+    terrain: {
+      preset: 'budget_plains',
+      seed: 303,
+      baseLevel: 3,
+      relief: 1,
+      waterLevel: WATER_LEVEL,
+      waterFeature: 'ponds',
+      entranceDryRadius: 5,
+    },
+    startingCash: 3_500,
+    startingFunding: 'low',
+    researchEnabled: true,
+    freeUnlocks: false,
+    timeLimitSeconds: 360,
+    objectives: [
+      {
+        id: 'cash',
+        kind: 'cash',
+        label: 'Grow cash to $6,000',
+        target: 6_000,
+        unit: 'dollars',
+      },
+      {
+        id: 'guests',
+        kind: 'guest_count',
+        label: 'Attract 30 guests',
+        target: 30,
+        unit: 'guests',
+      },
+    ],
+    failBelowParkRating: null,
+    guestSeed: 37,
+    staffSeed: 41,
+  },
+  thrill_seeker: {
+    id: 'thrill_seeker',
+    name: 'Thrill Seeker',
+    description:
+      'Engineer a headline coaster with excitement 6.0 or higher, carry 100 riders and hold a 650 park rating within 9 months.',
+    difficulty: 'expert',
+    palette: 'temperate',
+    terrain: {
+      preset: 'thrill_hills',
+      seed: 404,
+      baseLevel: 3,
+      relief: 4,
+      waterLevel: WATER_LEVEL,
+      waterFeature: 'twin_lake',
+      entranceDryRadius: 5,
+    },
+    startingCash: 15_000,
+    startingFunding: 'high',
+    researchEnabled: true,
+    freeUnlocks: false,
+    timeLimitSeconds: 540,
+    objectives: [
+      {
+        id: 'excitement',
+        kind: 'coaster_excitement',
+        label: 'Build a coaster with excitement 6.0',
+        target: 6.0,
+        unit: 'excitement',
+      },
+      {
+        id: 'riders',
+        kind: 'riders_completed',
+        label: 'Carry 100 riders',
+        target: 100,
+        unit: 'riders',
+      },
+      {
+        id: 'rating',
+        kind: 'park_rating',
+        label: 'Reach park rating 650',
+        target: 650,
+        unit: 'rating',
+      },
+    ],
+    failBelowParkRating: 250,
+    guestSeed: 43,
+    staffSeed: 47,
+  },
+};
+
+/** Deterministic terrain produced for a scenario. */
+export interface ScenarioTerrain {
+  readonly scenarioId: ScenarioId;
+  readonly palette: ThemePalette;
+  /** 33×33 corner lattice row-major (`cz * 33 + cx`); validated per ScenarioTerrainSpec. */
+  readonly cornerHeights: readonly number[];
+}
+
+/**
+ * Scenario catalog contract. Concrete class `ScenarioCatalog` in
+ * `src/core/scenarios/ScenarioCatalog.ts` (T7.1):
+ *
+ *   export class ScenarioCatalog implements ScenarioCatalogContract {
+ *     constructor() { ... } // no arguments
+ *   }
+ *
+ * `definitions` equals `SCENARIO_DEFINITIONS` in `SCENARIO_IDS` order. `getScenario`
+ * returns null for unknown ids. `generateTerrain(id)` is pure/deterministic:
+ * repeated calls and separate catalog instances return elements equal to the same
+ * validated 1089-number lattice; returned arrays are independent snapshots
+ * (mutating them cannot affect later calls). Returns null for unknown ids.
+ */
+export interface ScenarioCatalog {
+  readonly definitions: readonly ScenarioDefinition[];
+  getScenario(id: ScenarioId): ScenarioDefinition | null;
+  generateTerrain(id: ScenarioId): ScenarioTerrain | null;
+}
+
+// -----------------------------------------------------------------------------
+// M7 SCENARIO SNAPSHOT, RUNTIME & MANAGER CONTRACT
+// -----------------------------------------------------------------------------
+
+/** Durable scenario state saved/restored in the versioned save game. */
+export interface ScenarioSnapshot {
+  readonly scenarioId: ScenarioId;
+  readonly status: ScenarioStatus;
+  /** Scenario simulated seconds elapsed (finite >= 0; frozen once won/lost). */
+  readonly elapsedSeconds: number;
+  readonly wonAtSeconds: number | null;
+  readonly lostAtSeconds: number | null;
+  readonly loseReason: ScenarioLoseReason | null;
+  /** Guest seed applied by `guests.reset({ seed: guestSeed })` on save hydration. */
+  readonly guestSeed: number;
+}
+
+/**
+ * Live read-only views ScenarioManager reads each time it evaluates objectives
+ * or starts a scenario. All managers are passed directly by Lane 3 (one-way:
+ * ScenarioManager never becomes owned by them). `clock` is optional; when
+ * present `startScenario` resets it to 0 (app park elapsed clock).
+ */
+export interface ScenarioRuntime {
+  readonly map: ScenarioTerrainMap;
+  readonly economy: EconomyManager;
+  readonly guests: GuestManager;
+  readonly builder: CoasterBuilder;
+  readonly physics: CoasterPhysics;
+  readonly operations: BreakdownCoasterOperations;
+  readonly flatRides: BreakdownFlatRideManager;
+  readonly staff: StaffManager;
+  readonly research: ResearchManager;
+  readonly clock?: ParkClock;
+}
+
+/** Construction options for ScenarioManager. */
+export interface ScenarioManagerOptions {
+  /** Catalog implementation; defaults to `new ScenarioCatalog()` (T7.1). */
+  readonly catalog?: ScenarioCatalog;
+  /** Initially active scenario id; defaults to `DEFAULT_SCENARIO_ID` ('meadows_sandbox'). */
+  readonly initialScenarioId?: ScenarioId;
+  /** Initial scenario elapsed seconds; defaults to 0 (finite >= 0, else 0). */
+  readonly initialElapsedSeconds?: number;
+}
+
+/**
+ * Shared read-only scenario view for Lane 2 (palette via ThemePaletteView) and
+ * Lane 3 (objective pill, scenario modal, win/lose overlay). No mutators.
+ */
+export interface ScenarioView extends ThemePaletteView {
+  /** Active scenario id. */
+  readonly scenarioId: ScenarioId;
+  /** Active locked definition (from the catalog). */
+  readonly definition: ScenarioDefinition;
+  readonly status: ScenarioStatus;
+  /** Reason when status === 'lost'; otherwise null. */
+  readonly statusReason: ScenarioLoseReason | null;
+  /** Simulated seconds since the active scenario started (frozen once terminal). */
+  readonly elapsedSeconds: number;
+  /**
+   * Seconds left before the deadline: null when the definition has no time
+   * limit, otherwise `max(0, timeLimitSeconds - elapsedSeconds)`.
+   */
+  readonly remainingSeconds: number | null;
+  /** Active definition palette (palette wiring source). */
+  readonly themePalette: ThemePalette;
+  /**
+   * Live objective progress in definition order, recomputed on call from the
+   * bound runtime (pure read, no mutation, no tick required). `current` is the
+   * exact metric value (0 when the metric is unavailable/non-finite);
+   * `completed = current >= target`; `fraction = target <= 0 ? 1 :
+   * clamp(current / target, 0, 1)`. Sandbox (no objectives) returns [].
+   */
+  getObjectiveProgress(): readonly ScenarioObjectiveProgress[];
+  /** The locked scenario definitions in `SCENARIO_IDS` order. */
+  getDefinitions(): readonly ScenarioDefinition[];
+}
+
+/**
+ * Scenario lifecycle + objective evaluator contract. Concrete class (T7.1):
+ *
+ *   // src/core/scenarios/ScenarioManager.ts
+ *   export class ScenarioManager implements ScenarioManagerContract {
+ *     constructor(runtime: ScenarioRuntime, options?: ScenarioManagerOptions) { ... }
+ *   }
+ *
+ * Construction sets the active definition from `options.initialScenarioId`
+ * (default `DEFAULT_SCENARIO_ID`; unknown id falls back to the default) and
+ * `elapsedSeconds = options.initialElapsedSeconds` (valid finite >= 0, else 0),
+ * `status = 'in_progress'`, timestamps/reason null. It does NOT mutate the
+ * runtime (no terrain/economy/research reset) — call `startScenario(id)` to
+ * apply a preset and reset the park.
+ *
+ * `startScenario(id)` (returns false with NO mutation when `id` is unknown in
+ * the catalog or `catalog.generateTerrain(id)` fails validation). On success,
+ * in this exact order:
+ *   1. `operations.reset()` (releases ride-bound guests, parks train, clears
+ *      ops stats/phase/events);
+ *   2. `flatRides.reset()` (releases flat-bound guests, frees footprints);
+ *   3. `staff.reset({ seed: definition.staffSeed, autoBreakdowns: true,
+ *      breakdownChancePerSecond: STAFF_BREAKDOWN_CHANCE_PER_SECOND,
+ *      forcedBreakdown: null })`;
+ *   4. `builder.clear()`;
+ *   5. `physics.setCoaster(null)`;
+ *   6. `guests.reset({ seed: definition.guestSeed })`;
+ *   7. `map.applyScenarioTerrain(terrain.cornerHeights)`;
+ *   8. `economy.reset(definition.startingCash)`;
+ *   9. `research.applyScenario(definition)`;
+ *   10. `runtime.clock?.setElapsedSeconds(0)`;
+ *   11. set active id/definition, `status = 'in_progress'`, `elapsedSeconds = 0`,
+ *       `wonAtSeconds = lostAtSeconds = null`, `loseReason = null`,
+ *       `guestSeed = definition.guestSeed`; return true.
+ *
+ * `restartScenario()` is `startScenario(current scenarioId)`.
+ *
+ * `tick(dt)` (non-finite/non-positive dt → return with no state change; also
+ * no-op when `status !== 'in_progress'`):
+ *   1. `elapsedSeconds += dt`;
+ *   2. evaluate live objective progress from the runtime; if `definition.objectives`
+ *      is non-empty and EVERY objective is completed → `status = 'won'`,
+ *      `wonAtSeconds = elapsedSeconds`, `loseReason = null`;
+ *   3. else if `failBelowParkRating !== null && staff.parkRating <
+ *      failBelowParkRating` → `status = 'lost'`, `lostAtSeconds = elapsedSeconds`,
+ *      `loseReason = 'park_rating'`;
+ *   4. else if `timeLimitSeconds !== null && elapsedSeconds >= timeLimitSeconds`
+ *      → `status = 'lost'`, `lostAtSeconds = elapsedSeconds`,
+ *      `loseReason = 'deadline'`.
+ * Once terminal, later `tick` calls do nothing (elapsed frozen).
+ *
+ * `exportScenarioSnapshot()` returns a plain copy of the durable state above.
+ * `importScenarioSnapshot(snapshot)` validates (catalog id, status, finite
+ * elapsed/won/lost values, status↔timestamp↔reason consistency, guestSeed
+ * uint32) and replaces the scenario state WITHOUT touching the runtime; returns
+ * false with no mutation on invalid input. It never auto-wins/loses on load;
+ * terminal status remains frozen, in-progress re-evaluates on the next tick.
+ */
+export interface ScenarioManager extends ScenarioView {
+  startScenario(id: ScenarioId): boolean;
+  restartScenario(): boolean;
+  tick(dt: number): void;
+  exportScenarioSnapshot(): ScenarioSnapshot;
+  importScenarioSnapshot(snapshot: ScenarioSnapshot): boolean;
+}
+
+// -----------------------------------------------------------------------------
+// M7 R&D RESEARCH (funding, monthly points, deterministic unlocks)
+// -----------------------------------------------------------------------------
+
+/** Research project categories (flat rides + track specials). */
+export type ResearchCategory = 'flat_rides' | 'track_specials';
+
+/** Canonical category order (also the default project completion order). */
+export const RESEARCH_CATEGORIES: readonly ResearchCategory[] = ['flat_rides', 'track_specials'];
+
+/** Unlockable research items: every flat-ride type and every track special. */
+export type ResearchUnlockItem = FlatRideType | TrackSpecialType;
+
+/** Monthly R&D funding level (UI: None / Low / Medium / High). */
+export type ResearchFundingLevel = 'none' | 'low' | 'medium' | 'high';
+
+/** Canonical HUD/test order of funding levels. */
+export const RESEARCH_FUNDING_LEVELS: readonly ResearchFundingLevel[] = [
+  'none',
+  'low',
+  'medium',
+  'high',
+];
+
+/** Human-readable labels for the R&D Funding panel. */
+export const RESEARCH_FUNDING_LABELS: Readonly<Record<ResearchFundingLevel, string>> = {
+  none: 'None',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+};
+
+/** Ledger label passed to `economy.spend(..., 'build', label)` for R&D. */
+export const RESEARCH_FUNDING_LABEL = 'R&D funding';
+
+/** Simulated seconds per R&D billing month (60 s, shared with staff wages). */
+export const RESEARCH_MONTH_SECONDS = STAFF_WAGE_PERIOD_SECONDS;
+
+/** Whole-dollar monthly R&D charge per funding level (deducted at month boundaries). */
+export const RESEARCH_FUNDING_MONTHLY_COST: Readonly<Record<ResearchFundingLevel, number>> = {
+  none: 0,
+  low: 150,
+  medium: 350,
+  high: 800,
+};
+
+/** Research points granted per successfully funded month at each funding level. */
+export const RESEARCH_POINTS_PER_MONTH: Readonly<Record<ResearchFundingLevel, number>> = {
+  none: 0,
+  low: 1,
+  medium: 3,
+  high: 7,
+};
+
+/** One unlockable research item definition. */
+export interface ResearchItemDefinition {
+  readonly id: ResearchUnlockItem;
+  readonly category: ResearchCategory;
+  readonly label: string;
+  /** Whole research points required to unlock this item (> 0). */
+  readonly cost: number;
+}
+
+/**
+ * Locked research catalog: per-category items in deterministic unlock order
+ * (`flat_rides` follows FLAT_RIDE_TYPES, `track_specials` follows
+ * TRACK_SPECIAL_TYPES). Points are applied to the active category in this order.
+ */
+export const RESEARCH_ITEMS: Readonly<Record<ResearchCategory, readonly ResearchItemDefinition[]>> = {
+  flat_rides: [
+    { id: 'ferris_wheel', category: 'flat_rides', label: 'Ferris Wheel', cost: 2 },
+    { id: 'swing_carousel', category: 'flat_rides', label: 'Swing Carousel', cost: 3 },
+    { id: 'drop_tower', category: 'flat_rides', label: 'Drop Tower', cost: 4 },
+  ],
+  track_specials: [
+    { id: 'bank_left', category: 'track_specials', label: 'Left Bank', cost: 1 },
+    { id: 'bank_right', category: 'track_specials', label: 'Right Bank', cost: 1 },
+    { id: 'brakes', category: 'track_specials', label: 'Brakes', cost: 2 },
+    { id: 'vertical_loop', category: 'track_specials', label: 'Vertical Loop', cost: 4 },
+  ],
+};
+
+/** Total unlockable research items (7). */
+export const RESEARCH_TOTAL_ITEMS = 7;
+
+/**
+ * Immutable research state snapshot (also the complete serialized research
+ * payload). All fields are primitive/arrays and bounded by save validation:
+ *   • `freeUnlocks || !researchEnabled` means all 7 items are unlocked,
+ *     completedCategories = both categories, activeCategory = null, monthTimer 0;
+ *   • unlocked items always form a canonical-order prefix per category;
+ *   • `points` are unspent research points banked toward the active category;
+ *   • `monthTimer` is in [0, RESEARCH_MONTH_SECONDS); `monthsElapsed` counts
+ *     completed R&D month boundaries; totalFundsSpent/totalPointsEarned are
+ *     cumulative non-negative integers.
+ */
+export interface ResearchState {
+  readonly funding: ResearchFundingLevel;
+  readonly researchEnabled: boolean;
+  readonly freeUnlocks: boolean;
+  readonly activeCategory: ResearchCategory | null;
+  readonly points: number;
+  readonly unlockedFlatRides: readonly FlatRideType[];
+  readonly unlockedTrackSpecials: readonly TrackSpecialType[];
+  readonly completedCategories: readonly ResearchCategory[];
+  readonly monthTimer: number;
+  readonly monthsElapsed: number;
+  readonly totalFundsSpent: number;
+  readonly totalPointsEarned: number;
+}
+
+/** Construction/reset options for ResearchManager (defaults keep current free play). */
+export interface ResearchManagerOptions {
+  /** Free unlocks (default true): all items unlocked, no R&D billing. */
+  readonly freeUnlocks?: boolean;
+  /** Enables R&D billing (default false); effective free when false. */
+  readonly researchEnabled?: boolean;
+  /** Initial funding level (default 'none'). */
+  readonly funding?: ResearchFundingLevel;
+}
+
+/**
+ * Read-only research view for Lane 3 R&D panel and palette locking. No
+ * mutators. `state` returns a live immutable snapshot (callers must not mutate
+ * arrays). The predicate methods are total: unknown/invalid item strings return
+ * false without throwing.
+ */
+export interface ResearchView {
+  readonly state: ResearchState;
+  /** Number of unlocked items (0..7; 7 when freeUnlocks/!researchEnabled). */
+  readonly unlockedCount: number;
+  /** True iff every research item is unlocked. */
+  readonly allUnlocked: boolean;
+  isUnlocked(item: ResearchUnlockItem): boolean;
+  isFlatRideUnlocked(type: FlatRideType): boolean;
+  isTrackSpecialUnlocked(type: TrackSpecialType): boolean;
+  /**
+   * Cost in points of the next locked item in `activeCategory`, or null when
+   * all items are unlocked / free / no active category.
+   */
+  getNextUnlockCost(): number | null;
+}
+
+/**
+ * Deterministic R&D research contract. Concrete class (T7.1):
+ *
+ *   // src/core/economy/ResearchManager.ts
+ *   export class ResearchManager implements ResearchManagerContract {
+ *     constructor(economy: EconomyManagerContract, options?: ResearchManagerOptions) { ... }
+ *   }
+ *
+ * Defaults (no options): `freeUnlocks = true`, `researchEnabled = false`,
+ * `funding = 'none'` — current M6 play remains fully unlocked with no charges.
+ * Effective free mode is `freeUnlocks || !researchEnabled`: all 7 items are
+ * unlocked (unlockedFlatRides = FLAT_RIDE_TYPES order, unlockedTrackSpecials =
+ * TRACK_SPECIAL_TYPES order), completedCategories = RESEARCH_CATEGORIES order,
+ * activeCategory = null, points = 0, monthTimer = 0. Reading state never
+ * consumes RNG/time.
+ *
+ * `applyScenario(definition)`: resets state to the scenario policy:
+ *   `freeUnlocks = definition.freeUnlocks || !definition.researchEnabled`,
+ *   `researchEnabled = definition.researchEnabled && !definition.freeUnlocks`,
+ *   `funding = freeUnlocks ? 'none' : definition.startingFunding`;
+ *   if free: all items unlocked/completed, activeCategory null, points 0;
+ *   else: unlocked lists empty, completedCategories empty, activeCategory =
+ *   RESEARCH_CATEGORIES[0] ('flat_rides'), points 0. In both cases
+ *   monthTimer = monthsElapsed = totalFundsSpent = totalPointsEarned = 0.
+ *
+ * `setFunding(level)`: returns false with no mutation when invalid level, or
+ * while effective free mode (freeUnlocks or !researchEnabled); otherwise sets
+ * `funding = level` and returns true. `setActiveCategory(category)`: returns
+ * false with no mutation when effective free, invalid, already completed, or
+ * when activeCategory is already that category? (switching to an incomplete
+ * category, including re-selecting the current one, returns true); otherwise
+ * sets activeCategory and returns true. Banked `points` carry across a switch.
+ *
+ * `tick(dt)` (non-finite/non-positive dt ignored; no-op in effective free
+ * mode): `monthTimer += dt`; while `monthTimer >= RESEARCH_MONTH_SECONDS`:
+ *   subtract one period; `monthsElapsed += 1`;
+ *   let cost = RESEARCH_FUNDING_MONTHLY_COST[funding];
+ *   let pointsGranted = 0;
+ *   if cost > 0 and `economy.spend(cost, 'build', RESEARCH_FUNDING_LABEL)`
+ *     returns true: `totalFundsSpent += cost`;
+ *     `pointsGranted = RESEARCH_POINTS_PER_MONTH[funding]`;
+ *   (if cost === 0 or spend fails, pointsGranted = 0 for that month; no
+ *    negative balance and no ledger entry on failure; 'none' never spends)
+ *   `points += pointsGranted`; `totalPointsEarned += pointsGranted`;
+ *   then spend points in the active category in canonical item order:
+ *     while activeCategory !== null and points >= next item cost:
+ *       deduct cost, append item to its unlocked list;
+ *       when the category's last item unlocks, append category to
+ *       completedCategories (canonical order) and set activeCategory to the
+ *       first category in RESEARCH_CATEGORIES order not yet completed (or null);
+ *     remaining points are kept banked (no reset to 0).
+ * `tick` is deterministic and uses no RNG/clock.
+ *
+ * `reset(options?)`: if options supplied, any provided field replaces the
+ * configured option (omitted fields keep prior values; invalid values fall
+ * back to defaults); then restores the initial free/empty state from the
+ * configured `freeUnlocks`/`researchEnabled`/`funding` (monthTimer=0,
+ * monthsElapsed=0, totals=0). Leaves economy/map untouched (already spent funds
+ * are not refunded).
+ *
+ * `exportResearchSnapshot()` returns an independent copy of the complete
+ * `ResearchState`. `importResearchSnapshot(snapshot)` validates completely
+ * (enums, array membership/uniqueness, prefix unlock order, completed-category
+ * consistency, activeCategory incomplete, finite integer points [0,
+ * SAVE_GAME_MAX_RESEARCH_POINTS], monthTimer in [0, RESEARCH_MONTH_SECONDS),
+ * monthsElapsed integer >= 0, totals integers >= 0, free-mode all-unlocked
+ * invariants) and replaces state; returns false with no mutation on invalid
+ * input.
+ */
+export interface ResearchManager extends ResearchView {
+  setFunding(level: ResearchFundingLevel): boolean;
+  setActiveCategory(category: ResearchCategory): boolean;
+  applyScenario(definition: ScenarioDefinition): void;
+  tick(dt: number): void;
+  reset(options?: ResearchManagerOptions): void;
+  exportResearchSnapshot(): ResearchState;
+  importResearchSnapshot(snapshot: ResearchState): boolean;
+}
+
+// -----------------------------------------------------------------------------
+// M7 SNAPSHOT / SAVE GAME TYPES & BOUNDED VALIDATION CONSTANTS
+// -----------------------------------------------------------------------------
+
+/** App-owned park clock adapter used for scenario reset + save/load time restore. */
+export interface ParkClock {
+  /** Simulated park seconds elapsed (finite >= 0). */
+  getElapsedSeconds(): number;
+  /** Restores the park clock to `seconds` (validated finite >= 0 by callers). */
+  setElapsedSeconds(seconds: number): void;
+}
+
+/** One serialized stall (service tile is derived from x,z + rotation). */
+export interface SerializedStall {
+  readonly id: number;
+  readonly type: StallType;
+  readonly x: number;
+  readonly z: number;
+  readonly rotation: BuildRotation;
+}
+
+/** One serialized scenery entity (serviceTile is derived from rotation for benches). */
+export interface SerializedScenery {
+  readonly id: number;
+  readonly type: SceneryType;
+  readonly x: number;
+  readonly z: number;
+  readonly rotation: BuildRotation;
+}
+
+/** One serialized ride entrance/exit booth pair. */
+export interface SerializedRideBoothPair {
+  readonly id: number;
+  readonly rideId: number;
+  readonly entranceX: number;
+  readonly entranceZ: number;
+  readonly entranceRotation: BuildRotation;
+  readonly exitX: number;
+  readonly exitZ: number;
+  readonly exitRotation: BuildRotation;
+}
+
+/**
+ * Complete serialized map state (terrain + map-owned objects). Track-tile
+ * occupancy is rebuilt from `CoasterBuilderSnapshot`; flat-ride reservations
+ * are rebuilt from `FlatRideManagerSnapshot`; surfaces are recomputed from
+ * `cornerHeights` by the deterministic waterline rule.
+ *
+ * `exportWorldSnapshot` export order: cornerHeights row-major (length 1089);
+ * paths row-major by tile index; stalls/rideBooths/scenery in ascending id
+ * (creation) order; next ids >= 1 and strictly greater than the max id in the
+ * corresponding list.
+ */
+export interface WorldMapSnapshot {
+  readonly cornerHeights: readonly number[];
+  readonly paths: readonly GridPos[];
+  readonly stalls: readonly SerializedStall[];
+  readonly rideBooths: readonly SerializedRideBoothPair[];
+  readonly scenery: readonly SerializedScenery[];
+  readonly nextStallId: number;
+  readonly nextRideEntranceExitId: number;
+  readonly nextSceneryId: number;
+}
+
+/** Serializable coaster chain + closed-circuit identity. */
+export interface CoasterBuilderSnapshot {
+  /** Current chain nodes in travel order (0..SAVE_GAME_MAX_TRACK_NODES). */
+  readonly nodes: readonly TrackNode[];
+  readonly closed: boolean;
+  /** Closed `Coaster.id` (null when !closed). */
+  readonly coasterId: number | null;
+  /** Next 1-based coaster id (>= 1; > coasterId when closed). */
+  readonly nextCoasterId: number;
+}
+
+/** Durable coaster operations stats; live lifecycle resets to closed/idle on import. */
+export interface CoasterOperationsSnapshot {
+  readonly stats: RideStats;
+}
+
+/** One serialized flat-ride entity (footprint/access derived from x,z + rotation). */
+export interface SerializedFlatRide {
+  readonly id: number;
+  readonly type: FlatRideType;
+  readonly x: number;
+  readonly z: number;
+  readonly rotation: BuildRotation;
+  readonly ticketPrice: number;
+}
+
+/** Durable flat-ride state; live phases/queues reset to idle on import. */
+export interface FlatRideManagerSnapshot {
+  /** Flat rides in ascending id order. */
+  readonly flatRides: readonly SerializedFlatRide[];
+  readonly nextRideId: number;
+  readonly stats: FlatRideStats;
+}
+
+/** One serialized employee (live state resets to idle at the saved tile). */
+export interface SerializedStaffMember {
+  readonly id: number;
+  readonly type: StaffType;
+  readonly x: number;
+  readonly z: number;
+}
+
+/** Durable staff roster/stats/seed; live states/breakdowns reset on import. */
+export interface StaffManagerSnapshot {
+  readonly staff: readonly SerializedStaffMember[];
+  readonly nextStaffId: number;
+  readonly stats: StaffStats;
+  /** Configured breakdown PRNG seed restored by `reset({ seed })` semantics. */
+  readonly seed: number;
+}
+
+/**
+ * Serialized finances. `exportEconomySnapshot` keeps at most the most recent
+ * `SAVE_GAME_MAX_TRANSACTIONS` (500) ledger entries (ascending id order);
+ * cash/startingCash/totalSpent/totalEarned/nextTransactionId are exact.
+ */
+export interface EconomySnapshot {
+  readonly cash: number;
+  readonly startingCash: number;
+  readonly totalSpent: number;
+  readonly totalEarned: number;
+  readonly nextTransactionId: number;
+  readonly transactions: readonly Transaction[];
+}
+
+/** Save format tag (explicit format + explicit version). */
+export const SAVE_GAME_FORMAT = 'coasterforge-save' as const;
+
+/** Explicit save schema version; bump on any incompatible schema change. */
+export const SAVE_GAME_VERSION = 1 as const;
+
+/** Maximum UTF-8 JSON payload size accepted by parse/serialize (512 KiB). */
+export const SAVE_GAME_MAX_BYTES = 512 * 1024;
+
+/** Maximum retained ledger entries in a save (most recent kept). */
+export const SAVE_GAME_MAX_TRANSACTIONS = 500;
+
+/** Maximum builder chain nodes in a save. */
+export const SAVE_GAME_MAX_TRACK_NODES = 512;
+
+/** Maximum flat rides in a save. */
+export const SAVE_GAME_MAX_FLAT_RIDES = 256;
+
+/** Maximum staff members in a save (== STAFF_MAX_COUNT). */
+export const SAVE_GAME_MAX_STAFF = STAFF_MAX_COUNT;
+
+/** Maximum path tiles in a save (<= 1024 grid tiles). */
+export const SAVE_GAME_MAX_PATHS = GRID_SIZE * GRID_SIZE;
+
+/** Maximum stalls in a save (<= 1024 grid tiles). */
+export const SAVE_GAME_MAX_STALLS = GRID_SIZE * GRID_SIZE;
+
+/** Maximum ride booth pairs in a save (<= 1024 grid tiles). */
+export const SAVE_GAME_MAX_BOOTHS = GRID_SIZE * GRID_SIZE;
+
+/** Maximum scenery entities in a save (<= 1024 grid tiles). */
+export const SAVE_GAME_MAX_SCENERY = GRID_SIZE * GRID_SIZE;
+
+/** Maximum whole-dollar amount / cumulative stat accepted in a save. */
+export const SAVE_GAME_MAX_MONEY = 1_000_000_000;
+
+/** Maximum banked/total research points accepted in a save. */
+export const SAVE_GAME_MAX_RESEARCH_POINTS = 100_000;
+
+/** Maximum elapsed seconds (park/scenario/ride) accepted in a save. */
+export const SAVE_GAME_MAX_ELAPSED_SECONDS = 1_000_000_000;
+
+/**
+ * Versioned plain-JSON save payload (format `coasterforge-save`, version 1).
+ * Strict shape: every object must contain exactly the documented keys (no
+ * missing/extra keys), all numbers finite; integer fields integers; enums exact.
+ * Semantics and reset policy are documented in the M7 persistence policy above.
+ */
+export interface SerializedSaveGame {
+  readonly format: typeof SAVE_GAME_FORMAT;
+  readonly version: typeof SAVE_GAME_VERSION;
+  readonly scenario: ScenarioSnapshot;
+  readonly world: WorldMapSnapshot;
+  readonly builder: CoasterBuilderSnapshot;
+  readonly operations: CoasterOperationsSnapshot;
+  readonly flatRides: FlatRideManagerSnapshot;
+  readonly staff: StaffManagerSnapshot;
+  readonly economy: EconomySnapshot;
+  readonly research: ResearchState;
+  readonly parkElapsedSeconds: number;
+}
+
+/** Coarse, deterministic validation failure categories. */
+export type SaveLoadErrorCode =
+  | 'invalid_json'
+  | 'too_large'
+  | 'invalid_format'
+  | 'unsupported_version'
+  | 'schema_invalid'
+  | 'invalid_state'
+  | 'hydrate_failed';
+
+/** Result of `SaveLoadManager.serialize()`. */
+export interface SaveSerializeResult {
+  readonly ok: boolean;
+  readonly json: string | null;
+  readonly error: SaveLoadErrorCode | null;
+  readonly message: string;
+}
+
+/** Result of pure validation/parsing (`validateSave` / `parseJson`). */
+export interface SaveParseResult {
+  readonly ok: boolean;
+  readonly save: SerializedSaveGame | null;
+  readonly error: SaveLoadErrorCode | null;
+  readonly message: string;
+}
+
+/** Result of apply/load operations (`applySave` / `loadJson`). */
+export interface SaveLoadResult {
+  readonly ok: boolean;
+  readonly save: SerializedSaveGame | null;
+  readonly error: SaveLoadErrorCode | null;
+  readonly message: string;
+}
+
+// -----------------------------------------------------------------------------
+// M7 SNAPSHOT / HYDRATION METHOD EXTENSIONS ON EXISTING CORE MANAGERS
+// -----------------------------------------------------------------------------
+
+/** M7 terrain reset extension implemented by `WorldMap` in T7.1. */
+export interface ScenarioTerrainMap extends ParkExpansionMap {
+  /**
+   * Atomically replaces the entire map with a fresh park on the given 33×33
+   * corner lattice: validates length 1089 / integer levels 0..12 / adjacent
+   * slope <= 1; on failure returns false with NO mutation. On success clears
+   * every path/stall/booth/scenery/reservation/track occupancy, resets all
+   * next ids to 1, writes the heights, re-derives surfaces, re-seeds the park
+   * entrance at (16,0) (no revision bump from seeding), and bumps `revision`
+   * by exactly 1. Returns true.
+   */
+  applyScenarioTerrain(cornerHeights: readonly number[]): boolean;
+}
+
+/** M7 snapshot/hydration extension implemented by `WorldMap` in T7.1. */
+export interface SaveableWorldMap extends ScenarioTerrainMap {
+  exportWorldSnapshot(): WorldMapSnapshot;
+  /**
+   * Validates and replaces all map state from a snapshot (no partial load);
+   * invalid input returns false with no mutation. On success restores terrain,
+   * paths, stalls, booths, scenery and next ids with exact entity ids, clears
+   * all track/footprint occupancy, re-derives surfaces, re-seeds the entrance,
+   * and bumps `revision` by exactly 1. Track/flat-ride occupancy is restored
+   * afterwards by their owning managers' hydration methods.
+   */
+  importWorldSnapshot(snapshot: WorldMapSnapshot): boolean;
+}
+
+/** M7 snapshot/hydration extension implemented by `EconomyManager` in T7.1. */
+export interface SaveableEconomyManager extends EconomyManager {
+  /** Plain copy; transactions are the most recent <= SAVE_GAME_MAX_TRANSACTIONS entries. */
+  exportEconomySnapshot(): EconomySnapshot;
+  /** Validates and replaces cash/startingCash/totals/next id/ledger atomically. */
+  importEconomySnapshot(snapshot: EconomySnapshot): boolean;
+}
+
+/** M7 snapshot/hydration extension implemented by `CoasterBuilder` in T7.1. */
+export interface SaveableCoasterBuilder extends CoasterBuilder {
+  exportCoasterSnapshot(): CoasterBuilderSnapshot;
+  /**
+   * Validates the chain against the current map and replaces builder state;
+   * false with NO mutation on invalid input. Nodes are restored exactly (same
+   * nodes, closed flag, exact closed `Coaster.id`, nextCoasterId); track tiles
+   * are reserved via the map. Closed path/ratings recompute deterministically.
+   */
+  importCoasterSnapshot(snapshot: CoasterBuilderSnapshot): boolean;
+}
+
+/** M7 snapshot/hydration extension implemented by `CoasterOperations` in T7.1. */
+export interface SaveableCoasterOperations extends BreakdownCoasterOperations {
+  exportOperationsSnapshot(): CoasterOperationsSnapshot;
+  /**
+   * Validates stats; resets live operations (closed, empty queues, parked
+   * train, openEventId 0, openedRideId null, broken flags clear, batch id 1)
+   * and restores exact cumulative stats. False with no mutation when invalid.
+   */
+  importOperationsSnapshot(snapshot: CoasterOperationsSnapshot): boolean;
+}
+
+/** M7 snapshot/hydration extension implemented by `FlatRideManager` in T7.1. */
+export interface SaveableFlatRideManager extends BreakdownFlatRideManager {
+  exportFlatRideSnapshot(): FlatRideManagerSnapshot;
+  /**
+   * Validates the snapshot against the current map and atomically replaces
+   * flat-ride state: exact entities/ids/prices/footprints restored idle (no
+   * live queues/timers, broken flags clear, batch ids 1), cumulative stats and
+   * nextRideId restored, scenery boost/effective ratings recomputed. False
+   * with no mutation on invalid input.
+   */
+  importFlatRideSnapshot(snapshot: FlatRideManagerSnapshot): boolean;
+}
+
+/** M7 snapshot/hydration extension implemented by `StaffManager` in T7.1. */
+export interface SaveableStaffManager extends StaffManager {
+  exportStaffSnapshot(): StaffManagerSnapshot;
+  /**
+   * Validates the snapshot against the current map and atomically replaces
+   * staff state: exact roster ids/types/tiles restored as `'idle'` at tile
+   * centres (heading 0, no targets/paths/timers), stats/nextStaffId/seed
+   * restored, breakdown statuses/events cleared (next event id 1), timers 0,
+   * PRNG reset to seed, rating immediately refreshed. False with no mutation on
+   * invalid input.
+   */
+  importStaffSnapshot(snapshot: StaffManagerSnapshot): boolean;
+}
+
+// -----------------------------------------------------------------------------
+// M7 SAVE/LOAD MANAGER CONTRACT (validated, bounded, atomic)
+// -----------------------------------------------------------------------------
+
+/** Live managers SaveLoadManager captures from and hydrates into. */
+export interface SaveLoadContext {
+  readonly scenario: ScenarioManager;
+  readonly world: SaveableWorldMap;
+  readonly economy: SaveableEconomyManager;
+  readonly builder: SaveableCoasterBuilder;
+  readonly physics: CoasterPhysics;
+  readonly operations: SaveableCoasterOperations;
+  readonly flatRides: SaveableFlatRideManager;
+  readonly staff: SaveableStaffManager;
+  readonly guests: GuestManager;
+  readonly research: ResearchManager;
+  readonly clock: ParkClock;
+}
+
+/** Construction options for SaveLoadManager. */
+export interface SaveLoadManagerOptions {
+  /** Max UTF-8 JSON bytes accepted/serialized; default SAVE_GAME_MAX_BYTES; integer in [1024, 4 MiB]. */
+  readonly maxBytes?: number;
+}
+
+/**
+ * Versioned JSON save/load contract. Concrete class (T7.1):
+ *
+ *   // src/core/sim/SaveLoadManager.ts
+ *   export class SaveLoadManager implements SaveLoadManagerContract {
+ *     constructor(context: SaveLoadContext, options?: SaveLoadManagerOptions) { ... }
+ *   }
+ *
+ * `capture()` (pure read, no mutation): builds a fresh, independent
+ * `SerializedSaveGame` from the live context: scenario snapshot, world, builder,
+ * operations stats, flat rides, staff, economy, research state, park clock.
+ * Mutating the returned object cannot affect live state. `serialize()` calls
+ * `capture()`, `JSON.stringify`s it compactly, and returns `{ ok: true, json,
+ * error: null, message: '' }` when the UTF-8 byte length is <= maxBytes; else
+ * `{ ok: false, json: null, error: 'too_large', message }` (no partial output).
+ *
+ * `validateSave(raw)` (pure, never throws, never mutates): returns a
+ * `SaveParseResult`; validation order and rules:
+ *   1. plain object with exact top-level keys → else `schema_invalid`;
+ *      `format === SAVE_GAME_FORMAT` → else `invalid_format`;
+ *      `version === SAVE_GAME_VERSION` → else `unsupported_version`.
+ *   2. size/limits: serialized/UTF-8 payload <= maxBytes (`too_large` when a
+ *      caller passes oversized JSON to `parseJson`); array lengths <= the
+ *      SAVE_GAME_MAX_* bounds (`schema_invalid`).
+ *   3. strict schema for every nested object (exact keys, finite numbers,
+ *      integers, valid enums/rotations/types, `Object.hasOwn`, no
+ *      arrays/objects where scalars expected) → `schema_invalid` on any error.
+ *   4. semantic validation → `invalid_state`:
+ *      • terrain: cornerHeights length 1089, ints 0..12, adjacent ±X/±Z delta
+ *        <= 1; entrance tile (16,0) corners all >= WATER_LEVEL (2); parked
+ *        objects only on dry tiles.
+ *      • paths: unique in-bounds tiles not equal to PARK_ENTRANCE; each is dry
+ *        under the snapshot terrain; all listed stalls/booths/scenery/flat
+ *        rides/track nodes must not overlap paths, the entrance, or each other
+ *        (map tiles are exclusive).
+ *      • stalls/scenery/booths: ids positive unique (ascending export), next
+ *        ids > max id; booth rideIds positive unique; in-bounds dry tiles;
+ *        rotation in BUILD_ROTATIONS; stall and bench scenery service tiles /
+ *        both booth access tiles in bounds, walkable via the snapshot path set
+ *        + entrance, and connected to the entrance through those tiles; booth
+ *        entrance/exit positions distinct.
+ *      • flat rides: ids positive unique, nextRideId > max id; layout footprint
+ *        and access tiles in bounds; footprint 4 tiles empty of paths/stalls/
+ *        booths/scenery/other flat rides/track and dry; both access tiles
+ *        walkable/connected; ticketPrice integer in [FLAT_RIDE_TICKET_PRICE_MIN,
+ *        FLAT_RIDE_TICKET_PRICE_MAX]; stats non-negative finite numbers.
+ *      • builder: nodes length <= bound; chain starts with 'station'; each
+ *        node has valid type (TRACK_PIECE_KINDS), in-bounds x/z, heading in
+ *        BUILD_ROTATIONS, y a multiple of 0.5 >= 0.5; each subsequent node is
+ *        at the previous exit tile/heading/height-delta; distinct node tiles;
+ *        node tiles dry, unoccupied by map objects/paths, and meeting
+ *        `node.y >= maxCornerWorldY(tile) + TRACK_CLEARANCE_Y`; closed iff the
+ *        last exit returns to node 0's tile/heading/y; closed requires
+ *        coasterId positive integer < nextCoasterId; open requires
+ *        coasterId === null; nextCoasterId >= 1.
+ *      • operations stats: counts/revenue non-negative integers <= money/stat
+ *        bound; lastRideDurationSeconds finite >= 0; lastRideStats null or four
+ *        finite non-negative numbers.
+ *      • staff: ids positive unique ascending <= nextStaffId-1; roster length
+ *        <= STAFF_MAX_COUNT; type in STAFF_TYPES; tiles in-bounds walkable and
+ *        connected to the entrance; stats counts/wages non-negative whole
+ *        integers; seed uint32.
+ *      • economy: cash/startingCash/totals integers in [0, bound];
+ *        cash === startingCash + totalEarned - totalSpent; transactions length
+ *        <= SAVE_GAME_MAX_TRANSACTIONS, ids strictly ascending positive <
+ *        nextTransactionId, kinds in TransactionKind, amounts/balanceAfter
+ *        integers with balanceAfter in [0, bound], labels non-empty strings
+ *        (<= 200 chars); if transactions non-empty its last balanceAfter === cash;
+ *        nextTransactionId >= 1.
+ *      • research: enums valid; unlocked items unique valid and canonical-order
+ *        prefixes of RESEARCH_ITEMS; completedCategories valid/unique and each
+ *        completed category has all its items unlocked; activeCategory null or
+ *        an incomplete valid category; free mode (`freeUnlocks ||
+ *        !researchEnabled`) requires all 7 items unlocked, both categories
+ *        completed, activeCategory null and points 0; points integer in [0,
+ *        SAVE_GAME_MAX_RESEARCH_POINTS]; monthTimer finite in [0,
+ *        RESEARCH_MONTH_SECONDS); monthsElapsed integer >= 0; totalFundsSpent/
+ *        totalPointsEarned integers in [0, bound].
+ *      • scenario: id in SCENARIO_IDS; status in SCENARIO_STATUSES; elapsedSeconds
+ *        finite in [0, SAVE_GAME_MAX_ELAPSED_SECONDS]; wonAtSeconds/lostAtSeconds
+ *        null or finite in [0, elapsedSeconds]; status 'in_progress' → both null
+ *        and loseReason null; 'won' → wonAtSeconds !== null, lostAtSeconds null,
+ *        loseReason null; 'lost' → lostAtSeconds !== null, wonAtSeconds null,
+ *        loseReason in {'deadline','park_rating'}; guestSeed uint32;
+ *        parkElapsedSeconds finite in [0, SAVE_GAME_MAX_ELAPSED_SECONDS].
+ * `parseJson(json)`: non-string → `invalid_json`; UTF-8 byte length > maxBytes
+ * (checked BEFORE parsing) → `too_large`; JSON.parse failure → `invalid_json`;
+ * otherwise `validateSave(parsed)`; never mutates context.
+ *
+ * `applySave(save)` (atomic): validates `save` first (invalid → error, no
+ * mutation). Then applies the exact M7 hydration order below, after capturing a
+ * rollback snapshot of live state; if any step unexpectedly fails, restore the
+ * rollback snapshot and return `{ ok: false, save: null, error: 'hydrate_failed',
+ * message }`:
+ *   1. `operations.reset()`;
+ *   2. `flatRides.reset()`;
+ *   3. `staff.reset({ seed: save.staff.seed, autoBreakdowns: true,
+ *      breakdownChancePerSecond: STAFF_BREAKDOWN_CHANCE_PER_SECOND,
+ *      forcedBreakdown: null })`;
+ *   4. `guests.reset({ seed: save.scenario.guestSeed })`;
+ *   5. `builder.clear()`; `physics.setCoaster(null)`;
+ *   6. `world.importWorldSnapshot(save.world)`;
+ *   7. `builder.importCoasterSnapshot(save.builder)`;
+ *   8. `physics.setCoaster(builder.getCoaster())`; `physics.reset()` (parked idle);
+ *   9. `flatRides.importFlatRideSnapshot(save.flatRides)`;
+ *   10. `operations.importOperationsSnapshot(save.operations)`;
+ *   11. `staff.importStaffSnapshot(save.staff)`;
+ *   12. `research.importResearchSnapshot(save.research)`;
+ *   13. `scenario.importScenarioSnapshot(save.scenario)`;
+ *   14. `economy.importEconomySnapshot(save.economy)`;
+ *   15. `clock.setElapsedSeconds(save.parkElapsedSeconds)`.
+ * Returns `{ ok: true, save: <deep copy>, error: null, message: '' }` on
+ * success. `loadJson(json)` = `parseJson` then `applySave` (atomic; invalid JSON
+ * never mutates live state); returns the `SaveLoadResult`.
+ *
+ * Validation must be non-throwing on every malformed/hostile JSON input and
+ * must not read outside the parsed value; array/string/number bounds above
+ * guarantee bounded work and memory. All error messages are short
+ * human-readable strings (never include raw payload contents).
+ */
+export interface SaveLoadManager {
+  readonly maxBytes: number;
+  capture(): SerializedSaveGame;
+  serialize(): SaveSerializeResult;
+  validateSave(raw: unknown): SaveParseResult;
+  parseJson(json: string): SaveParseResult;
+  applySave(save: SerializedSaveGame): SaveLoadResult;
+  loadJson(json: string): SaveLoadResult;
+}
+

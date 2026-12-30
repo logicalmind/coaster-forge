@@ -8,9 +8,11 @@
  *   new SceneManager(container, map, guests?, coasterView?, operations?: RideParticleView)
  *   new SceneManager(container, map, guests?, coasterView?, operations?, flatRides?: FlatRideView)
  *   new SceneManager(container, map, guests?, coasterView?, operations?, flatRides?, staff?: ParkManagementView)
+ *   new SceneManager(container, map, guests?, coasterView?, operations?, flatRides?, staff?, theme?: ThemePaletteView)
  *   readonly canvas: HTMLCanvasElement
  *   camera: DioramaCamera
  *   update(dt: number): void   // revision sync + resize + draw
+ *   setThemePalette(palette: ThemePalette): void  // M7 (idempotent)
  *   pickTile(clientX, clientY): TileCoord | null
  *   dispose(): void
  *
@@ -62,10 +64,12 @@ import type {
   ParkMap as ParkMapContract,
   RideParticleView,
   SceneryView,
+  ThemePalette,
+  ThemePaletteView,
   TileCoord,
   WorldMap as WorldMapContract,
 } from '../core/types.ts';
-import { ELEVATION_UNIT, GRID_SIZE } from '../core/types.ts';
+import { ELEVATION_UNIT, GRID_SIZE, THEME_PALETTES } from '../core/types.ts';
 import { DioramaCamera } from './camera/DioramaCamera.ts';
 import { CoasterRenderer } from './meshes/CoasterRenderer.ts';
 import type { CoasterRenderView } from './meshes/CoasterRenderer.ts';
@@ -79,9 +83,8 @@ import { SceneryRenderer } from './meshes/SceneryRenderer.ts';
 import { StaffRenderer } from './meshes/StaffRenderer.ts';
 import { TerrainMesh } from './meshes/TerrainMesh.ts';
 
-/** Warm sky used for both the clear color and the exponential fog. */
-const SKY_COLOR = 0xfde6c8;
-const FOG_DENSITY = 0.007;
+/** Fallback theme before any palette is applied (`temperate` = M1–M6 look). */
+const DEFAULT_PALETTE: ThemePalette = 'temperate';
 
 /**
  * Structural narrowing for the M2 `ParkMap` surface: the M1 `WorldMap` class
@@ -169,9 +172,21 @@ export class SceneManager {
   private readonly particles: ParticleSystem | null;
   /** Cached `map.revision` used to re-seed steam emitters when stalls change. */
   private lastPropRevision = -1;
+  /**
+   * Read-only M7 theme source supplied by Lane 3 (the ScenarioManager);
+   * polled every frame so scenario switches and save loads that restore the
+   * scenario re-theme the scene even when Lane 3 skips an explicit
+   * `setThemePalette` call. Never mutated here.
+   */
+  private readonly themeView: ThemePaletteView | null;
+  /** Active palette driving sky/fog/sun/hemisphere + terrain tinting. */
+  private themePalette: ThemePalette;
+  private readonly sun: THREE.DirectionalLight;
+  private readonly hemisphere: THREE.HemisphereLight;
+  private readonly fog: THREE.FogExp2;
+  private readonly skyColor = new THREE.Color();
   /** `prefers-reduced-motion` snapshot taken at construction. */
   private readonly reducedMotion: boolean;
-  private sun: THREE.DirectionalLight | null = null;
 
   private disposed = false;
 
@@ -217,6 +232,7 @@ export class SceneManager {
     operations?: RideParticleView,
     flatRides?: FlatRideView,
     staff?: ParkManagementView,
+    theme?: ThemePaletteView,
   );
   constructor(
     container: HTMLElement,
@@ -226,6 +242,7 @@ export class SceneManager {
     operations?: RideParticleView,
     flatRides?: FlatRideView,
     staff?: ParkManagementView,
+    theme?: ThemePaletteView,
   ) {
     this.container = container;
     this.map = map;
@@ -236,6 +253,8 @@ export class SceneManager {
     this.flatRides = flatRides ?? null;
     this.management = staff ?? null;
     this.sceneryView = asSceneryView(map);
+    this.themeView = theme ?? null;
+    this.themePalette = theme?.themePalette ?? DEFAULT_PALETTE;
     this.reducedMotion = prefersReducedMotion();
 
     // REQUIRED by AGENTS.md §2 Lane 2: preserved drawing buffer for headless
@@ -254,13 +273,20 @@ export class SceneManager {
     container.appendChild(this.canvas);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(SKY_COLOR);
-    this.scene.fog = new THREE.FogExp2(SKY_COLOR, FOG_DENSITY);
+    const initial = THEME_PALETTES[this.themePalette];
+    this.scene.background = new THREE.Color(initial.sky);
+    this.fog = new THREE.FogExp2(initial.sky, initial.fogDensity);
+    this.scene.fog = this.fog;
 
+    this.sun = new THREE.DirectionalLight();
+    this.hemisphere = new THREE.HemisphereLight();
     this.addLights(map.width, map.height);
 
-    this.terrain = new TerrainMesh(map);
+    this.terrain = new TerrainMesh(map, this.themePalette);
     this.scene.add(this.terrain.group);
+    // Apply the active palette to sky/fog/lights (no-op-safe; keeps the
+    // constructor single-sourced through applyThemePalette).
+    this.applyThemePalette(this.themePalette);
 
     // Milestone 2 props & guests (optional; M1 maps/loops are unaffected).
     this.props = this.parkMap ? new ParkPropsMesh(this.parkMap) : null;
@@ -333,6 +359,12 @@ export class SceneManager {
       this.camera.resize(width, height);
     }
     this.terrain.refresh(this.map);
+    // M7: keep the scene re-themed when the scenario view changes palette
+    // (scenario switch, save-load restore) without waiting for an explicit
+    // Lane 3 call. Cheap string compare against a live read-only getter.
+    if (this.themeView && this.themeView.themePalette !== this.themePalette) {
+      this.setThemePalette(this.themeView.themePalette);
+    }
     if (this.props && this.parkMap) this.props.refresh(this.parkMap);
     // Stall roster follows map revisions (placements bump `revision`).
     if (this.particles && this.parkMap && this.map.revision !== this.lastPropRevision) {
@@ -398,6 +430,39 @@ export class SceneManager {
   }
 
   // ---------------------------------------------------------------------------
+  // Theme palette (M7)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Switch the render theme (locked T7.2 contract). Idempotent — no-op when
+   * unchanged. Retints sky/fog/sun/hemisphere lights and the terrain
+   * (vertex colors + water/earth materials) from the locked
+   * `THEME_PALETTES` table WITHOUT requiring a `map.revision` change, so
+   * scenario switches and save loads refresh visuals immediately. Reads
+   * `src/core/` state only.
+   */
+  setThemePalette(palette: ThemePalette): void {
+    if (palette === this.themePalette) return;
+    this.themePalette = palette;
+    this.terrain.setThemePalette(palette);
+    this.applyThemePalette(palette);
+  }
+
+  /** Push the palette row onto scene background, fog and both lights. */
+  private applyThemePalette(palette: ThemePalette): void {
+    const theme = THEME_PALETTES[palette];
+    this.skyColor.set(theme.sky);
+    (this.scene.background as THREE.Color).copy(this.skyColor);
+    this.fog.color.copy(this.skyColor);
+    this.fog.density = theme.fogDensity;
+    this.sun.color.set(theme.sun);
+    this.sun.intensity = theme.sunIntensity;
+    this.hemisphere.color.set(theme.hemisphereSky);
+    this.hemisphere.groundColor.set(theme.hemisphereGround);
+    this.hemisphere.intensity = theme.hemisphereIntensity;
+  }
+
+  // ---------------------------------------------------------------------------
   // Teardown
   // ---------------------------------------------------------------------------
 
@@ -415,11 +480,8 @@ export class SceneManager {
     if (this.particles) this.particles.dispose();
     // Release the sun's 2048² shadow render target explicitly (Claude review
     // note): scene.clear() drops the light but not its GPU-side shadow map.
-    if (this.sun) {
-      this.sun.shadow.map?.dispose();
-      this.sun.shadow.map = null;
-      this.sun = null;
-    }
+    this.sun.shadow.map?.dispose();
+    this.sun.shadow.map = null;
     this.scene.clear();
     this.renderer.dispose();
     if (this.canvas.parentElement === this.container) {
@@ -458,16 +520,16 @@ export class SceneManager {
     this.particles.setSteamEmitters(emitters);
   }
 
-  /** Warm sunlight + hemisphere fill + shadow rig covering the whole map. */
+  /** Warm sunlight + hemisphere fill + shadow rig covering the whole map.
+   * Light colors/intensities are (re)applied by `applyThemePalette`. */
   private addLights(mapWidth: number, mapHeight: number): void {
     const cx = mapWidth / 2;
     const cz = mapHeight / 2;
 
-    const hemi = new THREE.HemisphereLight(0xfff1dc, 0x5a6b4a, 0.85);
+    const hemi = this.hemisphere;
     this.scene.add(hemi);
 
-    const sun = new THREE.DirectionalLight(0xffdfae, 2.4);
-    this.sun = sun;
+    const sun = this.sun;
     sun.position.set(cx + mapWidth * 0.55, mapHeight * 1.15, cz - mapHeight * 0.35);
     sun.target.position.set(cx, 0, cz);
     sun.castShadow = true;

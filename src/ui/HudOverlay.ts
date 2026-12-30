@@ -52,6 +52,7 @@ import type {
   CoasterPickerState,
   ExpansionBuildToolMode,
   FlatRideType,
+  ScenarioView,
   SceneryType,
   SimSpeed,
   TrackPieceKind,
@@ -59,6 +60,11 @@ import type {
   TrackPlacementError,
   TrackPlacementHint,
 } from '../core/types';
+import {
+  formatObjectiveMetric,
+  formatMonths,
+  formatSecondsClock,
+} from './ScenarioModal';
 
 /** DOM mount points declared in index.html. */
 export interface HudMount {
@@ -112,6 +118,8 @@ export interface HudCoasterState
   readonly parkRating: number;
   /** M6 T6.3: true while the Staff & Guest Thoughts drawer is open. */
   readonly staffPanelOpen: boolean;
+  /** M7 T7.3: true while the Research & development drawer is open. */
+  readonly researchPanelOpen: boolean;
 }
 
 /** User-intent callbacks routed back to the app (main.ts owns selection). */
@@ -126,6 +134,14 @@ export interface HudHandlers {
   onPieceSelected(piece: TrackPieceKind): void;
   /** M6 T6.3: toggle the Staff & Guest Thoughts drawer. */
   onStaffPanelToggled(open: boolean): void;
+  /** M7 T7.3: toggle the Research & development drawer. */
+  onResearchPanelToggled(open: boolean): void;
+  /** M7 T7.3: open the scenario selector dialog. */
+  onScenariosRequested(): void;
+  /** M7 T7.3: save the park to this browser (localStorage + .json download). */
+  onSaveRequested(): void;
+  /** M7 T7.3: open the load-park dialog. */
+  onLoadRequested(): void;
   /** M3: undo the most recently placed track piece. */
   onUndoRequested(): void;
   /** M3: clear the whole coaster chain. */
@@ -342,6 +358,15 @@ const ICONS = {
   clear:
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="m6 7 1 13h10l1-13"/><path d="M10 11v6M14 11v6"/></svg>',
   play: '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4.5v15l13-7.5Z"/></svg>',
+  // --- M7 scenario / research / save-load controls (procedural, decorative) ---
+  research:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3v6L4.5 19a2 2 0 0 0 1.8 3h11.4a2 2 0 0 0 1.8-3L14 9V3"/><path d="M8.5 3h7"/><path d="M7 15h10"/></svg>',
+  scenario:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6c2.5-1.6 5-1.6 7.5 0s5.5 1.6 8.5 0v12c-3 1.6-6 1.6-8.5 0s-5.5-1.6-8.5 0Z"/><path d="M11.5 6v12"/></svg>',
+  save:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h11l3 3v15H5Z"/><path d="M8 3v5h7V3"/><rect x="8" y="13" width="8" height="5"/></svg>',
+  load:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M12 16V9M8.5 12.5 12 9l3.5 3.5"/></svg>',
 } as const;
 
 function formatCash(cash: number): string {
@@ -359,6 +384,11 @@ export class HudOverlay {
   private readonly ratingValue: HTMLElement;
   /** M6 T6.3: Staff & Guest Thoughts disclosure toggle (drawer in StaffPanel). */
   private readonly staffToggleButton: HTMLButtonElement;
+  /** M7 T7.3: Research & development disclosure toggle (drawer in ResearchPanel). */
+  private readonly researchToggleButton: HTMLButtonElement;
+  /** M7 T7.3: bottom-dock scenario objective pill (name + goals + clock). */
+  private readonly objectiveGroup: HTMLElement;
+  private readonly objectivePill: HTMLElement;
   private readonly rotationValue: HTMLElement;
   private readonly speedButtons: ReadonlyMap<SimSpeed, HTMLButtonElement>;
   private readonly toolButtons: ReadonlyMap<
@@ -390,6 +420,12 @@ export class HudOverlay {
   private lastStaffPanelOpen: boolean | null = null;
   /** M6 T6.3: mirror of the current drawer open state (toggle click source). */
   private staffPanelOpen = false;
+  /** M7 T6.3→7.3: cached research drawer open state (announcement gating). */
+  private lastResearchPanelOpen: boolean | null = null;
+  /** M7 T7.3: mirror of the research drawer open state (toggle click source). */
+  private researchPanelOpen = false;
+  /** M7 T7.3: cached rendered objective pill (change-cached DOM writes). */
+  private lastScenarioKey: string | null = null;
   private lastTool: ExpansionBuildToolMode | null = null;
   private lastSpeed: SimSpeed | null = null;
   private lastRotation: BuildRotation | null = null;
@@ -411,12 +447,15 @@ export class HudOverlay {
     this.guestsValue = top.guestsValue;
     this.ratingValue = top.ratingValue;
     this.staffToggleButton = top.staffToggleButton;
+    this.researchToggleButton = top.researchToggleButton;
     this.speedButtons = top.speedButtons;
 
     const dock = this.buildToolDock(mount.bottom);
     this.toolButtons = dock.toolButtons;
     this.rotationValue = dock.rotationValue;
     this.coasterToggleButton = dock.coasterToggleButton;
+    this.objectiveGroup = dock.objectiveGroup;
+    this.objectivePill = dock.objectivePill;
 
     const panel = this.buildCoasterPanel(mount.bottom);
     this.coasterPanel = panel.panel;
@@ -439,6 +478,7 @@ export class HudOverlay {
     guestsValue: HTMLElement;
     ratingValue: HTMLElement;
     staffToggleButton: HTMLButtonElement;
+    researchToggleButton: HTMLButtonElement;
     speedButtons: Map<SimSpeed, HTMLButtonElement>;
   } {
     const bar = document.createElement('div');
@@ -515,10 +555,84 @@ export class HudOverlay {
       () => this.handlers.onStaffPanelToggled(!this.staffPanelOpen),
       listenerOptions,
     );
+    // M7 T7.3: Research & development disclosure toggle + scenario/save/load
+    // controls. The R&D drawer panel itself is mounted at #research-root by
+    // `ResearchPanel`; the scenario selector, outcome overlay and load dialog
+    // are native <dialog> elements built by src/ui/ScenarioModal.ts /
+    // src/ui/SaveLoadDialog.ts and owned by main.ts.
+    const researchToggle = document.createElement('button');
+    researchToggle.type = 'button';
+    researchToggle.id = 'research-toggle';
+    researchToggle.className = 'hud-research-toggle';
+    researchToggle.setAttribute('aria-expanded', 'false');
+    researchToggle.setAttribute('aria-controls', 'research-drawer');
+    researchToggle.title =
+      'Research & development — fund R&D, pick a focus category and read unlock progress';
+    researchToggle.innerHTML =
+      ICONS.research + '<span class="btn-label">Research</span>';
+    researchToggle.addEventListener(
+      'click',
+      () => this.handlers.onResearchPanelToggled(!this.researchPanelOpen),
+      listenerOptions,
+    );
+
+    const scenariosButton = document.createElement('button');
+    scenariosButton.type = 'button';
+    scenariosButton.id = 'scenarios-button';
+    scenariosButton.dataset.action = 'scenarios';
+    scenariosButton.title = 'Choose a scenario (starting one resets the park)';
+    scenariosButton.setAttribute('aria-haspopup', 'dialog');
+    scenariosButton.innerHTML =
+      ICONS.scenario + '<span class="btn-label">Scenarios</span>';
+    scenariosButton.addEventListener(
+      'click',
+      () => this.handlers.onScenariosRequested(),
+      listenerOptions,
+    );
+
+    const saveButton = document.createElement('button');
+    saveButton.type = 'button';
+    saveButton.id = 'save-button';
+    saveButton.dataset.action = 'save';
+    saveButton.title =
+      'Save the park to this browser and download a .json copy';
+    saveButton.innerHTML = ICONS.save + '<span class="btn-label">Save</span>';
+    saveButton.addEventListener(
+      'click',
+      () => this.handlers.onSaveRequested(),
+      listenerOptions,
+    );
+
+    const loadButton = document.createElement('button');
+    loadButton.type = 'button';
+    loadButton.id = 'load-button';
+    loadButton.dataset.action = 'load';
+    loadButton.title = 'Load a saved park (browser save or .json file)';
+    loadButton.setAttribute('aria-haspopup', 'dialog');
+    loadButton.innerHTML = ICONS.load + '<span class="btn-label">Load</span>';
+    loadButton.addEventListener(
+      'click',
+      () => this.handlers.onLoadRequested(),
+      listenerOptions,
+    );
+
+    // M7 T7.3: R&D toggle (disclosure, `aria-controls` → the research
+    // drawer at #research-root) + scenario / save / load controls. The
+    // separator before the research toggle is the one appended with the
+    // speed group above (no duplicate).
+    bar.append(researchToggle);
+    bar.append(this.makeSeparator(), scenariosButton, saveButton, loadButton);
     bar.append(this.makeSeparator(), staffToggle);
 
     top.replaceChildren(bar);
-    return { cashValue, guestsValue, ratingValue, staffToggleButton: staffToggle, speedButtons: buttons };
+    return {
+      cashValue,
+      guestsValue,
+      ratingValue,
+      staffToggleButton: staffToggle,
+      researchToggleButton: researchToggle,
+      speedButtons: buttons,
+    };
   }
 
   /** Appends one icon + label + value stat chip to `bar` and returns the value node. */
@@ -555,6 +669,8 @@ export class HudOverlay {
     toolButtons: Map<ExpansionBuildToolMode, HTMLButtonElement>;
     rotationValue: HTMLElement;
     coasterToggleButton: HTMLButtonElement;
+    objectiveGroup: HTMLElement;
+    objectivePill: HTMLElement;
   } {
     const bar = document.createElement('div');
     bar.className = 'hud-bar';
@@ -643,13 +759,37 @@ export class HudOverlay {
       '[data-hud="rotation"]',
     )!;
 
+    // M7 T7.3: scenario objective pill — scenario name, live goal chips and
+    // the deadline clock. Hidden for sandbox / definition-less views (main.ts
+    // calls `updateScenario(null)` there). Never a live region: the clock
+    // ticks every simulated second, so it stays plain text.
+    const objectiveGroup = document.createElement('div');
+    objectiveGroup.className = 'hud-cat hud-group--objective';
+    objectiveGroup.hidden = true;
+    const objectiveCaption = document.createElement('span');
+    objectiveCaption.className = 'hud-cat-label';
+    objectiveCaption.setAttribute('aria-hidden', 'true');
+    objectiveCaption.textContent = 'Scenario';
+    const objectivePill = document.createElement('p');
+    objectivePill.className = 'hud-objectives';
+    objectivePill.dataset.hud = 'scenarios';
+    objectivePill.setAttribute('aria-label', 'Scenario objectives');
+    objectiveGroup.append(objectiveCaption, objectivePill);
+    bar.append(this.makeSeparator(), objectiveGroup);
+
     const hint = document.createElement('p');
     hint.className = 'hud-hint';
     hint.innerHTML =
       '<kbd>W A S D</kbd> or right-drag pan &nbsp;·&nbsp; <kbd>Q</kbd>/<kbd>E</kbd> rotate camera &nbsp;·&nbsp; <kbd>R</kbd> rotate build &nbsp;·&nbsp; scroll to zoom &nbsp;·&nbsp; click terrain to use the selected tool &nbsp;·&nbsp; Inspect a flat ride to price it &nbsp;·&nbsp; <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo track (coaster mode) &nbsp;·&nbsp; <kbd>Esc</kbd> exit coaster / booths';
 
     bottom.replaceChildren(bar, hint);
-    return { toolButtons: buttons, rotationValue, coasterToggleButton: coasterToggle };
+    return {
+      toolButtons: buttons,
+      rotationValue,
+      coasterToggleButton: coasterToggle,
+      objectiveGroup,
+      objectivePill,
+    };
   }
 
   /**
@@ -976,6 +1116,24 @@ export class HudOverlay {
     }
     this.lastStaffPanelOpen = state.staffPanelOpen;
 
+    // M7 T7.3: research drawer disclosure state + one discrete announcement
+    // per open/close transition (never per-frame).
+    if (state.researchPanelOpen !== this.lastResearchPanelOpen) {
+      this.researchPanelOpen = state.researchPanelOpen;
+      this.researchToggleButton.setAttribute(
+        'aria-expanded',
+        String(state.researchPanelOpen),
+      );
+      if (this.primed && this.lastResearchPanelOpen !== null) {
+        this.announce(
+          state.researchPanelOpen
+            ? 'Research & development panel open.'
+            : 'Research & development panel closed.',
+        );
+      }
+    }
+    this.lastResearchPanelOpen = state.researchPanelOpen;
+
     // --- Discrete announcements (at most one per frame; tool wins over the
     //     coaster-mode side effect of selecting another tool) ---------------
     if (this.primed) {
@@ -1016,10 +1174,60 @@ export class HudOverlay {
     this.mount.status.textContent = message;
   }
 
+  /**
+   * M7 T7.3: refresh the bottom-dock scenario objective pill from the live
+   * `ScenarioView`. `null` (sandbox / no definitions) hides the pill. The
+   * pill is change-cached (rebuilt only when a rendered chip changed) and is
+   * never a live region — discrete scenario outcomes are announced by
+   * main.ts through the shared polite live region instead.
+   */
+  updateScenario(view: ScenarioView | null): void {
+    if (view === null) {
+      if (!this.objectiveGroup.hidden) {
+        this.objectiveGroup.hidden = true;
+        this.lastScenarioKey = null;
+      }
+      return;
+    }
+    const chips: string[] = [view.definition.name];
+    if (view.definition.timeLimitSeconds !== null) {
+      chips.push(
+        `⏳ ${formatSecondsClock(view.remainingSeconds ?? 0)} left`,
+      );
+    } else if (view.status === 'won' || view.status === 'lost') {
+      chips.push(formatMonths(view.elapsedSeconds));
+    }
+    for (const objective of view.getObjectiveProgress()) {
+      chips.push(
+        `${objective.label} ${formatObjectiveMetric(objective.current, objective.unit)}/${formatObjectiveMetric(objective.target, objective.unit)}${objective.completed ? ' ✓' : ''}`,
+      );
+    }
+    if (view.status === 'won') chips.push('Won');
+    else if (view.status === 'lost') chips.push('Lost');
+    const key = `${view.status}|${chips.join('|')}`;
+    if (key === this.lastScenarioKey) return;
+    this.lastScenarioKey = key;
+    this.objectivePill.replaceChildren(
+      ...chips.map((text) => {
+        const chip = document.createElement('span');
+        chip.className = 'hud-objective-chip';
+        chip.textContent = text;
+        return chip;
+      }),
+    );
+    if (this.objectiveGroup.hidden) this.objectiveGroup.hidden = false;
+  }
+
   /** M6 T6.3: focus the staff toggle — used as the focus fallback when the
    * staff drawer closes while one of its controls has focus. */
   focusStaffToggle(): void {
     this.staffToggleButton.focus();
+  }
+
+  /** M7 T7.3: focus the research toggle — focus fallback when the research
+   * drawer closes while one of its controls has focus. */
+  focusResearchToggle(): void {
+    this.researchToggleButton.focus();
   }
 
   /** Remove all listeners and built DOM (used on teardown / hot reload). */

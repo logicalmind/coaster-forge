@@ -47,7 +47,7 @@ import {
   WATER_LEVEL,
   type BuildRotation,
   type GridPos,
-  type ParkExpansionMap as ParkExpansionMapContract,
+  type SaveableWorldMap,
   type ReservationKind,
   type RideBooth,
   type RideEntranceExit,
@@ -60,8 +60,10 @@ import {
   type TileCoord,
   type TileReservation,
   type ToolMode,
+  type WorldMapSnapshot,
   type WorldPoint,
 } from '../types.ts';
+import { validateCornerLattice, validateWorldSnapshot } from '../sim/SaveValidation.ts';
 
 /** Number of lattice points per axis (33). */
 const LATTICE = CORNER_LATTICE_SIZE;
@@ -112,7 +114,7 @@ type CornerSeed = readonly [number, number];
  * Implements the `ParkMap` contract (which extends `WorldMap`) declared in
  * `src/core/types.ts`.
  */
-export class WorldMap implements ParkExpansionMapContract {
+export class WorldMap implements SaveableWorldMap {
   readonly width = GRID_SIZE;
   readonly height = GRID_SIZE;
 
@@ -786,6 +788,216 @@ export class WorldMap implements ParkExpansionMapContract {
     const raw = matched.size * SCENERY_EXCITEMENT_BONUS_PER_ITEM;
     const rounded = round2(raw);
     return rounded > SCENERY_EXCITEMENT_BONUS_MAX ? SCENERY_EXCITEMENT_BONUS_MAX : rounded;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 7 — scenario terrain reset & snapshot save/load
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Atomically replaces the entire map with a fresh park on the given 33×33
+   * corner lattice: validates length / integer levels / slope; on failure
+   * returns false with NO mutation. On success clears every path/stall/booth/
+   * scenery/reservation/track occupancy, resets next ids to 1, writes heights,
+   * re-derives surfaces, re-seeds the entrance (no extra revision bump) and
+   * bumps `revision` by exactly 1.
+   */
+  applyScenarioTerrain(cornerHeights: readonly number[]): boolean {
+    const validated = validateCornerLattice(cornerHeights);
+    if (validated === null) return false;
+
+    this.heights.set(validated);
+    this.clearMapObjects();
+    for (let z = 0; z < GRID_SIZE; z++) {
+      for (let x = 0; x < GRID_SIZE; x++) {
+        const tile = this.tiles[z * GRID_SIZE + x];
+        tile.corners = this.cornersOf(x, z);
+        tile.occupancy = 'empty';
+      }
+    }
+    this.reclassifySurfaces();
+    this.seedEntrance();
+    this.rev += 1;
+    return true;
+  }
+
+  /** Plain independent snapshot of terrain + map-owned objects. */
+  exportWorldSnapshot(): WorldMapSnapshot {
+    const paths: GridPos[] = [];
+    for (let z = 0; z < GRID_SIZE; z++) {
+      for (let x = 0; x < GRID_SIZE; x++) {
+        if (this.tiles[z * GRID_SIZE + x].occupancy === 'path') {
+          paths.push({ x, z });
+        }
+      }
+    }
+    const stalls = this.stalls.map((stall) => ({
+      id: stall.id,
+      type: stall.type,
+      x: stall.pos.x,
+      z: stall.pos.z,
+      rotation: stall.rotation,
+    }));
+    const rideBooths = this.rideEntranceExits.map((pair) => ({
+      id: pair.id,
+      rideId: pair.rideId,
+      entranceX: pair.entrance.pos.x,
+      entranceZ: pair.entrance.pos.z,
+      entranceRotation: pair.entrance.rotation,
+      exitX: pair.exit.pos.x,
+      exitZ: pair.exit.pos.z,
+      exitRotation: pair.exit.rotation,
+    }));
+    const scenery = this.scenery.map((item) => ({
+      id: item.id,
+      type: item.type,
+      x: item.pos.x,
+      z: item.pos.z,
+      rotation: item.rotation,
+    }));
+    return {
+      cornerHeights: Array.from(this.heights),
+      paths,
+      stalls,
+      rideBooths,
+      scenery,
+      nextStallId: this.nextStallId,
+      nextRideEntranceExitId: this.nextRideEntranceExitId,
+      nextSceneryId: this.nextSceneryId,
+    };
+  }
+
+  /**
+   * Validates and atomically replaces all map state from a snapshot. Invalid
+   * input returns false with no mutation. On success exact entity ids are
+   * restored, all track/flat-ride occupancy is cleared, surfaces re-derived,
+   * entrance re-seeded and `revision` bumped by exactly 1.
+   */
+  importWorldSnapshot(snapshot: WorldMapSnapshot): boolean {
+    const issue = validateWorldSnapshot(snapshot);
+    if (issue !== null) return false;
+    const snap = snapshot as WorldMapSnapshot;
+
+    this.heights.set(snap.cornerHeights);
+    this.clearMapObjects();
+    for (let z = 0; z < GRID_SIZE; z++) {
+      for (let x = 0; x < GRID_SIZE; x++) {
+        const tile = this.tiles[z * GRID_SIZE + x];
+        tile.corners = this.cornersOf(x, z);
+        tile.occupancy = 'empty';
+      }
+    }
+    this.reclassifySurfaces();
+    this.seedEntrance();
+
+    for (const path of snap.paths) {
+      this.tiles[path.z * GRID_SIZE + path.x].occupancy = 'path';
+    }
+
+    const sortedStalls = snap.stalls.slice().sort((a, b) => a.id - b.id);
+    const sortedBooths = snap.rideBooths.slice().sort((a, b) => a.id - b.id);
+    const sortedScenery = snap.scenery.slice().sort((a, b) => a.id - b.id);
+
+    this.nextStallId = snap.nextStallId;
+    for (const stall of sortedStalls) {
+      const service = serviceTileFor(stall.x, stall.z, stall.rotation);
+      if (service === null) return false;
+      const entity: StallEntity = Object.freeze({
+        id: stall.id,
+        type: stall.type,
+        pos: Object.freeze({ x: stall.x, z: stall.z }),
+        rotation: stall.rotation,
+        serviceTile: Object.freeze({ x: service.x, z: service.z }),
+      });
+      this.tiles[stall.z * GRID_SIZE + stall.x].occupancy = 'stall';
+      this.stalls.push(entity);
+      this.stallByTile.set(stall.z * GRID_SIZE + stall.x, entity);
+    }
+
+    this.nextRideEntranceExitId = snap.nextRideEntranceExitId;
+    for (const pair of sortedBooths) {
+      const entranceAccess = serviceTileFor(pair.entranceX, pair.entranceZ, pair.entranceRotation);
+      const exitAccess = serviceTileFor(pair.exitX, pair.exitZ, pair.exitRotation);
+      if (entranceAccess === null || exitAccess === null) return false;
+      this.tiles[pair.entranceZ * GRID_SIZE + pair.entranceX].occupancy = 'ride-entrance';
+      this.tiles[pair.exitZ * GRID_SIZE + pair.exitX].occupancy = 'ride-exit';
+      const entrance: RideBooth = Object.freeze({
+        kind: 'entrance',
+        pos: Object.freeze({ x: pair.entranceX, z: pair.entranceZ }),
+        rotation: pair.entranceRotation,
+        accessTile: Object.freeze({ x: entranceAccess.x, z: entranceAccess.z }),
+      });
+      const exit: RideBooth = Object.freeze({
+        kind: 'exit',
+        pos: Object.freeze({ x: pair.exitX, z: pair.exitZ }),
+        rotation: pair.exitRotation,
+        accessTile: Object.freeze({ x: exitAccess.x, z: exitAccess.z }),
+      });
+      const entity: RideEntranceExit = Object.freeze({
+        id: pair.id,
+        rideId: pair.rideId,
+        entrance,
+        exit,
+        entranceAccess: Object.freeze({ x: entranceAccess.x, z: entranceAccess.z }),
+        exitAccess: Object.freeze({ x: exitAccess.x, z: exitAccess.z }),
+      });
+      this.rideEntranceExits.push(entity);
+    }
+
+    this.nextSceneryId = snap.nextSceneryId;
+    for (const item of sortedScenery) {
+      const service = item.type === 'bench' ? serviceTileFor(item.x, item.z, item.rotation) : null;
+      this.addReservationNoBump('scenery', item.id, item.x, item.z);
+      const entity: SceneryEntity = Object.freeze({
+        id: item.id,
+        type: item.type,
+        pos: Object.freeze({ x: item.x, z: item.z }),
+        rotation: item.rotation,
+        serviceTile: service === null ? null : Object.freeze({ x: service.x, z: service.z }),
+        excitementBonus: SCENERY_EXCITEMENT_BONUS_PER_ITEM,
+      });
+      this.scenery.push(entity);
+      const index = item.z * GRID_SIZE + item.x;
+      this.sceneryByTile.set(index, entity);
+      this.sceneryById.set(item.id, entity);
+    }
+
+    this.rev += 1;
+    return true;
+  }
+
+  /** Clears every map-owned object/reservation and resets next ids to 1 (no rev bump). */
+  private clearMapObjects(): void {
+    this.stalls.length = 0;
+    this.stallByTile.clear();
+    this.nextStallId = 1;
+    this.rideEntranceExits.length = 0;
+    this.nextRideEntranceExitId = 1;
+    this.reservationByTile.clear();
+    this.reservationLists.clear();
+    this.scenery.length = 0;
+    this.sceneryByTile.clear();
+    this.sceneryById.clear();
+    this.nextSceneryId = 1;
+  }
+
+  /** Records a reservation without bumping `revision` (used by snapshot import). */
+  private addReservationNoBump(kind: ReservationKind, ownerId: number, x: number, z: number): void {
+    const index = z * GRID_SIZE + x;
+    const reservation: TileReservation = Object.freeze({
+      kind,
+      ownerId,
+      pos: Object.freeze({ x, z }),
+    });
+    this.tiles[index].occupancy = kind;
+    this.reservationByTile.set(index, reservation);
+    const key = reservationKey(kind, ownerId);
+    let list = this.reservationLists.get(key);
+    if (list === undefined) {
+      list = [];
+      this.reservationLists.set(key, list);
+    }
+    list.push(reservation);
   }
 
   // ---------------------------------------------------------------------------

@@ -19,15 +19,17 @@ import {
   TRACK_PIECE_KINDS,
   type BuildRotation,
   type Coaster,
-  type CoasterBuilder as CoasterBuilderContract,
+  type CoasterBuilderSnapshot,
   type CoasterMap,
   type TrackNode,
   type TrackPieceType,
   type TrackPlacementError,
   type TrackPlacementHint,
   type TrackPreview,
+  type SaveableCoasterBuilder,
   type WorldPoint,
 } from '../types.ts';
+import { makeLiveMapContext, validateBuilderSnapshot } from '../sim/SaveValidation.ts';
 import { buildCoasterPath } from './CoasterPath.ts';
 import { calibrateRatings } from './CoasterPhysics.ts';
 
@@ -116,7 +118,7 @@ interface ValidationResult {
 /**
  * Single closed-circuit coaster builder backed by a `CoasterMap`.
  */
-export class CoasterBuilder implements CoasterBuilderContract {
+export class CoasterBuilder implements SaveableCoasterBuilder {
   private readonly map: CoasterMap;
   private readonly nodes: TrackNode[] = [];
   private coaster: Coaster | null = null;
@@ -235,6 +237,77 @@ export class CoasterBuilder implements CoasterBuilderContract {
     this.nodes.length = 0;
     this.coaster = null;
     this.rev += 1;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone 7 — snapshot save/load
+  // ---------------------------------------------------------------------------
+
+  /** Plain independent snapshot of the current chain and closed-coaster id. */
+  exportCoasterSnapshot(): CoasterBuilderSnapshot {
+    return {
+      nodes: this.nodes.map((node) => ({
+        x: node.x,
+        z: node.z,
+        y: node.y,
+        heading: node.heading,
+        type: node.type,
+      })),
+      closed: this.coaster !== null,
+      coasterId: this.coaster !== null ? this.coaster.id : null,
+      nextCoasterId: this.nextCoasterId,
+    };
+  }
+
+  /**
+   * Validates the snapshot against the current map and replaces builder state.
+   * Returns false with no mutation on invalid input. Track tiles are reserved
+   * via the map and a closed coaster path/ratings recomputed deterministically.
+   */
+  importCoasterSnapshot(snapshot: CoasterBuilderSnapshot): boolean {
+    const issue = validateBuilderSnapshot(snapshot, makeLiveMapContext(this.map));
+    if (issue !== null) return false;
+    const snap = snapshot as CoasterBuilderSnapshot;
+
+    // Validation succeeded: clear the previous chain's track tiles and rebuild.
+    for (const node of this.nodes) {
+      this.map.clearTrackTile(node.x, node.z);
+    }
+    this.nodes.length = 0;
+    this.coaster = null;
+
+    const restored: TrackNode[] = snap.nodes.map((node) =>
+      Object.freeze({
+        x: node.x,
+        z: node.z,
+        y: node.y,
+        heading: node.heading,
+        type: node.type,
+      }),
+    );
+    for (const node of restored) {
+      if (!this.map.placeTrackTile(node.x, node.z)) return false;
+      this.nodes.push(node);
+    }
+
+    if (snap.closed && snap.coasterId !== null) {
+      const coasterNodes = Object.freeze([...this.nodes]);
+      const path = buildCoasterPath(coasterNodes);
+      const ratings = calibrateRatings(path);
+      this.coaster = Object.freeze({
+        id: snap.coasterId,
+        nodes: coasterNodes,
+        path,
+        length: path.length,
+        ratings,
+        maxHeight: path.maxHeight,
+        minHeight: path.minHeight,
+        maxDrop: path.maxDrop,
+      });
+    }
+    this.nextCoasterId = snap.nextCoasterId;
+    this.rev += 1;
+    return true;
   }
 
   // ---------------------------------------------------------------------------

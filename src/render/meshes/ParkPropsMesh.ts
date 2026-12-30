@@ -115,6 +115,8 @@ export class ParkPropsMesh {
 
   /** Last revision rendered; -1 forces the first build. */
   private revision = -1;
+  /** Last map INSTANCE rendered (guards in-place park replacement). */
+  private source: ParkMapContract | null = null;
 
   /** Stable GPU resources, disposed exactly once in dispose(). */
   private readonly geometries: readonly THREE.BufferGeometry[];
@@ -263,11 +265,14 @@ export class ParkPropsMesh {
   // ---------------------------------------------------------------------------
 
   /**
-   * Re-sync props iff `map.revision` changed since the last build.
+   * Re-sync props iff `map.revision` changed since the last build. A
+   * different map INSTANCE at an equal revision number (in-place park
+   * replacement / save-load hydration edge cases) also forces a rebuild so
+   * stale kiosks/curbs/arch can never survive a park swap.
    * @returns true when props were rebuilt.
    */
   refresh(map: ParkMapContract): boolean {
-    if (map.revision === this.revision) return false;
+    if (map === this.source && map.revision === this.revision) return false;
     this.rebuild(map);
     return true;
   }
@@ -280,11 +285,13 @@ export class ParkPropsMesh {
    * @returns true when the decal instances were rewritten.
    */
   refreshLitter(map: ParkMapContract, litter: LitterView): boolean {
-    // Cheap O(n≤64) numeric signature: count + id sum + id product-mix.
-    // Litter ids are monotonic and never reused, so any add/remove changes
-    // the signature even at the LITTER_MAX_COUNT eviction steady state.
+    // Cheap O(n≤64) numeric signature: revision mix + count + id/type terms.
+    // Litter ids are monotonic WITHIN a session but RESET when a scenario
+    // switch or save load replaces the park in place, so the (monotonic)
+    // map revision is folded into the signature: any park swap changes it
+    // and stale decals can never survive the replacement.
     const items = litter.getLitter();
-    let signature = items.length;
+    let signature = items.length + map.revision * 1_000_003;
     for (const item of items) signature += item.id * 131 + (item.type === 'vomit' ? 7919 : 104729);
     if (signature === this.litterSignature) return false;
     this.litterSignature = signature;
@@ -342,6 +349,7 @@ export class ParkPropsMesh {
   // ---------------------------------------------------------------------------
 
   private rebuild(map: ParkMapContract): void {
+    this.source = map;
     this.revision = map.revision;
     this.buildCurbs(map);
     this.buildArch(map);

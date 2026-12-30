@@ -827,6 +827,460 @@ body {
   color: var(--text-muted);
 }
 
+/* --- M7 research disclosure toggle (T7.3) -----------------------------------
+   The top-bar button that opens/closes the Research & development drawer;
+   its `aria-expanded` state is synced by HudOverlay.update() (mirrors the M6
+   staff toggle). */
+
+.hud-research-toggle[aria-expanded='true'] {
+  background: rgba(56, 189, 248, 0.18);
+  color: var(--accent);
+}
+
+.hud-research-toggle[aria-expanded='true'] .icon {
+  color: var(--accent);
+}
+
+/* --- M7 scenario objective pill (T7.3) ---------------------------------------
+   Bottom-dock readout: scenario name chip, live goal chips (current/target +
+   ✓ when complete) and the deadline clock. Plain text — never a live region;
+   discrete outcomes are announced through the shared polite live region. */
+
+.hud-group--objective {
+  gap: 6px;
+}
+
+.hud-objectives {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+}
+
+.hud-objective-chip {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.14);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* First chip is the scenario name — give it the accent tint. */
+.hud-objective-chip:first-child {
+  color: var(--text-primary);
+  background: rgba(56, 189, 248, 0.16);
+}
+
+/* --- M7 Research & development drawer (T7.3) ---------------------------------
+   Non-modal frosted-glass disclosure panel under the top bar, horizontally
+   centered so it never fights the left staff drawer or the right inspector.
+   The wrapper keeps the `.hud` pointer passthrough; `.research-drawer`
+   (which also carries `.staff-drawer` for the shared glass/scroll layout)
+   re-enables input. Scrolls internally when the viewport is short. */
+
+.hud--research {
+  top: 64px;
+  left: 50%;
+  right: auto;
+  bottom: auto;
+  transform: translateX(-50%);
+  z-index: 12;
+  flex-direction: column;
+  align-items: center;
+}
+
+.research-drawer {
+  width: 360px;
+}
+
+.research-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.research-row button {
+  flex: 1 1 auto;
+  white-space: nowrap;
+}
+
+.research-note {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.research-item-category {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.06);
+}
+
+.research-item-category + .research-item-category {
+  margin-top: 6px;
+}
+
+.research-item-head {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.research-item {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.research-item[data-state='unlocked'] {
+  color: #86efac;
+}
+
+.research-item[data-state='next'] {
+  color: var(--accent);
+}
+
+.research-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.research-item-list {
+  display: flex;
+  flex-direction: column;
+}
+
+/* --- M7 native dialogs (T7.3): scenario selector / outcome / load ----------
+   Frosted-glass `<dialog>` surfaces opened with `showModal()` — native focus
+   containment, Escape handling and backdrop interaction blocking. Centered
+   via `inset: 0; margin: auto` + definite size; scroll internally when the
+   viewport is short. */
+
+.cf-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  height: fit-content;
+  width: min(560px, calc(100vw - 32px));
+  max-height: min(640px, calc(100vh - 48px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px 18px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius);
+  background: var(--glass-bg);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  box-shadow: var(--glass-shadow);
+  color: var(--text-primary);
+}
+
+.cf-dialog::backdrop {
+  background: rgba(2, 6, 23, 0.55);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+}
+
+.cf-dialog-head h2 {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.cf-dialog-desc {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.cf-dialog-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.cf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: var(--hit-target);
+  padding: 8px 16px;
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  background: rgba(30, 41, 59, 0.72);
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.cf-btn:hover {
+  background: rgba(51, 65, 85, 0.85);
+}
+
+.cf-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.cf-btn:active {
+  transform: translateY(1px);
+}
+
+.cf-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.cf-btn:disabled:hover {
+  background: rgba(30, 41, 59, 0.72);
+}
+
+.cf-btn--primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.cf-btn--primary:hover {
+  background: #7dd3fc;
+}
+
+.cf-btn--primary:focus-visible {
+  outline-color: var(--text-primary);
+}
+
+/* Scenario selector rows. */
+.cf-scenario-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.cf-scenario-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  background: rgba(30, 41, 59, 0.45);
+  cursor: pointer;
+}
+
+.cf-scenario-option:hover {
+  background: rgba(51, 65, 85, 0.55);
+}
+
+.cf-scenario-option:has(input:checked) {
+  border-color: var(--accent);
+  background: rgba(56, 189, 248, 0.1);
+}
+
+.cf-scenario-option input[type='radio'] {
+  margin-top: 3px;
+  accent-color: var(--accent);
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.cf-scenario-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cf-scenario-name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cf-scenario-name {
+  font-weight: 700;
+}
+
+.cf-scenario-desc-text {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.cf-scenario-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.cf-chip {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.14);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.cf-badge {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.cf-badge--sandbox {
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.2);
+}
+
+.cf-badge--easy {
+  color: #86efac;
+  background: rgba(134, 239, 172, 0.14);
+}
+
+.cf-badge--medium {
+  color: #fcd34d;
+  background: rgba(252, 211, 77, 0.14);
+}
+
+.cf-badge--hard {
+  color: #fdba74;
+  background: rgba(253, 186, 116, 0.14);
+}
+
+.cf-badge--expert {
+  color: #fda4af;
+  background: rgba(253, 164, 175, 0.16);
+}
+
+.cf-scenario-goals {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.cf-scenario-goal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cf-scenario-goal {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Win/defeat outcome overlay. */
+.cf-outcome {
+  width: min(480px, calc(100vw - 32px));
+}
+
+.cf-outcome--won #cf-outcome-title {
+  color: #86efac;
+}
+
+.cf-outcome--lost #cf-outcome-title {
+  color: #fda4af;
+}
+
+.cf-outcome-goals {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cf-outcome-goal {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 2px 10px;
+  padding: 6px 8px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.06);
+}
+
+.cf-outcome-goal-label {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.cf-outcome-goal-value {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.cf-outcome-goal[data-completed='true'] .cf-outcome-goal-value {
+  color: #86efac;
+}
+
+.cf-progress {
+  grid-column: 1 / -1;
+  display: block;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.2);
+  overflow: hidden;
+}
+
+.cf-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.cf-outcome--lost .cf-progress-fill {
+  background: #fda4af;
+}
+
+/* Load-park dialog. */
+.cf-save-load-dialog {
+  width: min(440px, calc(100vw - 32px));
+}
+
+.cf-load-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cf-load-meta {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 /* --- Accessibility helpers ------------------------------------------------ */
 
 .visually-hidden {
@@ -898,5 +1352,27 @@ body {
   .staff-drawer {
     width: min(300px, calc(100vw - 16px));
     max-height: min(420px, calc(100vh - 260px));
+  }
+  /* M7: the research drawer goes edge-to-edge under the wrapped top bar on
+     narrow screens (the staff drawer may overlap it there — both panels stay
+     dismissible via Close / Escape). */
+  .hud--research {
+    top: 56px;
+    left: 8px;
+    right: 8px;
+    transform: none;
+  }
+  .research-drawer {
+    width: auto;
+    max-width: none;
+  }
+  .cf-dialog {
+    width: calc(100vw - 16px);
+    max-height: calc(100vh - 24px);
+    padding: 12px;
+  }
+  /* M7: the objective pill gets its own wrapped row inside the dock. */
+  .hud-group--objective {
+    flex-basis: 100%;
   }
 }
