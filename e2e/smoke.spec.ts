@@ -62,9 +62,34 @@ test.describe('CoasterForge WebGL & HUD Smoke Tests', () => {
     await page.locator('button[data-action="coaster"]').click();
     await page.locator('button[data-tab="blueprints"]').click();
     await page.locator('button[data-blueprint="meadow_runner"]').click();
-    // Clear map area above the desktop builder, with the default camera.
-    await page.mouse.click(460, 245);
-    await expect(page.locator('#hud-status')).toContainText('Meadow Runner built at 8, 7');
+    const status = page.locator('#hud-status');
+    await expect(status).toContainText('Meadow Runner selected');
+
+    // Font and HUD dimensions vary by runner. Use the player's live placement
+    // preview to find a legal tile that isn't covered by an overlay.
+    const guide = page.locator('[data-hud="coaster-guide"]');
+    let placement: { x: number; y: number } | undefined;
+    for (const y of [245, 280, 315, 350]) {
+      for (const x of [460, 530, 600, 660, 730, 800]) {
+        const onCanvas = await page.evaluate(
+          ({ x, y }) => document.elementFromPoint(x, y)?.tagName === 'CANVAS',
+          { x, y },
+        );
+        if (!onCanvas) continue;
+        await page.mouse.move(x, y);
+        await page.evaluate(() => new Promise<void>((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        }));
+        if ((await guide.textContent())?.includes('Ready to place')) {
+          placement = { x, y };
+          break;
+        }
+      }
+      if (placement) break;
+    }
+    expect(placement, 'The blueprint picker should leave a legal tile reachable').toBeDefined();
+    await page.mouse.click(placement!.x, placement!.y);
+    await expect(status).toHaveText(/^Meadow Runner built at \d+, \d+ facing north — \$1,530 charged\.$/);
     const controls = page.getByRole('button', { name: 'Ride controls', exact: true });
     await controls.focus();
     await page.keyboard.press('Enter');
