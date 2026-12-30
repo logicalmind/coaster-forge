@@ -3,6 +3,7 @@
  *
  * Public API contract shared with the app wiring (Lane 3):
  *   new SceneManager(container: HTMLElement, map: WorldMapContract)
+ *   new SceneManager(container: HTMLElement, map: ParkMapContract, guests?: GuestView)
  *   readonly canvas: HTMLCanvasElement
  *   camera: DioramaCamera
  *   update(dt: number): void   // revision sync + resize + draw
@@ -12,25 +13,49 @@
  * Responsibilities:
  *  - WebGLRenderer with { antialias, preserveDrawingBuffer } (headless
  *    Playwright screenshots) and PCFSoftShadowMap soft shadows,
- *  - warm directional sun (2048² shadow map) + hemisphere fill + subtle
+ *  - warm directional sun (2048² soft shadow map) + hemisphere fill + subtle
  *    exponential fog (docs/SPEC.md §2),
- *  - revision-driven terrain rebuilds, tile raycasting.
+ *  - revision-driven terrain rebuilds, tile raycasting,
+ *  - Milestone 2 props & guests: when the map structurally implements the
+ *    `ParkMap` contract, procedurally built footpath curbs, the entrance
+ *    archway and rotated kiosks are kept in sync with `revision`; when an
+ *    optional read-only `GuestView` is supplied, its guests are drawn as an
+ *    animated InstancedMesh each `update(dt)`.
  *
- * The renderer only READS WorldMap state; input handling lives in Lane 3.
+ * The renderer only READS WorldMap/ParkMap/GuestView state; input handling
+ * lives in Lane 3.
  */
 
 import * as THREE from 'three';
 import type {
+  GuestView,
+  ParkMap as ParkMapContract,
   TileCoord,
   WorldMap as WorldMapContract,
 } from '../core/types.ts';
 import { GRID_SIZE } from '../core/types.ts';
 import { DioramaCamera } from './camera/DioramaCamera.ts';
+import { GuestRenderer } from './meshes/GuestRenderer.ts';
+import { ParkPropsMesh } from './meshes/ParkPropsMesh.ts';
 import { TerrainMesh } from './meshes/TerrainMesh.ts';
 
 /** Warm sky used for both the clear color and the exponential fog. */
 const SKY_COLOR = 0xfde6c8;
 const FOG_DENSITY = 0.007;
+
+/**
+ * Structural narrowing for the M2 `ParkMap` surface: the M1 `WorldMap` class
+ * predates paths/stalls, so park props are only built when the passed map
+ * actually exposes the ParkMap read-only accessors we consume.
+ */
+function asParkMap(map: WorldMapContract): ParkMapContract | null {
+  const candidate = map as Partial<ParkMapContract>;
+  return typeof candidate.getStalls === 'function' &&
+    typeof candidate.getEntrance === 'function' &&
+    typeof candidate.isWalkable === 'function'
+    ? (map as ParkMapContract)
+    : null;
+}
 
 export class SceneManager {
   /** Drawing surface — already appended to the container element. */
@@ -50,12 +75,30 @@ export class SceneManager {
   private readonly container: HTMLElement;
   /** Read-only handle on simulation state (never mutated by this lane). */
   private readonly map: WorldMapContract;
+  /** Park-surface view of `map` (non-null iff it implements ParkMap). */
+  private readonly parkMap: ParkMapContract | null;
+  /** Read-only guest view supplied by Lane 3 (never mutated here). */
+  private readonly guests: GuestView | null;
+
+  private readonly props: ParkPropsMesh | null;
+  private readonly guestRenderer: GuestRenderer | null;
+  private sun: THREE.DirectionalLight | null = null;
 
   private disposed = false;
 
-  constructor(container: HTMLElement, map: WorldMapContract) {
+  /** M1 surface: terrain-only diorama over a plain WorldMap. */
+  constructor(container: HTMLElement, map: WorldMapContract);
+  /** M2 surface: park props over a ParkMap, optional animated guests. */
+  constructor(container: HTMLElement, map: ParkMapContract, guests?: GuestView);
+  constructor(
+    container: HTMLElement,
+    map: WorldMapContract,
+    guests?: GuestView,
+  ) {
     this.container = container;
     this.map = map;
+    this.parkMap = asParkMap(map);
+    this.guests = guests ?? null;
 
     // REQUIRED by AGENTS.md §2 Lane 2: preserved drawing buffer for headless
     // WebGL pixel-variance tests.
@@ -81,6 +124,13 @@ export class SceneManager {
     this.terrain = new TerrainMesh(map);
     this.scene.add(this.terrain.group);
 
+    // Milestone 2 props & guests (optional; M1 maps/loops are unaffected).
+    this.props = this.parkMap ? new ParkPropsMesh(this.parkMap) : null;
+    if (this.props) this.scene.add(this.props.group);
+
+    this.guestRenderer = this.guests ? new GuestRenderer() : null;
+    if (this.guestRenderer) this.scene.add(this.guestRenderer.group);
+
     const { width, height } = this.size();
     this.camera = new DioramaCamera(GRID_SIZE, { aspect: width / height });
     this.renderer.setSize(width, height, false);
@@ -92,9 +142,9 @@ export class SceneManager {
   // ---------------------------------------------------------------------------
 
   /**
-   * Synchronize terrain with the latest `map.revision`, keep the canvas sized
-   * to its container, damp the camera, then draw one frame.
-   * The app layer calls this once per animation frame.
+   * Synchronize terrain/props with the latest `map.revision`, update guest
+   * instances, keep the canvas sized to its container, damp the camera, then
+   * draw one frame. The app layer calls this once per animation frame.
    */
   update(dt: number): void {
     if (this.disposed) return;
@@ -105,6 +155,8 @@ export class SceneManager {
       this.camera.resize(width, height);
     }
     this.terrain.refresh(this.map);
+    if (this.props && this.parkMap) this.props.refresh(this.parkMap);
+    if (this.guestRenderer && this.guests) this.guestRenderer.refresh(this.guests, dt);
     this.camera.update(dt);
     this.renderer.render(this.scene, this.camera.perspective);
   }
@@ -143,6 +195,15 @@ export class SceneManager {
     if (this.disposed) return;
     this.disposed = true;
     this.terrain.dispose();
+    if (this.props) this.props.dispose();
+    if (this.guestRenderer) this.guestRenderer.dispose();
+    // Release the sun's 2048² shadow render target explicitly (Claude review
+    // note): scene.clear() drops the light but not its GPU-side shadow map.
+    if (this.sun) {
+      this.sun.shadow.map?.dispose();
+      this.sun.shadow.map = null;
+      this.sun = null;
+    }
     this.scene.clear();
     this.renderer.dispose();
     if (this.canvas.parentElement === this.container) {
@@ -171,6 +232,7 @@ export class SceneManager {
     this.scene.add(hemi);
 
     const sun = new THREE.DirectionalLight(0xffdfae, 2.4);
+    this.sun = sun;
     sun.position.set(cx + mapWidth * 0.55, mapHeight * 1.15, cz - mapHeight * 0.35);
     sun.target.position.set(cx, 0, cz);
     sun.castShadow = true;

@@ -1,27 +1,42 @@
 /**
- * CoasterForge — application entry point (Lane 3, T1.3).
+ * CoasterForge — application entry point (Lane 3, T1.3; M2 build tools T2.3).
  *
- * Wires the three lanes together:
- *   • `WorldMap` (src/core/grid)       — terrain truth (Lane 1)
- *   • `EconomyManager` (src/core/economy) — cash ledger (Lane 1)
- *   • `SceneManager` (src/render)      — WebGL diorama + camera (Lane 2)
- *   • `HudOverlay` (src/ui)            — frosted-glass HUD (Lane 3)
+ * Wires the lanes together:
+ *   • `WorldMap` (src/core/grid)              — terrain + path/stall truth (Lane 1)
+ *   • `EconomyManager` (src/core/economy)     — cash ledger (Lane 1)
+ *   • `GuestManager` (src/core/guests)        — deterministic guest sim (Lane 1)
+ *   • `SceneManager` (src/render)             — WebGL diorama + camera (Lane 2)
+ *   • `HudOverlay` (src/ui)                   — frosted-glass HUD (Lane 3)
  *
  * Responsibilities owned here:
  *   • fixed-step simulation clock (sim time advances in 1/60 s steps scaled
- *     by the selected speed; rendering uses the real frame delta);
- *   • input routing: WASD / right-drag pan, Q/E rotate, wheel zoom, and
- *     pointer tile picking that dispatches the active HUD tool;
- *   • terrain-edit economy rules: check `EconomyManager.canAfford($20)`
- *     BEFORE the edit, then charge exactly `TERRAIN_EDIT_COST` only after
- *     the edit actually changed terrain.
+ *     by the selected speed; `GuestManager.tick` runs once per fixed step;
+ *     rendering uses the real frame delta);
+ *   • input routing: WASD / right-drag pan, Q/E camera rotate, R build
+ *     rotation, wheel zoom, and pointer tile picking that dispatches the
+ *     active HUD tool;
+ *   • economy rules: check `EconomyManager.canAfford(cost)` BEFORE an edit or
+ *     placement, then charge exactly the contract cost (`TERRAIN_EDIT_COST`,
+ *     `BUILD_TOOL_COSTS`) only after the map reports success.
  */
 
 import { WorldMap } from './core/grid/WorldMap';
 import { EconomyManager } from './core/economy/EconomyManager';
+import { GuestManager } from './core/guests/GuestManager';
 import { SceneManager } from './render/SceneManager';
-import { TERRAIN_EDIT_COST } from './core/types';
-import type { ParkState, SimSpeed, ToolMode } from './core/types';
+import {
+  BUILD_ROTATIONS,
+  BUILD_TOOL_COSTS,
+  TERRAIN_EDIT_COST,
+} from './core/types';
+import type {
+  BuildParkState,
+  BuildRotation,
+  BuildToolMode,
+  ParkMap,
+  SimSpeed,
+  StallType,
+} from './core/types';
 import { HudOverlay } from './ui/HudOverlay';
 
 /** Simulation clock step (docs/SPEC.md §3 physics cadence family). */
@@ -35,9 +50,25 @@ const DRAG_PAN_UNITS_PER_PIXEL = 1 / 40;
 /** Pointer movement (px) beyond which a press counts as a drag, not a tap. */
 const TAP_SLOP_PX = 6;
 
+/** Spoken names for stall announcements (matches HUD dock labels). */
+const STALL_LABELS: Record<StallType, string> = {
+  burger: 'Burger',
+  drinks: 'Drinks',
+  restroom: 'Restroom',
+};
+
+/** Spoken facing names per `BuildRotation` (0° = north = −Z). */
+const FACING_NAMES: Record<BuildRotation, string> = {
+  0: 'north',
+  90: 'east',
+  180: 'south',
+  270: 'west',
+};
+
 interface SelectionState {
   simSpeed: SimSpeed;
-  toolMode: ToolMode;
+  toolMode: BuildToolMode;
+  buildRotation: BuildRotation;
   elapsedSeconds: number;
 }
 
@@ -56,7 +87,10 @@ function bootstrap(): void {
   // --- Lanes 1 & 2: simulation truth + renderer -----------------------------
   const world = new WorldMap();
   const economy = new EconomyManager();
-  const scene = new SceneManager(sceneRoot, world);
+  // T2.1 widens WorldMap to the ParkMap contract (paths, stalls, entrance).
+  const park: ParkMap = world;
+  const guests = new GuestManager(park, economy);
+  const scene = new SceneManager(sceneRoot, park, guests);
   const camera = scene.camera;
   const canvas = scene.canvas;
 
@@ -64,8 +98,16 @@ function bootstrap(): void {
   const selection: SelectionState = {
     simSpeed: 1,
     toolMode: 'inspect',
+    buildRotation: 0,
     elapsedSeconds: 0,
   };
+
+  /** R key / rotate control: cycle 0° → 90° → 180° → 270° → 0°. */
+  function cycleBuildRotation(): void {
+    const index = BUILD_ROTATIONS.indexOf(selection.buildRotation);
+    selection.buildRotation =
+      BUILD_ROTATIONS[(index + 1) % BUILD_ROTATIONS.length];
+  }
 
   const hud = new HudOverlay(
     { top: topMount, bottom: bottomMount, status: statusMount },
@@ -76,10 +118,101 @@ function bootstrap(): void {
       onSpeedSelected: (speed) => {
         selection.simSpeed = speed;
       },
+      onRotateRequested: () => cycleBuildRotation(),
     },
   );
 
-  // --- Keyboard: WASD pan (held), Q/E rotate (discrete) ----------------------
+  // --- Tool dispatch: affordability → placement → charge ----------------------
+  // WorldMap/ParkMap never move money: every branch checks
+  // `economy.canAfford(cost)` first and charges only after the map method
+  // reports success, per the shared contract in src/core/types.ts.
+
+  function dispatchTerrainTool(
+    x: number,
+    z: number,
+    mode: 'raise' | 'lower',
+  ): void {
+    if (!economy.canAfford(TERRAIN_EDIT_COST)) {
+      hud.announce('Not enough cash for a terrain edit.');
+      return;
+    }
+    const changed = world.applyTool(x, z, mode);
+    if (!changed) {
+      hud.announce('Terrain edit refused there.');
+      return;
+    }
+    if (
+      economy.spend(
+        TERRAIN_EDIT_COST,
+        'terrain-edit',
+        mode === 'raise' ? 'Raise terrain' : 'Lower terrain',
+      )
+    ) {
+      hud.announce(
+        `${mode === 'raise' ? 'Raised' : 'Lowered'} tile ${x}, ${z} for $${TERRAIN_EDIT_COST}.`,
+      );
+    }
+  }
+
+  function dispatchPathTool(x: number, z: number): void {
+    const cost = BUILD_TOOL_COSTS.path;
+    if (!park.canPlacePath(x, z)) {
+      hud.announce('Paths go on empty, dry ground only.');
+      return;
+    }
+    if (!economy.canAfford(cost)) {
+      hud.announce(`Not enough cash — a footpath tile costs $${cost}.`);
+      return;
+    }
+    if (!park.placePath(x, z)) {
+      hud.announce('Could not build a footpath there.');
+      return;
+    }
+    if (economy.spend(cost, 'build', 'Build footpath')) {
+      hud.announce(`Footpath built at ${x}, ${z} for $${cost}.`);
+    }
+  }
+
+  function dispatchStallTool(x: number, z: number, type: StallType): void {
+    const cost = BUILD_TOOL_COSTS[type];
+    const rotation = selection.buildRotation;
+    if (!park.canPlaceStall(x, z, type, rotation)) {
+      hud.announce(
+        'Stalls need an empty dry tile with a connected path in front.',
+      );
+      return;
+    }
+    if (!economy.canAfford(cost)) {
+      hud.announce(`Not enough cash — a stall costs $${cost}.`);
+      return;
+    }
+    const stall = park.placeStall(x, z, type, rotation);
+    if (!stall) {
+      hud.announce('Could not place the stall there.');
+      return;
+    }
+    if (economy.spend(cost, 'build', `Build ${STALL_LABELS[type]} stall`)) {
+      hud.announce(
+        `${STALL_LABELS[type]} stall built at ${x}, ${z} facing ${FACING_NAMES[rotation]} for $${cost}.`,
+      );
+    }
+  }
+
+  function dispatchToolAt(x: number, z: number): void {
+    const tool = selection.toolMode;
+    if (tool === 'inspect') return; // inspect never mutates
+    if (tool === 'raise' || tool === 'lower') {
+      dispatchTerrainTool(x, z, tool);
+      return;
+    }
+    if (tool === 'path') {
+      dispatchPathTool(x, z);
+      return;
+    }
+    dispatchStallTool(x, z, tool); // burger | drinks | restroom
+  }
+
+  // --- Keyboard: WASD pan (held), Q/E camera rotate, R build rotate -----------
   const heldPanKeys = new Set<string>();
   const PAN_KEY_CODES = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD']);
 
@@ -90,6 +223,10 @@ function bootstrap(): void {
     }
     if (event.code === 'KeyE') {
       if (!event.repeat) camera.rotate(1);
+      return;
+    }
+    if (event.code === 'KeyR') {
+      if (!event.repeat) cycleBuildRotation();
       return;
     }
     if (PAN_KEY_CODES.has(event.code)) {
@@ -163,27 +300,7 @@ function bootstrap(): void {
 
     const tile = scene.pickTile(event.clientX, event.clientY);
     if (!tile) return; // clicked off the diorama
-
-    if (selection.toolMode === 'inspect') return; // inspect never mutates
-
-    // Economy rule: affordability first, charge only after a successful edit.
-    if (!economy.canAfford(TERRAIN_EDIT_COST)) {
-      hud.announce('Not enough cash for a terrain edit.');
-      return;
-    }
-    const changed = world.applyTool(tile.x, tile.z, selection.toolMode);
-    if (
-      changed &&
-      economy.spend(
-        TERRAIN_EDIT_COST,
-        'terrain-edit',
-        selection.toolMode === 'raise' ? 'Raise terrain' : 'Lower terrain',
-      )
-    ) {
-      hud.announce(
-        `${selection.toolMode === 'raise' ? 'Raised' : 'Lowered'} tile ${tile.x}, ${tile.z} for $${TERRAIN_EDIT_COST}.`,
-      );
-    }
+    dispatchToolAt(tile.x, tile.z);
   });
 
   // --- Wheel: zoom -------------------------------------------------------------
@@ -219,21 +336,24 @@ function bootstrap(): void {
 
     applyHeldPanKeys(frameDt);
 
-    // Simulation time advances only in fixed steps, scaled by sim speed.
+    // Simulation time advances only in fixed steps, scaled by sim speed; the
+    // guest simulation ticks once per fixed step with the same constant dt.
     if (selection.simSpeed > 0) {
       simAccumulator += frameDt * selection.simSpeed;
       while (simAccumulator >= FIXED_STEP) {
         simAccumulator -= FIXED_STEP;
         selection.elapsedSeconds += FIXED_STEP;
+        guests.tick(FIXED_STEP);
       }
     }
 
-    const parkState: ParkState = {
+    const parkState: BuildParkState = {
       cash: economy.cash,
-      guests: 0, // Milestone 1: no guests yet (docs/SPEC.md §4 / ParkState contract)
+      guests: guests.guestCount,
       simSpeed: selection.simSpeed,
       elapsedSeconds: selection.elapsedSeconds,
       toolMode: selection.toolMode,
+      buildRotation: selection.buildRotation,
     };
     hud.update(parkState);
     scene.update(frameDt);

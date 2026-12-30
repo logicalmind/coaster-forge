@@ -1,8 +1,11 @@
 /**
- * CoasterForge — WorldMap (Milestone 1, T1.1)
+ * CoasterForge — WorldMap (Milestone 1, T1.1; Milestone 2, T2.1)
  * =============================================================================
- * Deterministic 32 × 32 terrain store backed by a shared 33 × 33 corner
- * lattice (see `src/core/types.ts` for the authoritative contract).
+ * Deterministic 32 × 32 terrain + park-object store backed by a shared
+ * 33 × 33 corner lattice (see `src/core/types.ts` for the authoritative
+ * contract). Implements the M1 `WorldMap` contract and the M2 `ParkMap`
+ * extension: park entrance, footpaths, stalls and occupied-corner terrain
+ * protection.
  *
  * Key properties:
  *  - Pure, headless TypeScript: no `three`, DOM, or render/ui imports.
@@ -22,6 +25,11 @@
  *  - Deterministic initial seed: flat dry grassland at level 3 with one small
  *    three-level-deep water basin centred on lattice point (22, 22). The map
  *    centre tile (16, 16) stays dry.
+ *  - Milestone 2: the park entrance tile (16, 0) is seeded occupied and
+ *    protected; footpaths/stalls are placed without altering terrain; surface
+ *    materials are re-derived from the corner lattice after every terrain edit;
+ *    terrain edits are refused atomically when any changed corner (including
+ *    MAX_SLOPE_DELTA propagation) belongs to an occupied tile.
  */
 import {
   CORNER_LATTICE_SIZE,
@@ -29,13 +37,19 @@ import {
   GRID_SIZE,
   MAX_ELEVATION,
   MIN_ELEVATION,
+  PARK_ENTRANCE,
+  STALL_TYPES,
   TILE_SIZE,
   WATER_LEVEL,
+  type BuildRotation,
+  type GridPos,
+  type ParkMap as ParkMapContract,
+  type StallEntity,
+  type StallType,
   type Tile,
   type TileCoord,
   type ToolMode,
   type WorldPoint,
-  type WorldMap as WorldMapContract,
 } from '../types.ts';
 
 /** Number of lattice points per axis (33). */
@@ -82,11 +96,12 @@ const BASIN_BAND_SHORE = 3;
 type CornerSeed = readonly [number, number];
 
 /**
- * Deterministic terrain + edit API for the 32 × 32 diorama.
+ * Deterministic terrain + park-object API for the 32 × 32 diorama.
  *
- * Implements the `WorldMap` contract declared in `src/core/types.ts`.
+ * Implements the `ParkMap` contract (which extends `WorldMap`) declared in
+ * `src/core/types.ts`.
  */
-export class WorldMap implements WorldMapContract {
+export class WorldMap implements ParkMapContract {
   readonly width = GRID_SIZE;
   readonly height = GRID_SIZE;
 
@@ -100,12 +115,22 @@ export class WorldMap implements WorldMapContract {
    */
   private readonly tiles: Tile[] = [];
 
-  /** Monotonic revision counter, bumped once per successful terrain edit. */
+  /** Monotonic revision counter, bumped once per successful mutation. */
   private rev = 0;
+
+  /** Placed stalls in creation order (ascending id). */
+  private readonly stalls: StallEntity[] = [];
+
+  /** Fast lookup of the stall occupying a tile, keyed by z * GRID_SIZE + x. */
+  private readonly stallByTile = new Map<number, StallEntity>();
+
+  /** Next 1-based stall entity id. */
+  private nextStallId = 1;
 
   constructor() {
     this.seedTerrain();
     this.buildTiles();
+    this.seedEntrance();
   }
 
   /** Monotonic counter bumped on every terrain mutation; used by render caches. */
@@ -273,6 +298,108 @@ export class WorldMap implements WorldMapContract {
   }
 
   // ---------------------------------------------------------------------------
+  // Milestone 2 — ParkMap: entrance, paths, stalls
+  // ---------------------------------------------------------------------------
+
+  /** Fixed park entrance tile (always `PARK_ENTRANCE` = { x: 16, z: 0 }). */
+  getEntrance(): GridPos {
+    return { x: PARK_ENTRANCE.x, z: PARK_ENTRANCE.z };
+  }
+
+  /**
+   * True iff (x, z) is in bounds and its occupancy is walkable ('path' or
+   * 'entrance'). Walkability ignores connectivity.
+   */
+  isWalkable(x: number, z: number): boolean {
+    if (!this.isInBounds(x, z)) return false;
+    const occupancy = this.tiles[z * GRID_SIZE + x].occupancy;
+    return occupancy === 'path' || occupancy === 'entrance';
+  }
+
+  /** True iff (x, z) is an in-bounds, empty, dry tile that can take a path. */
+  canPlacePath(x: number, z: number): boolean {
+    if (!this.isInBounds(x, z)) return false;
+    const tile = this.tiles[z * GRID_SIZE + x];
+    return tile.occupancy === 'empty' && tile.surface !== 'water';
+  }
+
+  /**
+   * Builds a footpath on tile (x, z). Returns `true` iff the tile changed from
+   * 'empty' to 'path'; never overwrites an occupied or water tile.
+   */
+  placePath(x: number, z: number): boolean {
+    if (!this.canPlacePath(x, z)) return false;
+    this.tiles[z * GRID_SIZE + x].occupancy = 'path';
+    this.rev += 1;
+    return true;
+  }
+
+  /**
+   * True iff a stall of `type` facing `rotation` can be placed on (x, z):
+   * empty dry tile, in-bounds walkable front/service tile connected to the
+   * entrance.
+   */
+  canPlaceStall(
+    x: number,
+    z: number,
+    type: StallType,
+    rotation: BuildRotation,
+  ): boolean {
+    if (!this.isInBounds(x, z)) return false;
+    if (!isStallType(type) || !isBuildRotation(rotation)) return false;
+    const tile = this.tiles[z * GRID_SIZE + x];
+    if (tile.occupancy !== 'empty' || tile.surface === 'water') return false;
+
+    const service = serviceTileFor(x, z, rotation);
+    if (service === null || !this.isInBounds(service.x, service.z)) return false;
+    if (!this.isWalkable(service.x, service.z)) return false;
+    return this.isConnectedToEntrance(service.x, service.z);
+  }
+
+  /**
+   * Places a stall on tile (x, z). Returns the created `StallEntity` on
+   * success, or `null` when not placeable (no mutation, no revision bump).
+   */
+  placeStall(
+    x: number,
+    z: number,
+    type: StallType,
+    rotation: BuildRotation,
+  ): StallEntity | null {
+    if (!this.canPlaceStall(x, z, type, rotation)) return null;
+    const service = serviceTileFor(x, z, rotation);
+    if (service === null) return null;
+
+    const entity: StallEntity = Object.freeze({
+      id: this.nextStallId++,
+      type,
+      pos: Object.freeze({ x, z }),
+      rotation,
+      serviceTile: Object.freeze({ x: service.x, z: service.z }),
+    });
+
+    this.tiles[z * GRID_SIZE + x].occupancy = 'stall';
+    this.stalls.push(entity);
+    this.stallByTile.set(z * GRID_SIZE + x, entity);
+    this.rev += 1;
+    return entity;
+  }
+
+  /**
+   * All placed stalls in creation order (ascending `id`), as a live read-only
+   * view. Consumers must not mutate the array or its entities.
+   */
+  getStalls(): readonly StallEntity[] {
+    return this.stalls;
+  }
+
+  /** Stall occupying tile (x, z), or `null` when out of bounds / no stall. */
+  getStallAt(x: number, z: number): StallEntity | null {
+    if (!this.isInBounds(x, z)) return null;
+    return this.stallByTile.get(z * GRID_SIZE + x) ?? null;
+  }
+
+  // ---------------------------------------------------------------------------
   // Internals — seeding
   // ---------------------------------------------------------------------------
 
@@ -305,8 +432,8 @@ export class WorldMap implements WorldMapContract {
   }
 
   /**
-   * Builds the cached tile views for the seeded lattice and assigns the
-   * initial surface materials:
+   * Builds the cached tile views for the seeded lattice and classifies their
+   * initial surface materials with the deterministic waterline rule:
    *  - 'water' when ANY corner of the tile sits below WATER_LEVEL (i.e. the
    *    tile contains submerged terrain). A flat water-surface quad at
    *    WATER_LEVEL_Y over each such tile is therefore seamless: terrain above
@@ -315,7 +442,8 @@ export class WorldMap implements WorldMapContract {
    *  - 'sand'  for dry tiles in the 8-neighbourhood of a water tile (shore);
    *  - 'grass' everywhere else.
    *
-   * Occupancy starts as 'empty' for every tile.
+   * Occupancy starts as 'empty' for every tile; `seedEntrance()` then marks
+   * the fixed park entrance tile as occupied.
    */
   private buildTiles(): void {
     for (let z = 0; z < GRID_SIZE; z++) {
@@ -330,33 +458,54 @@ export class WorldMap implements WorldMapContract {
         this.tiles.push(tile);
       }
     }
+    this.reclassifySurfaces();
+  }
 
-    // Pass 1: water tiles (at least one corner below the water surface level).
-    const waterMask = new Array<boolean>(TILE_COUNT).fill(false);
+  /**
+   * Marks the fixed north-edge entrance tile occupied. This happens once at
+   * construction before any edits and does not bump the revision (starts at 0).
+   */
+  private seedEntrance(): void {
+    const tile = this.tileAt(PARK_ENTRANCE.x, PARK_ENTRANCE.z);
+    if (tile !== undefined) tile.occupancy = 'entrance';
+  }
+
+  /**
+   * Re-derives `surface` for every UNOCCUPIED tile from the current corner
+   * lattice and water mask:
+   *   water  → any corner below WATER_LEVEL
+   *   sand   → otherwise, any of the 8 neighbouring tiles is water
+   *   grass  → otherwise
+   *
+   * Occupied tiles keep their existing surface untouched, preserving valid
+   * path/stall placements.
+   */
+  private reclassifySurfaces(): void {
+    const waterMask = new Uint8Array(TILE_COUNT);
     for (let i = 0; i < TILE_COUNT; i++) {
-      const tile = this.tiles[i];
-      const c = tile.corners;
+      const c = this.tiles[i].corners;
       const lowestCorner = Math.min(c[0], c[1], c[2], c[3]);
-      if (lowestCorner < WATER_LEVEL) {
-        tile.surface = 'water';
-        waterMask[i] = true;
-      }
+      if (lowestCorner < WATER_LEVEL) waterMask[i] = 1;
     }
 
-    // Pass 2: sand shoreline ring around the water.
     for (let z = 0; z < GRID_SIZE; z++) {
       for (let x = 0; x < GRID_SIZE; x++) {
         const index = z * GRID_SIZE + x;
-        if (waterMask[index]) continue;
-        if (this.touchesWater(x, z, waterMask)) {
-          this.tiles[index].surface = 'sand';
+        const tile = this.tiles[index];
+        if (tile.occupancy !== 'empty') continue;
+        if (waterMask[index] === 1) {
+          tile.surface = 'water';
+        } else if (this.touchesWater(x, z, waterMask)) {
+          tile.surface = 'sand';
+        } else {
+          tile.surface = 'grass';
         }
       }
     }
   }
 
   /** True when any of the 8 neighbouring tiles of (x, z) is flagged as water. */
-  private touchesWater(x: number, z: number, waterMask: readonly boolean[]): boolean {
+  private touchesWater(x: number, z: number, waterMask: Uint8Array): boolean {
     for (let dz = -1; dz <= 1; dz++) {
       for (let dx = -1; dx <= 1; dx++) {
         if (dx === 0 && dz === 0) continue;
@@ -462,13 +611,23 @@ export class WorldMap implements WorldMapContract {
     }
     if (changed.length === 0) return false;
 
-    // 4. Commit atomically, mirror into tile views, bump the revision once.
+    // 4. Occupied-corner protection: refuse atomically if ANY changed corner
+    //    (including slope-propagation changes) supports an occupied tile.
+    for (const index of changed) {
+      const cx = index % LATTICE;
+      const cz = (index - cx) / LATTICE;
+      if (this.isCornerOccupied(cx, cz)) return false;
+    }
+
+    // 5. Commit atomically, mirror into tile views, re-derive surfaces and bump
+    //    the revision once.
     this.heights.set(work);
     for (const index of changed) {
       const cx = index % LATTICE;
       const cz = (index - cx) / LATTICE;
       this.syncTileCorner(cx, cz, work[index]);
     }
+    this.reclassifySurfaces();
     this.rev += 1;
     return true;
   }
@@ -522,6 +681,85 @@ export class WorldMap implements WorldMapContract {
     if (x < 0 || x >= GRID_SIZE || z < 0 || z >= GRID_SIZE) return undefined;
     return this.tiles[z * GRID_SIZE + x];
   }
+
+  /**
+   * True when a terrain edit changing lattice corner (cornerX, cornerZ) would
+   * alter an occupied tile's support terrain. A lattice corner is shared by
+   * up to four tiles (NW/NE/SE/SW), so protect any non-empty one.
+   */
+  private isCornerOccupied(cornerX: number, cornerZ: number): boolean {
+    const touching = [
+      this.tileAt(cornerX, cornerZ), // NW
+      this.tileAt(cornerX - 1, cornerZ), // NE
+      this.tileAt(cornerX - 1, cornerZ - 1), // SE
+      this.tileAt(cornerX, cornerZ - 1), // SW
+    ];
+    for (const tile of touching) {
+      if (tile !== undefined && tile.occupancy !== 'empty') return true;
+    }
+    return false;
+  }
+
+  /**
+   * 4-neighbour BFS over walkable tiles from the fixed entrance to (goalX,
+   * goalZ). Used by stall placement to guarantee a connected service path.
+   */
+  private isConnectedToEntrance(goalX: number, goalZ: number): boolean {
+    if (!this.isWalkable(goalX, goalZ)) return false;
+    const startX = PARK_ENTRANCE.x;
+    const startZ = PARK_ENTRANCE.z;
+    if (!this.isWalkable(startX, startZ)) return false;
+    if (startX === goalX && startZ === goalZ) return true;
+
+    const visited = new Uint8Array(TILE_COUNT);
+    const queue = new Int32Array(TILE_COUNT);
+    let head = 0;
+    let tail = 0;
+    const startIndex = startZ * GRID_SIZE + startX;
+    visited[startIndex] = 1;
+    queue[tail++] = startIndex;
+
+    while (head < tail) {
+      const index = queue[head++];
+      const x = index % GRID_SIZE;
+      const z = (index - x) / GRID_SIZE;
+
+      // Neighbour order N, E, S, W (matches BuildRotation order).
+      if (z > 0) {
+        const next = index - GRID_SIZE;
+        if (visited[next] === 0 && this.isWalkable(x, z - 1)) {
+          if (x === goalX && z - 1 === goalZ) return true;
+          visited[next] = 1;
+          queue[tail++] = next;
+        }
+      }
+      if (x < GRID_SIZE - 1) {
+        const next = index + 1;
+        if (visited[next] === 0 && this.isWalkable(x + 1, z)) {
+          if (x + 1 === goalX && z === goalZ) return true;
+          visited[next] = 1;
+          queue[tail++] = next;
+        }
+      }
+      if (z < GRID_SIZE - 1) {
+        const next = index + GRID_SIZE;
+        if (visited[next] === 0 && this.isWalkable(x, z + 1)) {
+          if (x === goalX && z + 1 === goalZ) return true;
+          visited[next] = 1;
+          queue[tail++] = next;
+        }
+      }
+      if (x > 0) {
+        const next = index - 1;
+        if (visited[next] === 0 && this.isWalkable(x - 1, z)) {
+          if (x - 1 === goalX && z === goalZ) return true;
+          visited[next] = 1;
+          queue[tail++] = next;
+        }
+      }
+    }
+    return false;
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -545,4 +783,34 @@ function clampInt(value: number, min: number, max: number): number {
   if (floored < min) return min;
   if (floored > max) return max;
   return floored;
+}
+
+/** Runtime guard for supported stall kinds. */
+function isStallType(value: unknown): value is StallType {
+  return typeof value === 'string' && (STALL_TYPES as readonly string[]).includes(value);
+}
+
+/** Runtime guard for the quarter-turn build rotations. */
+function isBuildRotation(value: unknown): value is BuildRotation {
+  return value === 0 || value === 90 || value === 180 || value === 270;
+}
+
+/**
+ * Orthogonal neighbour tile in front of a stall at (x, z) facing `rotation`.
+ *   0° → north (z - 1); 90° → east (x + 1);
+ *   180° → south (z + 1); 270° → west (x - 1).
+ */
+function serviceTileFor(x: number, z: number, rotation: BuildRotation): GridPos | null {
+  switch (rotation) {
+    case 0:
+      return { x, z: z - 1 };
+    case 90:
+      return { x: x + 1, z };
+    case 180:
+      return { x, z: z + 1 };
+    case 270:
+      return { x: x - 1, z };
+    default:
+      return null;
+  }
 }
