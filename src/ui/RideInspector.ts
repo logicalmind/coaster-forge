@@ -317,6 +317,16 @@ export class RideInspector {
 
   /** Rendered-value cache: DOM writes happen only on change. */
   private lastVisible: boolean | null = null;
+  /**
+   * Post-M10 QA: narrow-viewport query — the card starts collapsed behind its
+   * pill there (so the map centre stays hit-testable) and re-opens itself
+   * automatically when a flat ride is selected or booth placement begins.
+   */
+  private readonly narrowQuery: MediaQueryList = window.matchMedia(
+    '(max-width: 640px)',
+  );
+  /** Previous booth-placement activity (drives the auto-reveal above). */
+  private lastBoothActive: boolean | null = null;
   private lastPhaseKey: string | null = null;
   private lastGuidanceKey: string | null = null;
   private lastOpsKey: string | null = null;
@@ -353,6 +363,15 @@ export class RideInspector {
     this.pill.addEventListener(
       'click',
       () => this.setVisible(true, true),
+      listenerOptions,
+    );
+    // Post-M10 QA: opening the HUD tools drawer collapses the card so the two
+    // transient surfaces never stack over the map centre.
+    document.addEventListener(
+      'cf:hud-dock-drawer-opened',
+      () => {
+        if (this.lastVisible === true) this.setVisible(false, false);
+      },
       listenerOptions,
     );
 
@@ -639,6 +658,15 @@ export class RideInspector {
       boothSection.section,
     );
     this.mount.root.replaceChildren(this.pill, this.card);
+
+    // Post-M10 QA: on narrow viewports the card starts collapsed to its pill;
+    // wide viewports keep the previous default (card visible, no focus steal).
+    const startVisible = !this.narrowQuery.matches;
+    this.lastVisible = startVisible;
+    this.card.hidden = !startVisible;
+    this.pill.hidden = startVisible;
+    this.hideButton.setAttribute('aria-expanded', String(startVisible));
+    this.pill.setAttribute('aria-expanded', String(startVisible));
   }
 
   // --- Construction helpers ---------------------------------------------------
@@ -695,6 +723,11 @@ export class RideInspector {
     this.pill.setAttribute('aria-expanded', String(visible));
     // Non-modal focus handling: never leave focus on a hidden control. The
     // initial frame reveals the card without stealing focus from the page.
+    if (visible) {
+      // Post-M10 QA: announce so the HUD can close its tools drawer — only one
+      // transient surface should cover the map centre on narrow viewports.
+      document.dispatchEvent(new CustomEvent('cf:ride-inspector-opened'));
+    }
     if (!moveFocus) return;
     if (visible) {
       this.card.focus({ preventScroll: true });
@@ -704,6 +737,15 @@ export class RideInspector {
   }
 
   // --- Public API ---------------------------------------------------------------
+
+  /**
+   * Post-M10 QA: collapse the card to its pill without moving focus. main.ts
+   * uses this while the coaster builder is open so the floating builder panel
+   * and the inspector card never cover each other.
+   */
+  public collapse(): void {
+    this.setVisible(false, false);
+  }
 
   /**
    * Refresh the card from the latest snapshot. Called once per animation
@@ -721,6 +763,19 @@ export class RideInspector {
     // coaster sections hide); deselecting restores the original coaster view.
     const flatMode = flat !== null;
     const flatId = flat === null ? null : flat.id;
+
+    // Post-M10 QA: narrow viewports start with the card collapsed; selecting
+    // a flat ride or entering booth placement re-opens it so its controls are
+    // discoverable (the card is height-capped and scrolls, never covering the
+    // map centre).
+    if (this.lastVisible === false && this.narrowQuery.matches) {
+      const flatJustSelected = flat !== null && this.lastFlatMode !== true;
+      const boothJustStarted =
+        state.booth.active && this.lastBoothActive !== true;
+      if (flatJustSelected || boothJustStarted) this.setVisible(true, false);
+    }
+    this.lastBoothActive = state.booth.active;
+
     if (flatMode !== this.lastFlatMode || flatId !== this.lastFlatId) {
       this.lastFlatMode = flatMode;
       this.lastFlatId = flatId;

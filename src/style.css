@@ -81,6 +81,10 @@ body {
 
 .hud--top {
   top: 0;
+  /* Post-M10 QA: above the floating cards (z 12) so the narrow-viewport
+     menu drawer stacks over the inspector pill; the tutorial (z 14) still
+     sits above everything. */
+  z-index: 13;
 }
 
 .hud--bottom {
@@ -93,6 +97,7 @@ body {
 /* Frosted glass panels are the only interactive surfaces. */
 .hud-bar {
   pointer-events: auto; /* … except on the glass panels themselves */
+  position: relative; /* anchors the narrow-viewport drawers below */
   display: flex;
   align-items: center;
   gap: 4px;
@@ -112,6 +117,27 @@ body {
   align-self: stretch;
   margin: 4px 8px;
   background: var(--glass-border);
+}
+
+/* --- Post-M10 QA: on-demand secondary controls -----------------------------
+   The secondary top-bar controls (research / finances / scenarios / save /
+   load / staff / audio / guide) and the secondary dock controls (park builds,
+   flat rides, scenery, brush, path deck, facing, scenario) each live in a
+   wrapper. On wide viewports the wrapper is `display: contents`, so every
+   control keeps its inline slot inside the bar; the Menu / Tools toggles are
+   hidden. Narrow viewports flip this in the media query below: the wrappers
+   become scroll-contained glass drawers and the toggles appear. */
+
+/* Two-class selectors so the hide rule beats the shared `.hud button`
+   display rule (specificity), keeping the toggles wide-viewport-only. */
+.hud .hud-menu-toggle,
+.hud .hud-tools-toggle {
+  display: none;
+}
+
+.hud-top-secondary,
+.hud-dock-secondary {
+  display: contents;
 }
 
 /* --- Stat chips (Cash / Guests) ------------------------------------------ */
@@ -326,8 +352,30 @@ body {
 }
 
 .hud-coaster {
+  /* Post-M10 QA: the builder floats above the dock as a fixed overlay pinned
+     by --hud-dock-h, so opening it never stretches the footer up over the map
+     centre (and the footer height stays stable for panel anchoring). A column
+     flex container must never wrap into a phantom second column (that clipped
+     content off-screen); tall panels scroll internally instead.
+     Mount site invariant: this panel is a DIRECT child of #hud-bottom (see
+     HudOverlay.buildCoasterPanel) — the `.hud` ancestor supplies the shared
+     button sizing / aria-pressed / focus-visible rules, and being outside the
+     dock bar's backdrop-filter keeps `position: fixed` viewport-anchored.
+     Being out of flow, it never feeds the #hud-bottom ResizeObserver height. */
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(var(--hud-dock-h, 96px) + 8px);
+  z-index: 13;
+  width: min(1070px, calc(100vw - 24px));
+  max-height: min(300px, 36vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   flex-direction: column;
   align-items: stretch;
+  /* Post-M10 QA: a column flex container must never wrap into a phantom
+     second column (that clipped the panel's content off-screen). */
+  flex-wrap: nowrap;
   gap: 6px;
 }
 
@@ -413,7 +461,9 @@ body {
    scrolls internally when the viewport is short. */
 
 .hud--inspector {
-  top: 64px;
+  /* Post-M10 QA: anchor to the real top-bar height (bars re-wrap per
+     viewport width) instead of a hard-coded offset. */
+  top: calc(var(--hud-top-h, 64px) + 12px);
   left: auto;
   right: 0;
   bottom: auto;
@@ -427,10 +477,21 @@ body {
   pointer-events: auto;
   flex-direction: column;
   align-items: stretch;
+  /* Post-M10 QA: `flex-wrap: wrap` on this column card wrapped the sections
+     into a phantom second column that rendered off-screen (the clipping QA
+     caught). The card scrolls internally instead. */
+  flex-wrap: nowrap;
   gap: 10px;
   width: 320px;
   max-width: calc(100vw - 24px);
-  max-height: min(600px, calc(100vh - 236px));
+  /* Fit between the real top bar and the real dock so the card never covers
+     either bar's controls. */
+  max-height: min(
+    600px,
+    calc(
+      100vh - var(--hud-top-h, 64px) - var(--hud-dock-h, 96px) - 40px
+    )
+  );
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 12px 14px;
@@ -690,7 +751,7 @@ body {
    internally when the viewport is short. */
 
 .hud--staff {
-  top: 64px;
+  top: calc(var(--hud-top-h, 64px) + 12px);
   left: 0;
   right: auto;
   bottom: auto;
@@ -707,7 +768,12 @@ body {
   gap: 10px;
   width: 320px;
   max-width: calc(100vw - 24px);
-  max-height: min(560px, calc(100vh - 236px));
+  max-height: min(
+    560px,
+    calc(
+      100vh - var(--hud-top-h, 64px) - var(--hud-dock-h, 96px) - 40px
+    )
+  );
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 12px 14px;
@@ -927,7 +993,7 @@ body {
    re-enables input. Scrolls internally when the viewport is short. */
 
 .hud--research {
-  top: 64px;
+  top: calc(var(--hud-top-h, 64px) + 12px);
   left: 50%;
   right: auto;
   bottom: auto;
@@ -1381,27 +1447,31 @@ body {
     font-size: 11px;
   }
   /* Narrow viewports: keep the floating inspector clear of the wrapped
-     dock — narrower card, shorter scroll area, tucked under the top bar. */
+     dock — narrower card, shorter scroll area, tucked under the top bar.
+     Post-M10 QA: anchored to the real top-bar height and capped well above
+     the map centre so the canvas stays hit-testable. */
   .hud--inspector {
-    top: 56px;
+    top: calc(var(--hud-top-h, 64px) + 8px);
   }
   .ride-inspector-card {
     width: min(300px, calc(100vw - 16px));
-    max-height: min(420px, calc(100vh - 260px));
+    /* Capped so the open card never reaches the map centre (390×844: centre
+       sits at y≈422, card bottom stays at y≈406). */
+    max-height: min(264px, calc(100vh - var(--hud-top-h, 64px) - 40px));
   }
   /* M6: the staff drawer tucks under the wrapped top bar on narrow screens. */
   .hud--staff {
-    top: 56px;
+    top: calc(var(--hud-top-h, 64px) + 8px);
   }
   .staff-drawer {
     width: min(300px, calc(100vw - 16px));
-    max-height: min(420px, calc(100vh - 260px));
+    max-height: min(300px, calc(100vh - var(--hud-top-h, 64px) - 24px));
   }
   /* M7: the research drawer goes edge-to-edge under the wrapped top bar on
      narrow screens (the staff drawer may overlap it there — both panels stay
      dismissible via Close / Escape). */
   .hud--research {
-    top: 56px;
+    top: calc(var(--hud-top-h, 64px) + 8px);
     left: 8px;
     right: 8px;
     transform: none;
@@ -1418,6 +1488,89 @@ body {
   /* M7: the objective pill gets its own wrapped row inside the dock. */
   .hud-group--objective {
     flex-basis: 100%;
+  }
+
+  /* --- Post-M10 QA: compact persistent bars + on-demand drawers ------------
+     The persistent top bar keeps stats + speed + Menu; the persistent dock
+     keeps Tools + Terrain + Coaster. Secondary controls move into scroll-
+     contained glass drawers (Menu below the top bar, Tools above the dock)
+     so the top HUD and the dock never overlap and the map centre stays
+     hit-testable. Drawers are native focusable controls with ≥44px targets. */
+  .hud .hud-menu-toggle,
+  .hud .hud-tools-toggle {
+    display: inline-flex;
+  }
+  .hud-top-secondary,
+  .hud-dock-secondary {
+    display: none;
+  }
+  .hud-top-secondary.is-open,
+  .hud-dock-secondary.is-open {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    align-content: flex-start;
+    gap: 6px;
+    position: absolute;
+    left: 0;
+    right: 0;
+    z-index: 1;
+    padding: 10px;
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: blur(var(--glass-blur));
+    backdrop-filter: blur(var(--glass-blur));
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius);
+    box-shadow: var(--glass-shadow);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .hud-top-secondary.is-open {
+    top: calc(100% + 8px);
+    /* Capped so the drawer never reaches the map centre (390×844: centre
+       sits at y≈422, drawer bottom stays above y≈410). */
+    max-height: min(280px, 32vh);
+  }
+  .hud-dock-secondary.is-open {
+    bottom: calc(100% + 8px);
+    /* Capped against the space left above the dock so the drawer top stays
+       below the map centre (390×844: centre y≈422). */
+    max-height: min(240px, calc(100vh - var(--hud-dock-h, 96px) - 438px));
+  }
+  /* The builder panel floats above the dock; same centre clearance. */
+  .hud-coaster {
+    max-height: min(240px, calc(100vh - var(--hud-dock-h, 96px) - 438px));
+  }
+  /* Vertical dividers make no sense inside a wrapped drawer. */
+  .hud-top-secondary.is-open > .hud-sep,
+  .hud-dock-secondary.is-open > .hud-sep {
+    display: none;
+  }
+  /* Two-column button grid for the menu; full-width stacks for the tools. */
+  .hud-top-secondary.is-open > button {
+    flex: 1 1 44%;
+  }
+  .hud-top-secondary.is-open > .hud-audio {
+    flex: 1 1 100%;
+  }
+  .hud-dock-secondary.is-open > .hud-cat,
+  .hud-dock-secondary.is-open > .hud-group--objective,
+  .hud-dock-secondary.is-open > .hud-rotate {
+    flex: 1 1 100%;
+  }
+  /* With the drawer wrapper out of flow, the dock bar's inline separators
+     would sit adjacent — keep only the one before the Coaster toggle. */
+  .hud--bottom > .hud-bar > .hud-sep:not(:last-of-type) {
+    display: none;
+  }
+  /* The persistent dock bar stays two compact rows on phones: category
+     captions (aria-hidden, the group keeps its aria-label) and cost chips
+     drop to tooltips here; the drawer keeps the full labels. */
+  .hud--bottom > .hud-bar > .hud-cat > .hud-cat-label {
+    display: none;
+  }
+  .hud--bottom > .hud-bar .hud-cost {
+    display: none;
   }
 }
 /* --- M9 T9.3: builder tabs + Blueprints catalog row -------------------------
@@ -1621,7 +1774,9 @@ body {
   top: auto;
   left: auto;
   right: 0;
-  bottom: 96px;
+  /* Post-M10 QA: sit above the real dock (dock height grows when the
+     coaster panel or contextual rows appear). */
+  bottom: calc(var(--hud-dock-h, 96px) + 12px);
   z-index: 12;
   flex-direction: column;
   align-items: flex-end;
@@ -1631,10 +1786,16 @@ body {
   pointer-events: auto;
   flex-direction: column;
   align-items: stretch;
+  flex-wrap: nowrap; /* never wrap into a phantom column; scroll instead */
   gap: 10px;
   width: 300px;
   max-width: calc(100vw - 24px);
-  max-height: min(460px, calc(100vh - 260px));
+  max-height: min(
+    460px,
+    calc(
+      100vh - var(--hud-top-h, 64px) - var(--hud-dock-h, 96px) - 40px
+    )
+  );
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 12px 14px;
@@ -1803,7 +1964,9 @@ body {
   top: auto;
   left: 0;
   right: auto;
-  bottom: 96px;
+  /* Post-M10 QA: sit above the real dock so the guide never covers the
+     dock's tools. */
+  bottom: calc(var(--hud-dock-h, 96px) + 12px);
   z-index: 14;
   flex-direction: column;
   align-items: flex-start;
@@ -1813,9 +1976,15 @@ body {
   pointer-events: auto;
   flex-direction: column;
   align-items: stretch;
+  flex-wrap: nowrap; /* never wrap into a phantom column; scroll instead */
   gap: 8px;
   width: 340px;
   max-width: calc(100vw - 24px);
+  max-height: calc(
+    100vh - var(--hud-top-h, 64px) - var(--hud-dock-h, 96px) - 24px
+  );
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 12px 14px;
 }
 
@@ -2033,15 +2202,21 @@ body {
 
 @media (max-width: 640px) {
   .hud--guest {
-    bottom: 132px;
+    bottom: calc(var(--hud-dock-h, 96px) + 8px);
   }
 
   .guest-inspector-card {
     width: calc(100vw - 24px);
+    max-height: min(
+      280px,
+      calc(
+        100vh - var(--hud-dock-h, 96px) - var(--hud-top-h, 64px) - 16px
+      )
+    );
   }
 
   .hud--tutorial {
-    bottom: 132px;
+    bottom: calc(var(--hud-dock-h, 96px) + 8px);
   }
 
   .tutorial-card {

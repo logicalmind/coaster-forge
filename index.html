@@ -8,6 +8,12 @@
       name="description"
       content="CoasterForge — build a stylized 3D toy-box park diorama."
     />
+    <!-- Original inline SVG favicon (no external assets): a stylized coaster
+         hill with two cars over the app's dark-blue accent palette. -->
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2032%2032'%3E%3Crect%20width='32'%20height='32'%20rx='7'%20fill='%230b1220'/%3E%3Cpath%20d='M4%2023c5%200%205-13%2011-13s7%209%2013%209'%20fill='none'%20stroke='%2338bdf8'%20stroke-width='3'%20stroke-linecap='round'/%3E%3Ccircle%20cx='11'%20cy='23'%20r='2.5'%20fill='%23f8fafc'/%3E%3Ccircle%20cx='22'%20cy='19'%20r='2.5'%20fill='%23f8fafc'/%3E%3C/svg%3E"
+    />
     <title>CoasterForge — Toy-Box Park Diorama</title>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
@@ -22,7 +28,11 @@
            labeled master-volume range; hidden until Web Audio is supported).
            Populated by src/ui/HudOverlay.ts. The M9 Finances dialog itself is
            a native <dialog> appended to <body> by src/ui/FinanceModal.ts
-           (showModal; focus returns to #finance-button on close). -->
+           (showModal; focus returns to #finance-button on close).
+           Post-M10 QA: the secondary controls (research / finances / scenarios
+           / save / load / staff / audio / guide) live in #hud-menu-drawer —
+           inline on wide viewports, an on-demand drawer behind the #menu-toggle
+           button on narrow ones. -->
       <header id="hud-top" class="hud hud--top"></header>
 
       <!-- WebGL diorama canvas is mounted here by SceneManager (src/render/). -->

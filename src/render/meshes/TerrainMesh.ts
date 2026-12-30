@@ -277,11 +277,14 @@ export class TerrainMesh {
         const ySE = cornerY(tx + 1, tz + 1);
         const ySW = cornerY(tx, tz + 1);
 
-        // Triangles wound CCW when viewed from +Y: (NW, SE, NE), (NE, SW, SE).
+        // Both halves share the NW–SE diagonal and wind CCW from +Y (upward
+        // front face): (NW, SE, NE) + (NW, SW, SE). The previous (NE, SW, SE)
+        // half used the OTHER diagonal, overlapping half of the first
+        // triangle and punching a triangular hole in every quad (M10 QA).
         p = writeVert(positions, p, tx, yNW, tz);
         p = writeVert(positions, p, tx + 1, ySE, tz + 1);
         p = writeVert(positions, p, tx + 1, yNE, tz);
-        p = writeVert(positions, p, tx + 1, yNE, tz);
+        p = writeVert(positions, p, tx, yNW, tz);
         p = writeVert(positions, p, tx, ySW, tz + 1);
         p = writeVert(positions, p, tx + 1, ySE, tz + 1);
 
@@ -338,11 +341,12 @@ export class TerrainMesh {
       for (let tx = 0; tx < w; tx++) {
         const tile = map.getTile(tx, tz);
         if (!tile || tile.surface !== 'water') continue;
-        // Same CCW winding as the terrain top, flat at WATER_LEVEL_Y.
+        // Same shared-NW–SE-diagonal CCW winding as the terrain top, flat at
+        // WATER_LEVEL_Y: (NW, SE, NE) + (NW, SW, SE).
         p = writeVert(positions, p, tx, WATER_LEVEL_Y, tz);
         p = writeVert(positions, p, tx + 1, WATER_LEVEL_Y, tz + 1);
         p = writeVert(positions, p, tx + 1, WATER_LEVEL_Y, tz);
-        p = writeVert(positions, p, tx + 1, WATER_LEVEL_Y, tz);
+        p = writeVert(positions, p, tx, WATER_LEVEL_Y, tz);
         p = writeVert(positions, p, tx, WATER_LEVEL_Y, tz + 1);
         p = writeVert(positions, p, tx + 1, WATER_LEVEL_Y, tz + 1);
       }

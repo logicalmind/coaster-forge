@@ -349,6 +349,26 @@ function bootstrap(): void {
   const guestMount = requireElement<HTMLElement>('#guest-root');
   const tutorialMount = requireElement<HTMLElement>('#tutorial-root');
 
+  // --- Post-M10 QA: HUD overlay anchoring -------------------------------------
+  // Publish the real top-bar / bottom-dock heights as CSS variables so the
+  // ride inspector, staff/research drawers, guest card and tutorial anchor to
+  // the bars instead of hard-coded offsets (the bars re-wrap at every width
+  // and grow when the coaster panel or hint line appears). ResizeObserver
+  // fires once on observe, so the variables are correct before first paint.
+  const setHudHeightVar = (element: HTMLElement, variable: string): void => {
+    const apply = (): void => {
+      document.documentElement.style.setProperty(
+        variable,
+        `${Math.ceil(element.getBoundingClientRect().height)}px`,
+      );
+    };
+    const observer = new ResizeObserver(apply);
+    observer.observe(element);
+    apply();
+  };
+  setHudHeightVar(topMount, '--hud-top-h');
+  setHudHeightVar(bottomMount, '--hud-dock-h');
+
   // --- Lanes 1 & 2: simulation truth + renderer -----------------------------
   const world = new WorldMap();
   const economy = new EconomyManager();
@@ -1095,6 +1115,9 @@ function bootstrap(): void {
       onRotateRequested: () => cycleBuildRotation(),
       onCoasterModeToggled: (active) => {
         selection.coasterActive = active;
+        // Post-M10 QA: the builder floats over the map centre; collapse the
+        // inspector card to its pill while it is open so neither hides the other.
+        if (active) inspector.collapse();
         if (booth.active) exitBoothMode();
         if (!active) {
           hoverPreview = null;

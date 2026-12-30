@@ -458,6 +458,8 @@ const ICONS = {
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M3.5 19c.8-3 3-4.5 5.5-4.5s4.7 1.5 5.5 4.5"/><circle cx="17" cy="9" r="2.5"/><path d="M15.5 14.6c2 .3 3.6 1.6 4.3 4.4"/></svg>',
   star:
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 2.7 5.6 6.1.8-4.5 4.3 1.1 6.1-5.4-2.9-5.4 2.9 1.1-6.1L3.2 9.4l6.1-.8z"/></svg>',
+  more:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="19" cy="12" r="1.9"/></svg>',
   staff:
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="7.5" r="3.5"/><path d="M2.5 20c.8-3.4 3.3-5 6.5-5 1.6 0 3 .4 4.2 1.2"/><path d="M17.5 13.5v-2M15.9 14.4l-1.4-1.4M19.1 14.4l1.4-1.4"/><circle cx="17.5" cy="17" r="3.5"/><path d="m20 19.5 1.6 1.6"/></svg>',
   inspect:
@@ -652,6 +654,24 @@ export class HudOverlay {
   private lastSpeed: SimSpeed | null = null;
   private lastRotation: BuildRotation | null = null;
   private lastCoasterActive: boolean | null = null;
+
+  /**
+   * Post-M10 QA: narrow-viewport query + on-demand drawer state. The top-bar
+   * secondary controls and the dock secondary controls each live in a wrapper
+   * that is `display: contents` on wide viewports (inline, unchanged order)
+   * and collapses into a glass drawer behind a Menu / Tools toggle on narrow
+   * viewports, so the persistent bars stay compact and the map centre stays
+   * hit-testable.
+   */
+  private readonly narrowQuery: MediaQueryList = window.matchMedia(
+    '(max-width: 640px)',
+  );
+  private menuOpen = false;
+  private dockDrawerOpen = false;
+  private menuToggleButton!: HTMLButtonElement;
+  private toolsToggleButton!: HTMLButtonElement;
+  private topSecondary!: HTMLElement;
+  private dockSecondary!: HTMLElement;
   private lastPiece: TrackPieceKind | null = null;
   private lastNodeCount: number | null = null;
   /** M9 T9.3: shared chips cache key (includes the active builder tab). */
@@ -673,6 +693,14 @@ export class HudOverlay {
     this.mount = mount;
     this.handlers = handlers;
     this.blueprintDefs = blueprints;
+
+    // Post-M10 QA: opening the inspector card closes the tools drawer so two
+    // transient surfaces never stack over the map centre on narrow viewports.
+    document.addEventListener(
+      'cf:ride-inspector-opened',
+      () => this.setDockDrawer(false),
+      { signal: this.abort.signal },
+    );
 
     const top = this.buildTopBar(mount.top);
     this.cashValue = top.cashValue;
@@ -897,9 +925,23 @@ export class HudOverlay {
     // drawer at #research-root) + scenario / save / load controls. The
     // separator before the research toggle is the one appended with the
     // speed group above (no duplicate).
-    bar.append(researchToggle, financesButton);
-    bar.append(this.makeSeparator(), scenariosButton, saveButton, loadButton);
-    bar.append(this.makeSeparator(), staffToggle);
+    // Post-M10 QA: the secondary park controls live in a wrapper. On wide
+    // viewports the wrapper is `display: contents`, so every control keeps
+    // its inline slot (and the toolbar button order the e2e smoke test
+    // relies on); on narrow viewports it collapses into an on-demand drawer
+    // behind the Menu toggle so the persistent top bar stays a compact strip.
+    const secondary = document.createElement('div');
+    secondary.className = 'hud-top-secondary';
+    secondary.id = 'hud-menu-drawer';
+    this.topSecondary = secondary;
+    secondary.append(researchToggle, financesButton);
+    secondary.append(
+      this.makeSeparator(),
+      scenariosButton,
+      saveButton,
+      loadButton,
+    );
+    secondary.append(this.makeSeparator(), staffToggle);
 
     // M8 T8.3: audio controls — a native mute toggle button plus a native
     // labeled master-volume range (`<label for>` + accent-colored slider).
@@ -954,7 +996,7 @@ export class HudOverlay {
     );
 
     audioGroup.append(audioMuteButton, volumeLabel, volumeInput);
-    bar.append(this.makeSeparator(), audioGroup);
+    secondary.append(this.makeSeparator(), audioGroup);
 
     // M10 T10.3: Guide button — reopens the four-step onboarding card
     // (src/ui/TutorialGuide.ts). Appended LAST (after the audio group) so the
@@ -971,7 +1013,41 @@ export class HudOverlay {
       () => this.handlers.onTutorialGuideRequested(),
       listenerOptions,
     );
-    bar.append(this.makeSeparator(), guideButton);
+    secondary.append(this.makeSeparator(), guideButton);
+
+    // Post-M10 QA: Menu toggle — the narrow-viewport entry point for the
+    // drawer above. Native button with aria-expanded/aria-controls; the
+    // shared .hud button rules keep it a 44px touch target.
+    const menuToggle = document.createElement('button');
+    menuToggle.type = 'button';
+    menuToggle.id = 'menu-toggle';
+    menuToggle.className = 'hud-menu-toggle';
+    menuToggle.setAttribute('aria-expanded', 'false');
+    menuToggle.setAttribute('aria-controls', 'hud-menu-drawer');
+    menuToggle.title =
+      'More park controls — research, finances, scenarios, save/load, staff, audio and guide';
+    menuToggle.innerHTML = ICONS.more + '<span class="btn-label">Menu</span>';
+    menuToggle.addEventListener(
+      'click',
+      () => this.setMenuOpen(!this.menuOpen),
+      listenerOptions,
+    );
+    this.menuToggleButton = menuToggle;
+
+    // Tapping a secondary control dismisses the mobile menu drawer (audio
+    // controls stay put so the volume slider can be adjusted in place).
+    secondary.addEventListener(
+      'click',
+      (event) => {
+        if (!this.narrowQuery.matches) return;
+        const target = event.target;
+        if (target instanceof Element && target.closest('.hud-audio')) return;
+        this.setMenuOpen(false);
+      },
+      listenerOptions,
+    );
+
+    bar.append(secondary, menuToggle);
 
     top.replaceChildren(bar);
     return {
@@ -1068,10 +1144,45 @@ export class HudOverlay {
       throw new Error('Dock categories do not cover EXPANSION_BUILD_TOOL_MODES');
     }
 
+    // Post-M10 QA: the secondary build tools live in a wrapper — inline
+    // (`display: contents`) on wide viewports, an on-demand drawer above the
+    // dock behind the Tools toggle on narrow ones. Terrain stays on the
+    // persistent bar beside the Coaster builder toggle.
+    const secondary = document.createElement('div');
+    secondary.className = 'hud-dock-secondary';
+    secondary.id = 'hud-dock-secondary';
+    this.dockSecondary = secondary;
+
+    const toolsToggle = document.createElement('button');
+    toolsToggle.type = 'button';
+    toolsToggle.id = 'tools-toggle';
+    toolsToggle.className = 'hud-tools-toggle';
+    toolsToggle.setAttribute('aria-expanded', 'false');
+    toolsToggle.setAttribute('aria-controls', 'hud-dock-secondary');
+    toolsToggle.title =
+      'More build tools — park builds, flat rides, scenery, terrain brush, path deck, facing and scenario';
+    toolsToggle.innerHTML = ICONS.more + '<span class="btn-label">Tools</span>';
+    toolsToggle.addEventListener(
+      'click',
+      () => this.setDockDrawer(!this.dockDrawerOpen),
+      listenerOptions,
+    );
+    this.toolsToggleButton = toolsToggle;
+    bar.append(toolsToggle);
+
     categories.forEach((category, index) => {
-      if (index > 0) bar.append(this.makeSeparator());
-      bar.append(this.buildToolCategory(category.label, category.tools, buttons));
+      if (index === 0) {
+        bar.append(
+          this.buildToolCategory(category.label, category.tools, buttons),
+        );
+      } else {
+        secondary.append(
+          this.makeSeparator(),
+          this.buildToolCategory(category.label, category.tools, buttons),
+        );
+      }
     });
+    bar.append(this.makeSeparator(), secondary);
 
     // M10 T10.3: contextual terrain/path controls (hidden unless Raise,
     // Lower or Path is the active tool — `update()` toggles the row):
@@ -1163,9 +1274,7 @@ export class HudOverlay {
     elevGroup.append(minusButton, liftValue, plusButton);
 
     terrainGroup.append(brushCaption, brushGroup, elevCaption, elevGroup);
-    bar.append(this.makeSeparator(), terrainGroup);
-
-    bar.append(this.makeSeparator());
+    secondary.append(this.makeSeparator(), terrainGroup);
 
     // M3 coaster builder toggle: reveals/hides the track-piece palette panel.
     const coasterToggle = document.createElement('button');
@@ -1178,15 +1287,15 @@ export class HudOverlay {
       ICONS.coaster + '<span class="btn-label">Coaster</span>';
     coasterToggle.addEventListener(
       'click',
-      () =>
-        this.handlers.onCoasterModeToggled(
-          coasterToggle.getAttribute('aria-pressed') !== 'true',
-        ),
+      () => {
+        const next = coasterToggle.getAttribute('aria-pressed') !== 'true';
+        // Post-M10 QA: narrow viewports keep a single secondary surface —
+        // opening the builder dismisses the tools drawer.
+        if (next && this.narrowQuery.matches) this.setDockDrawer(false);
+        this.handlers.onCoasterModeToggled(next);
+      },
       listenerOptions,
     );
-    bar.append(coasterToggle);
-
-    bar.append(this.makeSeparator());
 
     // Build orientation indicator: a native button so touch/pointer users have
     // a keyboard-alternate affordance for the R shortcut; changes are
@@ -1206,7 +1315,7 @@ export class HudOverlay {
       () => this.handlers.onRotateRequested(),
       { signal: this.abort.signal },
     );
-    bar.append(rotate);
+    secondary.append(rotate);
     const rotationValue = rotate.querySelector<HTMLElement>(
       '[data-hud="rotation"]',
     )!;
@@ -1227,7 +1336,11 @@ export class HudOverlay {
     objectivePill.dataset.hud = 'scenarios';
     objectivePill.setAttribute('aria-label', 'Scenario objectives');
     objectiveGroup.append(objectiveCaption, objectivePill);
-    bar.append(this.makeSeparator(), objectiveGroup);
+    secondary.append(this.makeSeparator(), objectiveGroup);
+
+    // The coaster builder toggle anchors the persistent bar on wide
+    // viewports (and is the only build entry beside Terrain on narrow ones).
+    bar.append(this.makeSeparator(), coasterToggle);
 
     const hint = document.createElement('p');
     hint.className = 'hud-hint';
@@ -1509,8 +1622,26 @@ export class HudOverlay {
     actions.append(undo, clear, runTest);
 
     panel.append(tabs, palette, blueprintRow, info, actions);
-    // Insert the panel between the tool dock and the hint line.
-    bottom.insertBefore(panel, bottom.querySelector('.hud-hint'));
+    // Post-M10 QA: float the builder above the dock as a fixed overlay
+    // (pinned by --hud-dock-h in CSS) so opening it never stretches the
+    // footer up over the map centre; the footer height stays stable for
+    // every other anchored panel.
+    //
+    // Mount site: a DIRECT child of #hud-bottom (the `.hud--bottom` wrapper),
+    // never on <body> and never inside the dock's `.hud-bar`:
+    //   • inside a `.hud` ancestor the panel's native buttons inherit the
+    //     shared `.hud button` styling (44px hit targets, 18px icons,
+    //     aria-pressed accent, :focus-visible outlines) — a <body> mount
+    //     matched none of those `.hud`-scoped selectors;
+    //   • the dock bar's `backdrop-filter` would become the containing block
+    //     for `position: fixed` descendants and break the viewport anchoring
+    //     (and its narrow-viewport `> .hud-sep` filtering rules would fight
+    //     the panel's own rows);
+    //   • the panel is out of flow, so #hud-bottom's ResizeObserver height
+    //     (`--hud-dock-h`) and every panel anchored to it stay valid;
+    //   • pointer passthrough is unchanged: `.hud` is pointer-events: none,
+    //     the `.hud-bar` panel re-enables input on itself only.
+    bottom.append(panel);
 
     return {
       panel,
@@ -1534,6 +1665,40 @@ export class HudOverlay {
     sep.className = 'hud-sep';
     sep.setAttribute('aria-hidden', 'true');
     return sep;
+  }
+
+  /**
+   * Post-M10 QA: open/close the narrow-viewport menu drawer (secondary top-
+   * bar controls). On wide viewports the wrapper is `display: contents`, so
+   * the `is-open` class is inert and the controls stay inline.
+   */
+  private setMenuOpen(open: boolean): void {
+    if (this.menuOpen === open) return;
+    this.menuOpen = open;
+    this.topSecondary.classList.toggle('is-open', open);
+    this.menuToggleButton.setAttribute('aria-expanded', String(open));
+  }
+
+  /**
+   * Post-M10 QA: open/close the narrow-viewport tools drawer (secondary build
+   * controls). Narrow viewports keep a single secondary surface above the
+   * dock so the map centre stays hit-testable — opening the drawer hands the
+   * coaster builder back (its panel reopens on demand from the persistent
+   * Coaster toggle).
+   */
+  private setDockDrawer(open: boolean): void {
+    if (this.dockDrawerOpen === open) return;
+    this.dockDrawerOpen = open;
+    this.dockSecondary.classList.toggle('is-open', open);
+    this.toolsToggleButton.setAttribute('aria-expanded', String(open));
+    if (open && this.narrowQuery.matches && this.lastCoasterActive === true) {
+      this.handlers.onCoasterModeToggled(false);
+    }
+    if (open) {
+      // Post-M10 QA: only one transient surface at a time on narrow
+      // viewports — the inspector card collapses when the drawer opens.
+      document.dispatchEvent(new CustomEvent('cf:hud-dock-drawer-opened'));
+    }
   }
 
   // --- Public API -----------------------------------------------------------
@@ -1621,6 +1786,16 @@ export class HudOverlay {
       this.terrainToolGroup.hidden = terrainGroupTool === 'none';
       this.terrainBrushGroup.hidden = terrainGroupTool !== 'terrain';
       this.terrainElevGroup.hidden = terrainGroupTool !== 'path';
+      // Post-M10 QA: on narrow viewports the contextual brush/deck row lives
+      // in the tools drawer — reveal it automatically when Raise, Lower or
+      // Path becomes the active tool.
+      if (
+        terrainGroupTool !== 'none' &&
+        this.narrowQuery.matches &&
+        !this.dockDrawerOpen
+      ) {
+        this.setDockDrawer(true);
+      }
     }
     if (brushSize !== this.lastTerrainBrush) {
       this.lastTerrainBrush = brushSize;
@@ -1968,5 +2143,9 @@ export class HudOverlay {
     this.mount.top.replaceChildren();
     this.mount.bottom.replaceChildren();
     this.mount.status.textContent = '';
+    // The builder panel is a fixed overlay mounted inside #hud-bottom, so
+    // the replaceChildren() above already detached it; remove() is a
+    // defensive no-op that keeps teardown correct regardless of mount site.
+    this.coasterPanel.remove();
   }
 }

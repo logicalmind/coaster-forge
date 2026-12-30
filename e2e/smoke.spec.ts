@@ -1,6 +1,67 @@
 import { test, expect } from '@playwright/test';
 
 test.describe('CoasterForge WebGL & HUD Smoke Tests', () => {
+  test('picks terrain across the map and keeps desktop inspector content in bounds', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const failedResponses: string[] = [];
+    page.on('response', (response) => {
+      if (response.status() >= 400) failedResponses.push(response.url());
+    });
+    await page.goto('/');
+    await expect(page.locator('link[rel~="icon"]')).toHaveAttribute('href', /^data:image\/svg\+xml/);
+    await page.getByRole('button', { name: 'Skip tour' }).click();
+    const inspector = page.getByRole('region', { name: 'Ride inspector' });
+    const booths = inspector.getByRole('heading', { name: 'Entrance & exit' });
+    await booths.scrollIntoViewIfNeeded();
+    await expect(booths).toBeInViewport();
+    expect(await inspector.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    await inspector.getByRole('button', { name: 'Hide', exact: true }).click();
+
+    const tool = page.getByRole('button', { name: 'Raise $20', exact: true });
+    await tool.click();
+    await expect(tool).toHaveAttribute('aria-pressed', 'true');
+    const status = page.locator('#hud-status');
+    const cash = page.locator('[data-hud="hud-cash-label"]');
+    const tiles = new Set<string>();
+    for (const [i, [x, y]] of [[520, 310], [581, 350], [620, 360], [690, 380], [750, 369]].entries()) {
+      await page.mouse.click(x, y);
+      await expect(cash).toHaveText(`$${(10_000 - (i + 1) * 20).toLocaleString('en-US')}`);
+      await expect(status).toHaveText(/^Raised.*brush at \d+, \d+ for \$20\.$/);
+      tiles.add((await status.textContent())!);
+    }
+    expect(tiles.size).toBeGreaterThanOrEqual(3);
+    expect(failedResponses).toEqual([]);
+  });
+
+  test('keeps the mobile map usable with the blueprint picker open', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Skip tour' }).click();
+
+    const layout = () => page.evaluate(() => {
+      const top = document.querySelector('#hud-top')!.getBoundingClientRect();
+      const bottom = document.querySelector('#hud-bottom')!.getBoundingClientRect();
+      return {
+        overlap: top.bottom > bottom.top,
+        horizontalOverflow: document.documentElement.scrollWidth > innerWidth,
+        center: document.elementFromPoint(innerWidth / 2, innerHeight / 2)?.tagName,
+      };
+    });
+    const usable = { overlap: false, horizontalOverflow: false, center: 'CANVAS' };
+    await expect.poll(layout).toEqual(usable);
+    await page.locator('button[data-action="coaster"]').click();
+    await page.locator('button[data-tab="blueprints"]').click();
+    const blueprints = page.locator('button[data-blueprint]');
+    await expect(blueprints).toHaveCount(4);
+    for (const blueprint of await blueprints.all()) {
+      await blueprint.click();
+      await expect(blueprint).toHaveAttribute('aria-pressed', 'true');
+      expect((await blueprint.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    }
+    const rotateIcon = page.locator('[data-action="blueprint-rotate"] .icon');
+    await expect(rotateIcon).toHaveCSS('width', '18px');
+    await expect.poll(layout).toEqual(usable);
+  });
   test('shows onboarding on first launch and remembers dismissal', async ({ page }) => {
     await page.goto('/');
     const guide = page.getByRole('region', { name: 'CoasterForge onboarding guide' });
