@@ -1,7 +1,7 @@
 /**
  * CoasterForge — floating non-modal frosted-glass Ride Inspector (Lane 3,
  * T4.3; M4 ride operations; T5.3 flat-ride inspection & pricing; T6.3 M6
- * breakdown banner).
+ * breakdown banner; T8.3 ride POV camera toggle).
  *
  * A floating glass card over the diorama showing the live ride lifecycle
  * consumed from the locked `RideInspectorView` contract (implemented by
@@ -19,6 +19,14 @@
  * form submit, never overwritten while the user is typing, with recovery
  * guidance for invalid values). With no flat ride selected the card renders
  * exactly the original coaster view.
+ *
+ * T8.3 adds the Ride POV camera toggle: a native `aria-pressed` button in
+ * the ride-controls row that routes through `handlers.onPovToggled` (main.ts
+ * calls `scene.camera.setRidePov(active)` and reflects the camera's live
+ * `povActive` back through the snapshot). The button is hidden entirely
+ * while the renderer camera does not expose the POV API (`povSupported`
+ * false) and disabled until a circuit exists — except while POV is already
+ * active, so it can always be switched off.
  *
  * T6.3 adds the truthful breakdown banner: when the ride currently displayed
  * has an active `BreakdownStatus` (from `StaffManager.getBreakdownStatus`), a
@@ -112,6 +120,18 @@ export interface RideInspectorSnapshot {
   readonly breakdown: BreakdownStatus | null;
   /** T6.3: employed mechanics, for honest "no mechanic" guidance text. */
   readonly mechanicsEmployed: number;
+  /**
+   * M8 T8.3: true while the POV camera is following the lead car (mirrors
+   * the renderer camera's `povActive`, surfaced by main.ts). Drives the
+   * Ride POV toggle's `aria-pressed` state.
+   */
+  readonly povActive: boolean;
+  /**
+   * M8 T8.3: true when the renderer camera exposes `setRidePov` / `focusRide`
+   * (T8.2). The Ride POV button stays hidden while false, so the UI never
+   * offers a camera mode the build cannot run.
+   */
+  readonly povSupported: boolean;
 }
 
 /** User-intent callbacks routed back to the app (main.ts owns operations). */
@@ -134,6 +154,12 @@ export interface RideInspectorHandlers {
   onFlatRideRemove(): void;
   /** T5.3: leave flat-ride mode and show the coaster card again. */
   onFlatRideClosed(): void;
+  /**
+   * M8 T8.3: toggle the ride POV camera. main.ts routes the intent to
+   * `scene.camera.setRidePov(active)` and reflects the live state back via
+   * `RideInspectorSnapshot.povActive`.
+   */
+  onPovToggled(active: boolean): void;
 }
 
 /** DOM mount point declared in index.html. */
@@ -221,6 +247,8 @@ export class RideInspector {
   private readonly clearBoothsButton: HTMLButtonElement;
   private readonly undoButton: HTMLButtonElement;
   private readonly clearTrackButton: HTMLButtonElement;
+  /** M8 T8.3: Ride POV camera toggle (hidden while the camera lacks the API). */
+  private readonly povButton: HTMLButtonElement;
 
   // --- M5 flat-ride elements (T5.3; hidden unless a flat ride is selected) ---
   /** Coaster-only sections, hidden together while flat-ride mode is active. */
@@ -419,6 +447,18 @@ export class RideInspector {
       this.handlers.onClearTrack(),
     );
     this.clearTrackButton.disabled = true;
+    // M8 T8.3: Ride POV camera toggle — native aria-pressed button; the
+    // pressed state mirrors the snapshot's `povActive` (camera truth) and
+    // the click routes the intent through `onPovToggled`.
+    this.povButton = this.makeButton('ride-pov', 'Ride POV', () =>
+      this.handlers.onPovToggled(
+        this.povButton.getAttribute('aria-pressed') !== 'true',
+      ),
+    );
+    this.povButton.setAttribute('aria-pressed', 'false');
+    this.povButton.title =
+      'Follow the lead car with the in-ride POV camera (Esc exits)';
+    this.povButton.hidden = true;
     actions.append(
       this.openButton,
       this.closeButton,
@@ -427,6 +467,7 @@ export class RideInspector {
       this.clearBoothsButton,
       this.undoButton,
       this.clearTrackButton,
+      this.povButton,
     );
 
     boothSection.section.append(this.boothStatus, help, actions);
@@ -834,6 +875,8 @@ export class RideInspector {
       view.rideId ?? '',
       booth.active ? 1 : 0,
       state.nodeCount,
+      state.povSupported ? 1 : 0,
+      state.povActive ? 1 : 0,
     ].join('|');
     if (buttonKey !== this.lastButtonKey) {
       this.lastButtonKey = buttonKey;
@@ -850,6 +893,13 @@ export class RideInspector {
       this.clearBoothsButton.disabled = pair === null || view.phase !== 'closed';
       this.undoButton.disabled = state.nodeCount === 0;
       this.clearTrackButton.disabled = state.nodeCount === 0;
+      // M8 T8.3: Ride POV toggle — hidden while the camera build lacks
+      // setRidePov/focusRide; enabled once a circuit exists (and always
+      // while POV is already active, so it can never trap the view).
+      this.povButton.hidden = !state.povSupported;
+      this.povButton.disabled =
+        !state.povSupported || (state.nodeCount === 0 && !state.povActive);
+      this.povButton.setAttribute('aria-pressed', String(state.povActive));
     }
 
     // --- T5.3: flat-ride values (only while flat-ride mode is active) ----------

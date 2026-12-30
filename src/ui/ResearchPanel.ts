@@ -18,7 +18,7 @@
  *     shows `points banked` and the next unlock's cost live;
  *   • project list — every `RESEARCH_ITEMS` entry per category with its
  *     unlock state (✓ unlocked / next / locked) and point cost;
- *   • ledger chips (months funded, total funds spent, total points earned).
+ *   • ledger chips (months elapsed, total funds spent, total points earned).
  *
  * The panel is pure presentation: it owns no simulation truth, routes
  * funding / focus / close intents through `handlers` (main.ts owns the
@@ -135,7 +135,7 @@ export class ResearchPanel {
     this.summaryValue.className = 'staff-summary';
     this.summaryValue.dataset.hud = 'research-summary';
     this.summaryValue.textContent =
-      'Points banked 0 · 0 of 7 unlocked · 0 months funded';
+      'Points banked 0 · 0 of 7 unlocked · 0 months elapsed';
 
     // --- Funding controls -------------------------------------------------------
     const funding = document.createElement('section');
@@ -287,7 +287,7 @@ export class ResearchPanel {
       this.lastSummaryKey = summaryKey;
       this.summaryValue.textContent = free
         ? 'All rides and track specials are unlocked in this scenario — R&D funding is optional.'
-        : `Points banked ${state.points} · ${view.unlockedCount} of ${RESEARCH_TOTAL_ITEMS} unlocked · ${state.monthsElapsed} ${state.monthsElapsed === 1 ? 'month' : 'months'} funded`;
+        : `Points banked ${state.points} · ${view.unlockedCount} of ${RESEARCH_TOTAL_ITEMS} unlocked · ${state.monthsElapsed} ${state.monthsElapsed === 1 ? 'month' : 'months'} elapsed`;
     }
 
     // --- Funding buttons (aria-pressed + free-mode disabling) -------------------
@@ -381,7 +381,7 @@ export class ResearchPanel {
     if (statsKey !== this.lastStatsKey) {
       this.lastStatsKey = statsKey;
       this.statsChips.replaceChildren(
-        this.makeChip(`Months funded ${state.monthsElapsed}`),
+        this.makeChip(`Months elapsed ${state.monthsElapsed}`),
         this.makeChip(
           `Funds spent $${state.totalFundsSpent.toLocaleString('en-US')}`,
         ),

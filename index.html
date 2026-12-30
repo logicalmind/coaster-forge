@@ -17,7 +17,9 @@
            never a live region) stats + Pause / 1× / 3× speed buttons + the M7
            Research toggle, Scenarios / Save / Load controls + the M6
            Staff & Guest Thoughts disclosure toggle (aria-controls
-           "staff-drawer"). Populated by src/ui/HudOverlay.ts. -->
+           "staff-drawer") + the M8 T8.3 audio group (native mute toggle +
+           labeled master-volume range; hidden until Web Audio is supported).
+           Populated by src/ui/HudOverlay.ts. -->
       <header id="hud-top" class="hud hud--top"></header>
 
       <!-- WebGL diorama canvas is mounted here by SceneManager (src/render/). -->
@@ -36,8 +38,10 @@
 
       <!-- Floating non-modal frosted-glass Ride Inspector (T4.3, extended in
            T5.3): coaster ride lifecycle, queue/boarding/riding stats,
-           ratings, the two-tile booth-pair placement workflow and the ride
-           controls — and, when a flat ride is selected by tile with Inspect,
+           ratings, the two-tile booth-pair placement workflow, the ride
+           controls and the M8 T8.3 Ride POV camera toggle (hidden until the
+           renderer exposes the POV API) — and, when a flat ride is selected
+           by tile with Inspect,
            the flat-ride card (footprint, phase, queue, ratings with scenery
            boost, totals and the ticket-price form). Built by
            src/ui/RideInspector.ts. The wrapper keeps the pointer passthrough;

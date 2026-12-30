@@ -15,6 +15,12 @@
  *   setThemePalette(palette: ThemePalette): void  // M7 (idempotent)
  *   pickTile(clientX, clientY): TileCoord | null
  *   dispose(): void
+ *  M8 camera surface (on `scene.camera`, locked `RidePovView` contract):
+ *   camera.setRidePov(active: boolean): void  // Ride POV toggle (idempotent;
+ *     refuses/drops when no coaster/train; exit fades to previous diorama)
+ *   camera.povActive: boolean                 // locked read-only flag
+ *   camera.getRidePovPose(): RidePovPose | null // locked read-only pose
+ *   camera.focusRide(target: WorldPoint): void // world-space inspect focus
  *
  * Responsibilities:
  *  - WebGLRenderer with { antialias, preserveDrawingBuffer } (headless
@@ -49,8 +55,9 @@
  *    `BreakdownStatus.position` (both failure kinds, both effects).
  *  - Accessibility: `prefers-reduced-motion: reduce` disables particle
  *    emission, guest bob/waddle animation, staff sweep/ratchet animation,
- *    the water shimmer and the flat-ride idle sway / fountain jet pulse
- *    (cycle-driven rig motion still follows the simulation timers).
+ *    the water shimmer, the flat-ride idle sway / fountain jet pulse and the
+ *    M8 Ride POV shake / cross-fades (cycle-driven rig motion still follows
+ *    the simulation timers).
  *
  * The renderer only READS WorldMap/ParkMap/GuestView state; input handling
  * lives in Lane 3.
@@ -335,7 +342,13 @@ export class SceneManager {
     }
 
     const { width, height } = this.size();
-    this.camera = new DioramaCamera(GRID_SIZE, { aspect: width / height });
+    this.camera = new DioramaCamera(GRID_SIZE, {
+      aspect: width / height,
+      reducedMotion: this.reducedMotion,
+    });
+    // M8 Ride POV: the camera follows the lead car by READING the same
+    // read-only coaster/train view (never mutates it). Absent in M1/M2 scenes.
+    if (this.coasterView) this.camera.setRidePovSource(this.coasterView);
     this.renderer.setSize(width, height, false);
     this.camera.resize(width, height);
   }

@@ -1,13 +1,18 @@
 /**
  * CoasterForge — Frosted-glass HUD overlay (Lane 3, T1.3; M2 build tools T2.3;
  * M3 coaster builder dock T3.3; M4 ride operations T4.3; M5 park expansion
- * T5.3; M6 park rating badge & staff drawer toggle T6.3).
+ * T5.3; M6 park rating badge & staff drawer toggle T6.3; M8 audio controls
+ * T8.3).
  *
  * Builds and maintains the glass panels declared in `index.html`:
  *   • top bar  — Cash / Guests / Park Rating (0–999) stat chips + Pause / 1× /
  *                3× speed buttons + the Staff & Guest Thoughts drawer toggle
  *                (native disclosure button with `aria-expanded` / `aria-controls`;
  *                the drawer itself is owned by `src/ui/StaffPanel.ts`)
+ *                + M8 T8.3 audio controls: a native mute toggle and a native
+ *                labeled master-volume `<input type="range">` (accent-colored,
+ *                focus-visible). The group is revealed by `setAudioControls()`
+ *                only when the SoundEngine reports Web Audio support.
  *   • dock     — categorized build tools over the closed M5 tool union:
  *                Terrain (Inspect / Raise / Lower), Park builds (Path $15 +
  *                Burger / Drinks / Restroom $300), Flat rides (ferris wheel /
@@ -47,6 +52,7 @@ import {
   SIM_SPEEDS,
 } from '../core/types';
 import type {
+  AudioEvent,
   BuildRotation,
   CoasterParkState,
   CoasterPickerState,
@@ -120,6 +126,14 @@ export interface HudCoasterState
   readonly staffPanelOpen: boolean;
   /** M7 T7.3: true while the Research & development drawer is open. */
   readonly researchPanelOpen: boolean;
+  /**
+   * M8 T8.3: diagnostic snapshot of the audio events drained from
+   * `SimulationEngine.drainAudioEvents()` this frame (the engine owns the
+   * authoritative queue; the array is a read-only observation for tests and
+   * tooling). The HUD renders nothing from it — audio playback is owned by
+   * `src/audio/SoundEngine.ts`.
+   */
+  readonly audioEvents?: AudioEvent[];
 }
 
 /** User-intent callbacks routed back to the app (main.ts owns selection). */
@@ -148,6 +162,10 @@ export interface HudHandlers {
   onClearRequested(): void;
   /** M3: re-dispatch the free test train for a closed circuit. */
   onRunTestRequested(): void;
+  /** M8 T8.3: mute/unmute all game audio (native top-bar toggle). */
+  onAudioMuteToggled(muted: boolean): void;
+  /** M8 T8.3: master volume in [0, 1] (native labeled range input). */
+  onAudioVolumeChanged(volume: number): void;
 }
 
 const SPEED_LABELS: Record<SimSpeed, string> = { 0: 'Pause', 1: '1×', 3: '3×' };
@@ -311,6 +329,10 @@ const ICONS = {
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="3.5" width="13" height="17" rx="1.5"/><circle cx="15" cy="12" r="1"/></svg>',
   rotate:
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 4.5v6h-6"/><path d="M20.9 15a9 9 0 1 1-21.4-9.36L21.5 10.5"/></svg>',
+  // M8 T8.3: speaker glyph for the mute toggle (decorative; the button text
+  // carries the state: "Sound on" / "Sound off").
+  audio:
+    '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5v5h3.5L12 19V5L7.5 9.5H4Z"/><path d="M15.5 9.2a4 4 0 0 1 0 5.6"/><path d="M18 6.8a7.5 7.5 0 0 1 0 10.4"/></svg>',
   // --- M3 coaster pieces + controls (procedural, decorative) ----------------
   coaster:
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18c4-9 8-13 12-13 4 0 6 3 6 6"/><path d="M3 18h6M13 18h8"/><circle cx="7" cy="18" r="2.2"/><circle cx="17" cy="18" r="2.2"/></svg>',
@@ -386,6 +408,14 @@ export class HudOverlay {
   private readonly staffToggleButton: HTMLButtonElement;
   /** M7 T7.3: Research & development disclosure toggle (drawer in ResearchPanel). */
   private readonly researchToggleButton: HTMLButtonElement;
+  /** M8 T8.3: audio control group (hidden until Web Audio is supported). */
+  private readonly audioGroup: HTMLElement;
+  /** M8 T8.3: native mute toggle (aria-pressed mirrors the engine state). */
+  private readonly audioMuteButton: HTMLButtonElement;
+  /** M8 T8.3: visible label node inside the mute toggle. */
+  private readonly audioMuteLabel: HTMLElement;
+  /** M8 T8.3: native labeled master-volume range input. */
+  private readonly audioVolumeInput: HTMLInputElement;
   /** M7 T7.3: bottom-dock scenario objective pill (name + goals + clock). */
   private readonly objectiveGroup: HTMLElement;
   private readonly objectivePill: HTMLElement;
@@ -424,6 +454,12 @@ export class HudOverlay {
   private lastResearchPanelOpen: boolean | null = null;
   /** M7 T7.3: mirror of the research drawer open state (toggle click source). */
   private researchPanelOpen = false;
+  /** M8 T8.3: mirror of the engine mute state (toggle click source). */
+  private audioMuted = false;
+  /** M8 T8.3: change caches for the audio controls. */
+  private lastAudioSupported: boolean | null = null;
+  private lastAudioMuted: boolean | null = null;
+  private lastAudioVolumePercent: number | null = null;
   /** M7 T7.3: cached rendered objective pill (change-cached DOM writes). */
   private lastScenarioKey: string | null = null;
   private lastTool: ExpansionBuildToolMode | null = null;
@@ -449,6 +485,10 @@ export class HudOverlay {
     this.staffToggleButton = top.staffToggleButton;
     this.researchToggleButton = top.researchToggleButton;
     this.speedButtons = top.speedButtons;
+    this.audioGroup = top.audioGroup;
+    this.audioMuteButton = top.audioMuteButton;
+    this.audioMuteLabel = top.audioMuteLabel;
+    this.audioVolumeInput = top.audioVolumeInput;
 
     const dock = this.buildToolDock(mount.bottom);
     this.toolButtons = dock.toolButtons;
@@ -480,6 +520,10 @@ export class HudOverlay {
     staffToggleButton: HTMLButtonElement;
     researchToggleButton: HTMLButtonElement;
     speedButtons: Map<SimSpeed, HTMLButtonElement>;
+    audioGroup: HTMLElement;
+    audioMuteButton: HTMLButtonElement;
+    audioMuteLabel: HTMLElement;
+    audioVolumeInput: HTMLInputElement;
   } {
     const bar = document.createElement('div');
     bar.className = 'hud-bar';
@@ -624,6 +668,61 @@ export class HudOverlay {
     bar.append(this.makeSeparator(), scenariosButton, saveButton, loadButton);
     bar.append(this.makeSeparator(), staffToggle);
 
+    // M8 T8.3: audio controls — a native mute toggle button plus a native
+    // labeled master-volume range (`<label for>` + accent-colored slider).
+    // The group starts hidden and is revealed by `setAudioControls()` once
+    // the SoundEngine reports Web Audio support. Nothing here touches an
+    // AudioContext: lazy gesture init lives in main.ts. The controls are
+    // appended LAST so existing toolbar button order (and its e2e selectors)
+    // is untouched.
+    const audioGroup = document.createElement('div');
+    audioGroup.className = 'hud-audio';
+    audioGroup.setAttribute('role', 'group');
+    audioGroup.setAttribute('aria-label', 'Audio');
+    audioGroup.hidden = true;
+
+    const audioMuteButton = document.createElement('button');
+    audioMuteButton.type = 'button';
+    audioMuteButton.id = 'audio-mute-toggle';
+    audioMuteButton.className = 'hud-audio-mute';
+    audioMuteButton.setAttribute('aria-pressed', 'false');
+    audioMuteButton.setAttribute('aria-label', 'Mute audio');
+    audioMuteButton.title = 'Mute or unmute all game audio';
+    audioMuteButton.innerHTML =
+      ICONS.audio + '<span class="btn-label">Sound on</span>';
+    audioMuteButton.addEventListener(
+      'click',
+      () => this.handlers.onAudioMuteToggled(!this.audioMuted),
+      listenerOptions,
+    );
+
+    const volumeLabel = document.createElement('label');
+    volumeLabel.className = 'hud-audio-volume-label';
+    volumeLabel.htmlFor = 'hud-audio-volume';
+    volumeLabel.textContent = 'Volume';
+
+    const volumeInput = document.createElement('input');
+    volumeInput.type = 'range';
+    volumeInput.id = 'hud-audio-volume';
+    volumeInput.className = 'hud-audio-volume';
+    volumeInput.min = '0';
+    volumeInput.max = '100';
+    volumeInput.step = '1';
+    volumeInput.value = '70';
+    volumeInput.addEventListener(
+      'input',
+      () => {
+        const value = Number(volumeInput.value);
+        this.handlers.onAudioVolumeChanged(
+          Number.isFinite(value) ? Math.min(1, Math.max(0, value / 100)) : 0,
+        );
+      },
+      listenerOptions,
+    );
+
+    audioGroup.append(audioMuteButton, volumeLabel, volumeInput);
+    bar.append(this.makeSeparator(), audioGroup);
+
     top.replaceChildren(bar);
     return {
       cashValue,
@@ -632,6 +731,10 @@ export class HudOverlay {
       staffToggleButton: staffToggle,
       researchToggleButton: researchToggle,
       speedButtons: buttons,
+      audioGroup,
+      audioMuteButton,
+      audioMuteLabel: audioMuteButton.querySelector<HTMLElement>('.btn-label')!,
+      audioVolumeInput: volumeInput,
     };
   }
 
@@ -979,6 +1082,40 @@ export class HudOverlay {
   }
 
   // --- Public API -----------------------------------------------------------
+
+  /**
+   * M8 T8.3: reflect the SoundEngine's state into the top-bar audio controls.
+   * Called by main.ts on every mute / volume / support change (and once at
+   * startup). The group stays hidden until the engine reports Web Audio
+   * support; every DOM write is change-cached, so the volume slider is never
+   * rewritten mid-drag and the mute label only flips on an actual state
+   * change.
+   */
+  setAudioControls(state: {
+    readonly supported: boolean;
+    readonly muted: boolean;
+    readonly volume: number;
+  }): void {
+    if (state.supported !== this.lastAudioSupported) {
+      this.lastAudioSupported = state.supported;
+      this.audioGroup.hidden = !state.supported;
+    }
+    if (state.muted !== this.lastAudioMuted) {
+      this.lastAudioMuted = state.muted;
+      this.audioMuted = state.muted;
+      this.audioMuteButton.setAttribute('aria-pressed', String(state.muted));
+      this.audioMuteButton.setAttribute(
+        'aria-label',
+        state.muted ? 'Unmute audio' : 'Mute audio',
+      );
+      this.audioMuteLabel.textContent = state.muted ? 'Sound off' : 'Sound on';
+    }
+    const percent = Math.round(Math.min(1, Math.max(0, state.volume)) * 100);
+    if (percent !== this.lastAudioVolumePercent) {
+      this.lastAudioVolumePercent = percent;
+      this.audioVolumeInput.value = String(percent);
+    }
+  }
 
   /**
    * Refresh the HUD from the latest park snapshot. Called once per animation

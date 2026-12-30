@@ -22,6 +22,12 @@
  *     T7.1); also the `ThemePaletteView` for Lane 2
  *   • `SaveLoadManager` (src/core/sim)        — M7 bounded JSON capture /
  *     validate / atomic hydration (Lane 1, T7.1)
+ *   • `SimulationEngine` (src/core/sim)       — M8 T8.1 deterministic
+ *     fixed-step orchestrator (sole dispatcher from T8.3 on) + bounded
+ *     committed-only audio-event queue (Lane 1)
+ *   • `SoundEngine` (src/audio)               — M8 T8.3 procedural Web Audio
+ *     synthesizer: oscillator + filtered-noise effects keyed off the drained
+ *     `AudioEvent` tags, speed-modulated wind, mute/master volume (Lane 3)
  *   • `SceneManager` (src/render)             — WebGL diorama + camera + coaster
  *     + flat-ride/scenery/staff views (Lane 2)
  *   • `HudOverlay` + `RideInspector` + `StaffPanel` + `ResearchPanel` +
@@ -33,10 +39,14 @@
  *
  * Responsibilities owned here:
  *   • fixed-step simulation clock (sim time advances in PHYSICS_DT = 0.016 s
- *     steps scaled by the selected speed; `GuestManager.tick`,
+ *     steps scaled by the selected speed through the M8 `SimulationEngine` —
+ *     the SOLE fixed-step dispatcher per the locked contract: one
+ *     `engine.tick(PHYSICS_DT)` replaces the direct M7 manager sequence and
+ *     the manual elapsed-seconds increment; the engine advances the bound
+ *     `parkClock` and runs `GuestManager.tick`,
  *     `FlatRideManager.tick`, `CoasterOperations.tick`, `StaffManager.tick`,
  *     `CoasterPhysics.tick`, `ResearchManager.tick` AND `ScenarioManager.tick`
- *     each run once per fixed step — guests → flatRides → operations → staff
+ *     each once per fixed step — guests → flatRides → operations → staff
  *     → physics → research → scenario (the locked M6/M7 order) — with that
  *     constant, paused while an M7 native dialog is open; rendering uses the
  *     real frame delta);
@@ -112,7 +122,9 @@ import { StaffManager } from './core/staff/StaffManager';
 import { ResearchManager } from './core/economy/ResearchManager';
 import { ScenarioManager } from './core/scenarios/ScenarioManager';
 import { SaveLoadManager } from './core/sim/SaveLoadManager';
+import { SimulationEngine } from './core/sim/SimulationEngine';
 import { SceneManager } from './render/SceneManager';
+import { SoundEngine, WIND_FULL_SPEED } from './audio/SoundEngine';
 import {
   BUILD_ROTATIONS,
   BUILD_TOOL_COSTS,
@@ -143,6 +155,7 @@ import type {
   ScenarioStatus,
   SceneryType,
   SimSpeed,
+  SimulationEngineContext,
   StallType,
   TrackNode,
   TrackPieceKind,
@@ -150,6 +163,7 @@ import type {
   TrackPreview,
   TrackSpecialType,
   TrainState,
+  WorldPoint,
 } from './core/types';
 import {
   HudOverlay,
@@ -187,6 +201,30 @@ const KEY_PAN_SPEED = 14;
 const DRAG_PAN_UNITS_PER_PIXEL = 1 / 40;
 /** Pointer movement (px) beyond which a press counts as a drag, not a tap. */
 const TAP_SLOP_PX = 6;
+
+/**
+ * M8 T8.3: structural shape of the renderer-local Ride POV camera API (T8.2).
+ * The locked contract keeps the POV camera renderer-local (Lane 2): the
+ * camera exposes `setRidePov(active)` (idempotent; false restores the
+ * diorama rig), `focusRide(target)` (smooth inspect focus transition) and a
+ * live `povActive` flag. Lane 3 detects the API structurally so the UI
+ * degrades gracefully until T8.2 lands — no contract type is widened here.
+ */
+interface RidePovCameraApi {
+  setRidePov(active: boolean): void;
+  focusRide(target: WorldPoint): void;
+  readonly povActive: boolean;
+}
+
+/** Structural probe: the POV camera API is present only when all three exist. */
+function detectRidePovCamera(candidate: unknown): RidePovCameraApi | null {
+  if (candidate === null || typeof candidate !== 'object') return null;
+  const probe = candidate as Partial<RidePovCameraApi>;
+  if (typeof probe.setRidePov !== 'function') return null;
+  if (typeof probe.focusRide !== 'function') return null;
+  if (!('povActive' in candidate)) return null;
+  return candidate as RidePovCameraApi;
+}
 
 /** Spoken names for stall announcements (matches HUD dock labels). */
 const STALL_LABELS: Record<StallType, string> = {
@@ -359,6 +397,40 @@ function bootstrap(): void {
     clock: parkClock,
   });
 
+  // --- M8 T8.1/T8.3: SimulationEngine — the sole fixed-step dispatcher and
+  // --- authoritative audio-event queue (locked contract) ----------------------
+  // Constructed AFTER scenario + saveLoad and BEFORE the first frame, exactly
+  // as the lock prescribes. The context is the locked ScenarioRuntime manager
+  // set plus the ScenarioManager itself (the lock's construction example
+  // passes `scenario`; the engine reads scenario.status / scenarioId for the
+  // win edge and reseed detection). The context is declared through a widened
+  // variable type so this call site compiles against either the narrow or the
+  // widened SimulationEngineContext shape. Construction seeds every detection
+  // baseline from the CURRENT live state and emits nothing — no replay.
+  const engineContext: SimulationEngineContext & {
+    readonly scenario: ScenarioManager;
+  } = {
+    map: world,
+    economy,
+    guests,
+    builder,
+    physics,
+    operations,
+    flatRides,
+    staff,
+    research,
+    scenario,
+    clock: parkClock,
+  };
+  const engine = new SimulationEngine(engineContext);
+
+  // --- M8 T8.3: procedural Web Audio synthesizer (Lane 3) ---------------------
+  // Lazy by contract: NO AudioContext / node / buffer exists until the first
+  // real user gesture calls sound.unlock() (the window pointerdown/keydown
+  // listeners registered below — nothing autoplays). Mute + master volume
+  // live here; the HUD only mirrors state through hud.setAudioControls().
+  const sound = new SoundEngine();
+
   /** Latest hover ghost preview (null when nothing is hovered / inactive). */
   let hoverPreview: TrackPreview | null = null;
 
@@ -391,6 +463,26 @@ function bootstrap(): void {
   );
   const camera = scene.camera;
   const canvas = scene.canvas;
+
+  // --- M8 T8.3: Ride POV camera (renderer-local, T8.2) ------------------------
+  // The locked contract keeps the POV camera renderer-local: Lane 2 adds
+  // `setRidePov(active)` / `focusRide(target)` / `povActive` to the camera.
+  // Detection is structural (detectRidePovCamera) so this build degrades
+  // gracefully — the inspector toggle stays hidden — until T8.2 lands; no
+  // contract type is widened here.
+  const ridePovCamera = detectRidePovCamera(camera);
+  /** One-shot notice flag: build clicks suppressed during a POV session. */
+  let povToolNoticeShown = false;
+  /** True while the POV camera is following the lead car (if available). */
+  function isRidePovActive(): boolean {
+    return ridePovCamera !== null && ridePovCamera.povActive;
+  }
+  /** Exit Ride POV (idempotent; no-op when unavailable or already off). */
+  function exitRidePov(): void {
+    if (ridePovCamera === null || !ridePovCamera.povActive) return;
+    ridePovCamera.setRidePov(false);
+    povToolNoticeShown = false;
+  }
 
   /**
    * Announcement deferred until after `hud.update()` has run.
@@ -671,6 +763,20 @@ function bootstrap(): void {
           hud.announce('Test train dispatched.');
         }
       },
+      // --- M8 T8.3: audio mute / master volume (native top-bar controls) -------
+      // The control interaction is itself a user gesture: unlock()/resume()
+      // runs first so the first audio interaction also initializes the lazy
+      // graph, then the engine state is mirrored back into the HUD controls.
+      onAudioMuteToggled: (muted) => {
+        sound.unlock();
+        sound.setMuted(muted);
+        syncAudioControls();
+      },
+      onAudioVolumeChanged: (volume) => {
+        sound.unlock();
+        sound.setVolume(volume);
+        syncAudioControls();
+      },
     },
   );
 
@@ -681,6 +787,9 @@ function bootstrap(): void {
   // The theme palette is repainted explicitly once (the scene also re-themes
   // itself from the scenario view every frame).
   scenario.startScenario(DEFAULT_SCENARIO_ID);
+  // M8 T8.1: the default preset rebuilt the park — re-seed the engine's
+  // detection baselines from the restored state so nothing replays.
+  engine.reset();
   scene.setThemePalette(scenario.themePalette);
   announceAfterHud(`Welcome to ${scenario.definition.name}.`);
 
@@ -751,6 +860,31 @@ function bootstrap(): void {
     onFlatRideClosed: () => {
       // 'Show coaster' — return the card to the coaster view.
       selection.selectedFlatRideId = null;
+      // M8 T8.3: returning to the coaster card focuses the camera on the
+      // ride (T8.2 smooth focus transition), when available.
+      focusRideOnCoaster();
+    },
+    // --- M8 T8.3: Ride POV camera toggle (T8.2 renderer-local API) -----------
+    onPovToggled: (active) => {
+      if (ridePovCamera === null) {
+        announceAfterHud('Ride POV is not available in this build.');
+        return;
+      }
+      if (active) {
+        // Entering POV: the follow camera owns the view — hand the map
+        // pointer back (booth staging is click-driven and must never run
+        // from the POV camera) and clear the flat-ride card so the toggle
+        // stays reachable for exiting.
+        if (booth.active) exitBoothMode();
+        selection.selectedFlatRideId = null;
+        hoverPreview = null;
+        ridePovCamera.setRidePov(true);
+        povToolNoticeShown = false;
+        announceAfterHud('Ride POV on — following the lead car. Esc exits.');
+      } else {
+        exitRidePov();
+        announceAfterHud('Ride POV off — back to the diorama view.');
+      }
     },
   });
 
@@ -1078,6 +1212,10 @@ function bootstrap(): void {
    * (only on success), announcement-tracker resync (no phantom transitions
    * or test trains) and outcome-overlay suppression for restored terminals. */
   function afterParkLoaded(): void {
+    // M8 T8.1: the save was hydrated into the live managers — re-seed the
+    // engine's detection baselines BEFORE the next frame so no historical
+    // placement/sale/open/breakdown/win events replay.
+    engine.reset();
     scene.setThemePalette(scenario.themePalette);
     selection.selectedFlatRideId = null;
     if (booth.active) exitBoothMode();
@@ -1116,6 +1254,10 @@ function bootstrap(): void {
 
   /** Shared post-reset UI sync (scenario start / retry). */
   function afterScenarioReset(): void {
+    // M8 T8.1: the scenario rebuilt the park — re-seed the engine's
+    // detection baselines BEFORE the next frame/tick (clears any stale
+    // queued events; nothing historical replays).
+    engine.reset();
     scene.setThemePalette(scenario.themePalette);
     // The park was rebuilt: clear stale transient selections (only here, on
     // success — a failed start mutates nothing and keeps the player's state).
@@ -1304,10 +1446,51 @@ function bootstrap(): void {
   // success. FlatRideManager places the 2×2 footprint + booths atomically;
   // WorldMap.placeScenery places one decorative tile.
 
+  /**
+   * M8 T8.3: focus the camera on the coaster ride via the T8.2 focusRide
+   * transition. With tile arguments (Inspect clicks) the focus only fires
+   * when the clicked tile is part of the coaster (track / booth occupancy);
+   * without arguments (e.g. returning from the flat-ride card) it focuses
+   * whatever ride is loaded. Pure camera transition — never mutates the park.
+   */
+  function focusRideOnCoaster(tileX?: number, tileZ?: number): void {
+    if (ridePovCamera === null) return;
+    if (tileX !== undefined && tileZ !== undefined) {
+      const occupancy = world.getTile(tileX, tileZ)?.occupancy;
+      if (
+        occupancy !== 'track' &&
+        occupancy !== 'ride-entrance' &&
+        occupancy !== 'ride-exit'
+      ) {
+        return;
+      }
+    }
+    const target = coasterFocusTarget();
+    if (target === null) return;
+    ridePovCamera.focusRide(target);
+  }
+
+  /** World-space focus target for the loaded coaster (booth, else first node). */
+  function coasterFocusTarget(): WorldPoint | null {
+    const pair = operations.entranceExit;
+    if (pair !== null) {
+      return world.tileToWorld(pair.entrance.pos.x, pair.entrance.pos.z);
+    }
+    const nodes = builder.getNodes();
+    if (nodes.length > 0) {
+      return world.tileToWorld(nodes[0].x, nodes[0].z);
+    }
+    return null;
+  }
+
   /** Inspect tool: pick a flat ride by tile and open its inspector card. */
   function dispatchInspectAt(x: number, z: number): void {
     const ride = flatRides.getFlatRideAt(x, z);
     if (ride === null) {
+      // M8 T8.3: with no flat ride there, an Inspect click on the coaster
+      // (track or booth tile) focuses the camera on the ride instead —
+      // focusRide is a pure camera transition, the park is never mutated.
+      focusRideOnCoaster(x, z);
       // Nothing selected there — clear any stale selection so the card
       // returns to the coaster view. Inspect never mutates the park.
       selection.selectedFlatRideId = null;
@@ -1315,6 +1498,12 @@ function bootstrap(): void {
     }
     if (selection.selectedFlatRideId === ride.id) return;
     selection.selectedFlatRideId = ride.id;
+    // M8 T8.3: smooth camera focus on the selected flat ride (2×2 centre).
+    if (ridePovCamera !== null) {
+      ridePovCamera.focusRide(
+        world.cornerToWorld(ride.pos.x + 1, ride.pos.z + 1),
+      );
+    }
     hud.announce(
       `${FLAT_RIDE_LABELS[ride.type]} #${ride.id} selected — set its ticket price in the inspector.`,
     );
@@ -1449,6 +1638,18 @@ function bootstrap(): void {
   }
 
   function dispatchToolAt(x: number, z: number): void {
+    // M8 T8.3: while Ride POV is active the follow camera owns the view —
+    // map clicks must NEVER edit the world (no booth staging, track, terrain,
+    // stalls, scenery or inspect picks). One polite notice per POV session.
+    if (ridePovCamera !== null && ridePovCamera.povActive) {
+      if (!povToolNoticeShown) {
+        povToolNoticeShown = true;
+        announceAfterHud(
+          'Ride POV is active — press Esc or the inspector toggle to exit before building.',
+        );
+      }
+      return;
+    }
     if (booth.active) {
       dispatchBoothAt(x, z);
       return;
@@ -1530,6 +1731,13 @@ function bootstrap(): void {
       return;
     }
     if (event.code === 'Escape') {
+      // M8 T8.3: Esc exits Ride POV before anything else — the follow camera
+      // owns the view and map editing is suppressed while it is active.
+      if (ridePovCamera !== null && ridePovCamera.povActive) {
+        exitRidePov();
+        announceAfterHud('Ride POV off — back to the diorama view.');
+        return;
+      }
       if (booth.active) {
         exitBoothMode();
         announceAfterHud('Booth placement cancelled.');
@@ -1563,6 +1771,28 @@ function bootstrap(): void {
     heldPanKeys.delete(event.code);
   });
   window.addEventListener('blur', () => heldPanKeys.clear());
+
+  // --- M8 T8.3: lazy audio unlock + HUD audio control sync ---------------------
+  // The AudioContext is created/resumed ONLY inside real user gestures
+  // (autoplay policy — nothing is constructed at startup). Every gesture
+  // retries, so a browser-suspended context resumes on the next interaction.
+  const unlockAudioOnGesture = (): void => sound.unlock();
+  window.addEventListener(
+    'pointerdown',
+    unlockAudioOnGesture,
+    { capture: true, passive: true },
+  );
+  window.addEventListener('keydown', unlockAudioOnGesture, { capture: true });
+
+  /** Mirror the SoundEngine state into the HUD mute/volume controls. */
+  function syncAudioControls(): void {
+    hud.setAudioControls({
+      supported: sound.isSupported,
+      muted: sound.isMuted,
+      volume: sound.masterVolume,
+    });
+  }
+  syncAudioControls();
 
   // --- Pointer: right-drag pan, left-tap tile picking, hover previews ---------
   let panning = false;
@@ -1603,6 +1833,12 @@ function bootstrap(): void {
     // Booth placement hover: guidance-row validity for the staged tile pair;
     // otherwise the coaster hover ghost (no-ops when the builder is inactive
     // or the circuit is already closed).
+    // M8 T8.3: while Ride POV is active the follow camera owns the view —
+    // no build hover guidance (map clicks are suppressed in dispatchToolAt).
+    if (isRidePovActive()) {
+      hoverPreview = null;
+      return;
+    }
     if (booth.active) {
       updateBoothHover(event.clientX, event.clientY);
       return;
@@ -1797,29 +2033,42 @@ function bootstrap(): void {
       simAccumulator += frameDt * selection.simSpeed;
       while (simAccumulator >= FIXED_STEP) {
         simAccumulator -= FIXED_STEP;
-        selection.elapsedSeconds += FIXED_STEP;
-        // Locked M5/M6/M7 step order: guests → flatRides → operations →
-        // staff → physics → research → scenario, so flat-ride
-        // cycles/invites claim affinity guests before the coaster tick, staff
-        // step 4 rolls breakdowns/dispatches/repairs, runs the handyman
-        // patrol and refreshes the park rating, physics step 5 advances the
-        // 1D coaster train, research step 6 spends the monthly R&D budget
-        // (after wages) and banks/unlocks points, a batch dispatched in any
-        // manager advances on the same fixed step, and the scenario evaluator
-        // runs last (step 7) so its objectives see every manager's state for
-        // this step.
-        guests.tick(PHYSICS_DT);
-        flatRides.tick(PHYSICS_DT);
-        operations.tick(PHYSICS_DT);
-        staff.tick(PHYSICS_DT);
-        physics.tick(PHYSICS_DT);
-        research.tick(PHYSICS_DT);
-        scenario.tick(PHYSICS_DT);
+        // M8 T8.1/T8.3 (locked contract): the SimulationEngine is the SOLE
+        // fixed-step dispatcher — ONE engine.tick() replaces the seven direct
+        // manager tick calls AND the manual `selection.elapsedSeconds +=
+        // FIXED_STEP` (the bound parkClock is advanced inside engine step 1).
+        // The engine runs the exact locked M5/M6/M7 order (guests →
+        // flatRides → operations → staff → physics → research → scenario) and
+        // collects committed-change audio events after the clock update and
+        // after the manager chain. The accumulator / pause / dialog guard
+        // around this block is unchanged.
+        engine.tick(PHYSICS_DT);
       }
     }
+    // M8 T8.3: consume the engine's audio queue EXACTLY ONCE per rendered
+    // frame — even while paused or with a dialog open (drainAudioEvents()
+    // runs collect() first, so placements/opens/breakdowns made while paused
+    // are still captured). Muted audio still drains (events are consumed and
+    // discarded), so unmuting never replays stale sounds. The same array is
+    // published as this frame's diagnostic ParkState.audioEvents snapshot.
+    const frameAudioEvents = engine.drainAudioEvents();
+    sound.handleEvents(frameAudioEvents);
     const coaster = builder.getCoaster();
     const train = physics.train;
     const coasterNodeCount = builder.getNodes().length;
+    // M8 T8.3: speed-modulated wind rush — the lead car's live speed drives
+    // the procedural wind voice; silent whenever the simulation is not
+    // actually running (paused, dialog open, no train, or not moving).
+    let windIntensity = 0;
+    if (
+      selection.simSpeed > 0 &&
+      !anyModalOpen() &&
+      train !== null &&
+      train.state === 'running'
+    ) {
+      windIntensity = Math.min(1, train.speed / WIND_FULL_SPEED);
+    }
+    sound.setWindIntensity(windIntensity);
     const hudState: HudCoasterState = {
       cash: economy.cash,
       guests: guests.guestCount,
@@ -1849,6 +2098,9 @@ function bootstrap(): void {
       // M7 T7.3: research drawer disclosure state (toggle aria-expanded +
       // one discrete announcement per transition).
       researchPanelOpen: selection.researchPanelOpen,
+      // M8 T8.3: this frame's drained audio events (diagnostic snapshot of
+      // the engine's authoritative queue; the HUD renders nothing from it).
+      audioEvents: frameAudioEvents,
     };
     hud.update(hudState);
     // M7 T7.3: scenario objective pill (change-cached; hidden for
@@ -1903,6 +2155,10 @@ function bootstrap(): void {
       mechanicsEmployed: staff
         .getStaff()
         .filter((member) => member.type === 'mechanic').length,
+      // M8 T8.3: POV camera state — the toggle mirrors the camera's live
+      // povActive and stays hidden while the camera lacks the T8.2 API.
+      povActive: isRidePovActive(),
+      povSupported: ridePovCamera !== null,
     });
     // M6 T6.3: staff drawer reads the live ParkManagementView (no-op while
     // hidden; change-cached DOM writes while open).

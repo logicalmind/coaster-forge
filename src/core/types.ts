@@ -19,6 +19,15 @@
  * closing and stalled-train recovery, and the read-only view consumed by the
  * Ride Inspector (Lane 3) and the particle renderer (Lane 2).
  *
+ * Milestone 8 additions (the final section, T8.0) are strictly additive and
+ * backward-compatible with M1–M7: the six-value `AudioEvent` union, the bounded
+ * FIFO `audioEvents` frame queue (OPTIONAL on `ParkState` during the T8.0 lock
+ * so existing M1–M7 aggregates keep compiling), the deterministic
+ * `SimulationEngine` contract (sole fixed-step orchestration + committed-only
+ * event collection + explicit `reset()`/`reseed()` after scenario switch/load),
+ * and the Three-free read-only `RidePovPose`/`RidePovView` shapes for the
+ * renderer-local Ride POV camera. No M1–M7 union is widened.
+ *
  * Milestone 6 additions (the final section, T6.0) are strictly additive and
  * backward-compatible with M1–M5: staff (handymen/mechanics) with deterministic
  * fixed-step monthly wages, litter + guest-thought logs (both bounded), seeded
@@ -360,6 +369,20 @@ export interface ParkState {
    * T6.3 onward the app loop always populates it.
    */
   parkRating?: number;
+  /**
+   * Milestone 8: bounded FIFO frame queue of deterministic `AudioEvent`
+   * values emitted since the last drain (oldest first, max
+   * `AUDIO_EVENT_QUEUE_MAX`). OPTIONAL during the T8.0 lock so existing
+   * M1–M7 aggregates (`main.ts` / `HudCoasterState`) keep compiling; from
+   * T8.3 onward the app loop always populates it with the frame's drained
+   * events (or an equivalent `peekAudioEvents()` snapshot).
+   *
+   * This field is a diagnostics/HUD snapshot only: the authoritative queue is
+   * owned by `SimulationEngine` and consumed exactly once per rendered frame
+   * through `SimulationEngine.drainAudioEvents()` (see the M8 app audio
+   * consume contract at the end of this file).
+   */
+  audioEvents?: AudioEvent[];
 }
 
 /**
@@ -6105,5 +6128,380 @@ export interface SaveLoadManager {
   parseJson(json: string): SaveParseResult;
   applySave(save: SerializedSaveGame): SaveLoadResult;
   loadJson(json: string): SaveLoadResult;
+}
+
+// =============================================================================
+// Milestone 8 — Procedural audio events, sole fixed-step orchestration & POV
+// (T8.0 contract)
+// =============================================================================
+//
+// This section is strictly additive and backward-compatible with M1–M7. It
+// locks ONLY the shared contract: concrete behaviour lands in T8.1
+// (`src/core/sim/SimulationEngine.ts`, `tests/audioEvents.test.ts`), T8.2
+// (renderer-local POV camera + inspect focus/shake in `DioramaCamera.ts` /
+// `CoasterRenderer.ts`) and T8.3 (`src/audio/SoundEngine.ts`, HUD mute/volume,
+// RideInspector POV button and `src/main.ts` wiring). No M1–M7 union is widened
+// (`ParkState` only gains an OPTIONAL `audioEvents` field during the lock so
+// the existing app keeps compiling unchanged, exactly like M6's `parkRating`).
+//
+// -----------------------------------------------------------------------------
+// AUDIO EVENT UNION & BOUNDED FRAME QUEUE (locked)
+// -----------------------------------------------------------------------------
+//
+// The six event discriminants are the complete, closed M8 audio vocabulary.
+// Events are lightweight string tags (no payload objects, no positions, no
+// timestamps): the procedural Web Audio synthesizer keys its oscillator/noise
+// recipes off the tag alone, and the bounded frame queue carries only the
+// ordered tags emitted since the last drain.
+
+/** Closed M8 audio event vocabulary (six discriminants, docs/TASKS_EXPANSION T8). */
+export type AudioEvent =
+  | 'build_place'
+  | 'cash_earn'
+  | 'coaster_click'
+  | 'ride_open'
+  | 'breakdown'
+  | 'scenario_win';
+
+/** Canonical test/HUD order of all six `AudioEvent` discriminants. */
+export const AUDIO_EVENT_TYPES: readonly AudioEvent[] = [
+  'build_place',
+  'cash_earn',
+  'coaster_click',
+  'ride_open',
+  'breakdown',
+  'scenario_win',
+];
+
+/**
+ * Hard cap on the lightweight per-frame audio event queue (64). Appending an
+ * event when the queue is already full evicts the OLDEST event first (FIFO
+ * shift), so the most recent events always survive; order is preserved.
+ */
+export const AUDIO_EVENT_QUEUE_MAX = 64;
+
+/**
+ * Distance interval in world units between `'coaster_click'` events while the
+ * lead car is on a `chain_lift` piece and the train is `'running'` (0.5 =
+ * `TRAIN_CAR_SPACING`). Clicks are distance-driven, never wall-clock-driven.
+ */
+export const COASTER_CLICK_DISTANCE_INTERVAL = 0.5;
+
+/**
+ * Deterministic fixed-step simulation orchestrator + audio-event collector.
+ * Concrete class `SimulationEngine` in `src/core/sim/SimulationEngine.ts`
+ * (T8.1):
+ *
+ *   // src/core/sim/SimulationEngine.ts
+ *   import type { SimulationEngine as SimulationEngineContract } from '../types.ts';
+ *   export class SimulationEngine implements SimulationEngineContract {
+ *     constructor(context: SimulationEngineContext) { ... }
+ *   }
+ *
+ * `SimulationEngineContext` is structurally the locked M7 `ScenarioRuntime`
+ * (`map`, `economy`, `guests`, `builder`, `physics`, `operations`, `flatRides`,
+ * `staff`, `research`, `scenario`, optional `clock`). Construction order in
+ * `src/main.ts` is unchanged from M7: construct the engine AFTER `scenario`
+ * (and `saveLoad`) exists, before the first frame:
+ *
+ *   const engine = new SimulationEngine({
+ *     map: world, economy, guests, builder, physics, operations,
+ *     flatRides, staff, research, scenario, clock: parkClock,
+ *   });
+ *
+ * Construction seeds every detection baseline from the CURRENT live manager
+ * state and emits nothing, so an engine created mid-session (or after a loaded
+ * save) never replays historical state.
+ *
+ * -----------------------------------------------------------------------------
+ * SOLE FIXED-STEP TICK ORDER (replaces the direct M7 app loop sequence)
+ * -----------------------------------------------------------------------------
+ * From T8.3 onward `main.ts` advances the simulation ONLY through
+ * `engine.tick(PHYSICS_DT)` — it must not also call the managers or increment
+ * `selection.elapsedSeconds` in the fixed loop. For finite `dt > 0`:
+ *
+ *   0. `collect()` — capture committed external changes (user placements,
+ *      economy credits, `operations.open()`, `forceBreakdown()`, etc.) that
+ *      happened since the last observation, in the canonical event order below;
+ *   1. if `context.clock` is bound: `clock.setElapsedSeconds(clock.getElapsedSeconds() + dt)`
+ *      (equivalent to the M7 app loop incrementing `elapsedSeconds` BEFORE the
+ *      manager ticks; when no clock is bound the external clock is untouched);
+ *   2. `guests.tick(dt)`;        // M7 step 1
+ *   3. `flatRides.tick(dt)`;     // M7 step 2
+ *   4. `operations.tick(dt)`;    // M7 step 3
+ *   5. `staff.tick(dt)`;         // M7 step 4
+ *   6. `physics.tick(dt)`;       // M7 step 5
+ *   7. `research.tick(dt)`;      // M7 step 6
+ *   8. `scenario.tick(dt)`;      // M7 step 7
+ *   9. `collect()` — capture every event produced by this fixed step in the
+ *      canonical event order below.
+ *
+ * The manager order and exact per-manager semantics are bit-for-bit the locked
+ * M5/M6/M7 order, so simulation outcomes are unchanged. Only `tick` advances
+ * manager state/clock; `collect()`/`drainAudioEvents()`/`peekAudioEvents()` are
+ * pure observers of live state. For non-finite or non-positive `dt`,
+ * `tick(dt)` returns immediately with NO manager mutation, NO clock update,
+ * NO baseline change and NO enqueued event (the app loop's fixed-step guard
+ * still ignores invalid frame dt / paused frames / open modals).
+ *
+ * -----------------------------------------------------------------------------
+ * DETERMINISTIC EVENT COLLECTION RULES (committed state only)
+ * -----------------------------------------------------------------------------
+ * `collect()` reconciles baselines against current live manager state and
+ * appends events to the FIFO queue in this canonical deterministic order:
+ *
+ *   1. `build_place`
+ *   2. `cash_earn`
+ *   3. `ride_open`
+ *   4. `breakdown`
+ *   5. `coaster_click`
+ *   6. `scenario_win`
+ *
+ * `collect()` is idempotent: a second call with no intervening state change
+ * emits nothing. Events are appended to the bounded queue owned by the engine
+ * (max `AUDIO_EVENT_QUEUE_MAX`; overflow drops oldest).
+ *
+ * 1. `build_place` — ONE event per ACTUAL COMMITTED build placement/terrain
+ *    edit, never on a failed/no-op click, undo, clear, removal/refund, or
+ *    save/scenario restore (the latter two are re-baselined by `reset()`).
+ *    Counted from committed map/builder state deltas:
+ *      • tracked object categories: path tiles (`occupancy === 'path'`),
+ *        track tiles (`occupancy === 'track'`), stalls (`map.getStalls()`),
+ *        scenery (`map.getScenery()`), ride booth pairs
+ *        (`map.getRideEntranceExits()`), flat rides (`flatRides.getFlatRides()`);
+ *      • `newObjects = Σ max(0, currentCount − baselineCount)` over those six
+ *        categories (booth pair = one, flat ride = one, each path/stall/scenery
+ *        item = one, each track piece/tile = one);
+ *      • terrain edits = committed raises/lowers/terrain-applies detected from
+ *        the corner-height lattice changing together with `map.revision`
+ *        growth not accounted for by object additions/removals; each committed
+ *        terrain edit counts once;
+ *      • emit `newObjects + terrainEdits` `'build_place'` events, then store
+ *        the current counts/revision/corner-height baseline. Add+remove of the
+ *        same object between two observations that leaves counts and terrain
+ *        unchanged emits nothing (indistinguishable from a no-op).
+ *    Coaster track placement uses `builder.placePiece` (map revision + track
+ *    tile); closure/undo/clear emit `build_place` only for actual committed
+ *    piece additions, never for undo/clear. Terrain edits count even when the
+ *    app charges `TERRAIN_EDIT_COST` separately (placement commit is the
+ *    authority, not the ledger label).
+ *
+ * 2. `cash_earn` — ONE event per ACTUAL POSITIVE sale/ticket ledger entry since
+ *    the last observation, in ascending transaction id order: scan
+ *    `economy.transactions` for entries with `id > lastLedgerId`, and emit for
+ *    `kind === 'stall-sale' || kind === 'ride-ticket'` ONLY when `amount > 0`.
+ *    Zero/negative amounts never emit; `build`, `terrain-edit`, `refund`,
+ *    `grant` and wage/R&D spends never emit. Failed/affordability-refused
+ *    purchases append no transaction so emit nothing; one boarding batch with
+ *    N successful boarders credits N fare transactions → N `'cash_earn'`
+ *    events; one completed stall sale → one event. If the ledger shows a
+ *    discontinuity (latest id below baseline, `totalEarned`/`totalSpent`
+ *    decreasing, or `startingCash` changed: reset/import), re-seed to the
+ *    current ledger end WITHOUT emitting historical entries.
+ *
+ * 3. `ride_open` — edge-triggered from `operations.openEventId` (the M4
+ *    monotonic counter that increments by exactly 1 on each successful
+ *    `CoasterOperations.open()`, and never on `close()` or stalled
+ *    auto-recovery). If `openEventId < baseline` (reset/import), re-seed with
+ *    no events; otherwise emit `openEventId − baseline` `'ride_open'` events
+ *    (one per committed open edge) and store the new baseline. Opening is the
+ *    only source; flat rides have no open/close gate and emit nothing here.
+ *
+ * 4. `breakdown` — edge-triggered from StaffManager's breakdown event log. Scan
+ *    `staff.getBreakdownEvents()` for retained entries with `type ===
+ *    'breakdown'` and `id > lastBreakdownId`, ascending id, and emit ONE
+ *    `'breakdown'` event per trigger (random roll, forced option, or
+ *    `forceBreakdown()`). `mechanic_dispatched`, `repair_started`,
+ *    `repair_completed` and `auto_recovered` events never emit. If
+ *    `staff.lastBreakdownEventId` decreases (staff reset/import) or the log
+ *    discontinuity indicates a fresh id space, re-seed to current with no
+ *    historical replay (the bounded 64-entry log means at most the retained
+ *    breakdown events can be observed between collections).
+ *
+ * 5. `coaster_click` — distance-driven chain-lift ratchet ticks. Sample the
+ *    live `physics.train` / `physics.coaster` in `collect()` (in `tick` this
+ *    is after `physics.tick`). Emit nothing unless `coaster !== null`,
+ *    `train !== null`, `train.state === 'running'` and `train.onChainLift`.
+ *    For a continuous run on the same coaster (same `coaster.id` and strictly
+ *    increasing `train.elapsedSeconds`), accumulate forward lead-car travel
+ *    `wrap(train.distance − prevDistance, coaster.length)` into an internal
+ *    accumulator and emit `floor(accumulator / COASTER_CLICK_DISTANCE_INTERVAL)`
+ *    `'coaster_click'` events, subtracting the emitted intervals (remainder
+ *    carried). Entering `chain_lift` from an off-chain sample starts the
+ *    accumulator at 0 and emits no click on the entry sample; leaving the
+ *    chain, becoming non-running, train/coaster absence, a new coaster id, or
+ *    a non-increasing `elapsedSeconds` (dispatch/reset/setCoaster/load) resets
+ *    the accumulator to 0 without emitting. This baseline reset prevents
+ *    stuck/false click trains after scenario switches, save loads or dispatch
+ *    resets.
+ *
+ * 6. `scenario_win` — win EDGE only: emit exactly one `'scenario_win'` when
+ *    `scenario.status` transitions from non-`'won'` to `'won'` since the last
+ *    observation (including a win produced by `scenario.tick` in this step).
+ *    A terminal `'won'` state produces no repeats; `'lost'`, `'in_progress'`
+ *    and `in_progress → lost` emit nothing. If `scenario.scenarioId` differs
+ *    from the baseline id (scenario switch/hydration seen without `reset()`),
+ *    re-seed id+status without emitting; `reset()`/`reseed()` always seed the
+ *    current status so a loaded already-won save never replays a fanfare.
+ *
+ * Baselines are seeded from CURRENT live state by the constructor and by
+ * `reset()`/`reseed()`; they are never seeded from zero, so pre-existing parks,
+ * restored ledger history, restored `openEventId`/breakdown logs and terminal
+ * scenario wins cannot replay.
+ *
+ * -----------------------------------------------------------------------------
+ * ORCHESTRATOR INTEGRATION & APP AUDIO CONSUME CONTRACT (T8.3)
+ * -----------------------------------------------------------------------------
+ *  • Sole tick: in the fixed-step loop (`while (simAccumulator >= FIXED_STEP)`) replace
+ *    the seven direct manager `tick` calls AND the separate
+ *    `selection.elapsedSeconds += FIXED_STEP` with ONE `engine.tick(PHYSICS_DT)`
+ *    (the bound `parkClock` is advanced inside step 1). Keep the existing
+ *    `simSpeed > 0 && !anyModalOpen()` guard and fixed accumulator unchanged.
+ *  • Explicit reset/reseed after scenario switch or save load: after a
+ *    successful `scenario.startScenario(...)` / `scenario.restartScenario()`
+ *    (in `afterScenarioReset()`) and after a successful
+ *    `saveLoad.applySave(...)` / `saveLoad.loadJson(...)` (in
+ *    `afterParkLoaded()`), call `engine.reset()` (or `engine.reseed()` — same
+ *    effect) BEFORE the next frame/tick. This clears any stale queued events
+ *    and re-seeds every baseline from the newly restored live state, so no
+ *    historical placement/sale/open/breakdown/win events replay and no high
+ *    watermark stays stuck above the restored id space. Call it too after any
+ *    direct wholesale reset/hydration (`economy.reset`, `operations.reset`,
+ *    `staff.reset`, `guests.reset`, `world.applyScenarioTerrain`,
+ *    `world.importWorldSnapshot`, `*Snapshot` imports) that does not go
+ *    through scenario/save-load.
+ *  • Per-frame audio consume (exactly once): after all fixed steps for an
+ *    animation frame (and even when paused — `drainAudioEvents()` calls
+ *    `collect()` first so user placements/open/breakdown made while paused are
+ *    still captured), call `const frameEvents = engine.drainAudioEvents();`.
+ *    `frameEvents` is a fresh bounded array in FIFO emission order. Pass it
+ *    once to `SoundEngine` (which owns mute/volume and ignores empty arrays),
+ *    and populate `ParkState.audioEvents = frameEvents` for that frame (or set
+ *    `ParkState.audioEvents = engine.peekAudioEvents().slice()` before
+ *    draining). Never synthesize from both paths; drained events are gone and
+ *    never re-emitted on later frames. If a frame runs several fixed steps,
+ *    their events accumulate in order in the single queue and are consumed
+ *    once by that frame's drain (oldest-first, capped at
+ *    `AUDIO_EVENT_QUEUE_MAX`). Muted audio still drains (events are consumed
+ *    and discarded), so unmuting never replays stale sounds.
+ *  • Renderer/UI division: `SimulationEngine` never imports `three`, DOM or
+ *    audio APIs; `SoundEngine` lives in `src/audio/**` (Lane 3) and reads only
+ *    the drained `AudioEvent[]`. The Ride POV camera stays renderer-local
+ *    (Lane 2) and exchanges only the Three-free read-only `RidePovPose` shape
+ *    below.
+ */
+export interface SimulationEngine {
+  /**
+   * Advance the simulation by one deterministic fixed step (`dt` seconds) in
+   * the exact sole tick order documented above and collect events. Non-finite
+   * or non-positive `dt` is ignored completely (no mutation, no clock update,
+   * no events).
+   */
+  tick(dt: number): void;
+
+  /**
+   * Observe current live manager state and enqueue all events for committed
+   * changes since the last observation, without advancing simulation or the
+   * clock. Idempotent; safe to call after any user action and from drain.
+   */
+  collect(): void;
+
+  /**
+   * Run `collect()` first, then return all queued events oldest-first as a
+   * fresh array and clear the queue. An empty queue returns `[]`. This is the
+   * app's single authoritative audio consume call (once per rendered frame).
+   */
+  drainAudioEvents(): AudioEvent[];
+
+  /**
+   * Non-destructive read-only snapshot of the pending queue (oldest-first; does
+   * NOT call `collect()`, does NOT clear). Consumers must not mutate it.
+   */
+  peekAudioEvents(): readonly AudioEvent[];
+
+  /**
+   * Cold-reset engine-only state: clear the pending event queue and re-seed
+   * every detection baseline from the CURRENT live manager state. Emits
+   * nothing and never mutates simulation managers/clock. REQUIRED after a
+   * successful scenario start/restart and after a successful save load (and
+   * after any equivalent wholesale state replacement) so no historical events
+   * replay and no id/distance baseline stays stuck.
+   */
+  reset(): void;
+
+  /**
+   * Alias of `reset()` with identical effect (clear pending queue + re-seed
+   * all baselines from current live state, emitting nothing). Provided for
+   * orchestrator call sites that phrase the operation as baseline repair.
+   */
+  reseed(): void;
+}
+
+/**
+ * Locked context passed to `new SimulationEngine(context)` (T8.1). Identical to
+ * the M7 `ScenarioRuntime` manager set; `clock` is optional (when bound, engine
+ * step 1 advances it by `dt`).
+ */
+export type SimulationEngineContext = ScenarioRuntime;
+
+// -----------------------------------------------------------------------------
+// M8 RIDE POV CAMERA — shared Three-free read-only pose shape (T8.0)
+// -----------------------------------------------------------------------------
+//
+// The optional Ride POV camera is RENDERER-LOCAL (Lane 2: `DioramaCamera.ts` /
+// `CoasterRenderer.ts`). Core simulation owns no camera/POV state and mutates
+// nothing for it: the pose is derived on demand from the live read-only
+// `physics.train` + `builder.getCoaster()` and the locked `CoasterPath` frame
+// (`sampleAtDistance(train.distance)` → position/tangent/right/up). This shape
+// is the only cross-lane agreement (no `three` / DOM types):
+//   • Lane 2 (T8.2) implements `RidePovView` on the camera (or exposes an
+//     adapter) and adds renderer-local `setRidePov(active: boolean): void`
+//     (idempotent; false restores the diorama rig) plus smooth inspect
+//     focus/shake transitions;
+//   • Lane 3 (T8.3) adds the RideInspector **Ride POV** toggle that calls the
+//     renderer-local setter and reflects `povActive` (getPovPose() is only a
+//     read-only diagnostic/UI shape).
+//
+// Pose recomputation is renderer-local and per frame; it must never mutate
+// `physics`, `builder` or any core state.
+
+/** Read-only world-space Ride POV camera pose (diorama world units, no Three types). */
+export interface RidePovPose {
+  /** Closed coaster id currently followed. */
+  readonly coasterId: number;
+  /** Lead-car arc-length distance on the closed path in [0, length). */
+  readonly distance: number;
+  /**
+   * World-space POV eye position for this frame. Derived from the lead-car
+   * centreline sample position at `train.distance` plus any renderer-local
+   * forward/up eye offset (offset is renderer-local, applied without mutating
+   * core state).
+   */
+  readonly position: WorldPoint;
+  /** Unit forward/look direction (direction of travel = path tangent). */
+  readonly forward: WorldPoint;
+  /** Unit camera up vector (locked sample frame `up`, bank/loop aware). */
+  readonly up: WorldPoint;
+  /** Unit camera right vector (`right` from the locked sample frame). */
+  readonly right: WorldPoint;
+  /** Lead-car speed in m/s (0 when the train is idle/completed/stalled). */
+  readonly speed: number;
+  /** True while the lead car is over a `chain_lift` piece. */
+  readonly onChainLift: boolean;
+  /** Live `CoasterTrain.state` for HUD/verbosity (renderer may freeze pose when idle). */
+  readonly trainState: TrainState;
+}
+
+/**
+ * Minimal read-only Ride POV view a renderer camera may expose to the app/UI
+ * (Lane 2 implements; Lane 3 reads). No Three.js types cross this boundary.
+ * `getRidePovPose()` returns `null` when POV is inactive or no closed coaster /
+ * train exists; it never mutates simulation state.
+ */
+export interface RidePovView {
+  /** True while the optional Ride POV camera mode is enabled and following a train. */
+  readonly povActive: boolean;
+  /** Current read-only POV pose, or `null` when inactive/unavailable. */
+  getRidePovPose(): RidePovPose | null;
 }
 
