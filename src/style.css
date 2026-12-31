@@ -548,6 +548,20 @@ body {
   .hud-coaster-fleet .hud-coaster-select {
     max-width: none;
   }
+  /* Desktop side card: compact 38px controls and tighter row rhythm keep the
+     whole builder (tabs, fleet, blueprints, guide, actions) above the dock
+     even when system fonts render wider (e.g. Linux CI). Touch layouts keep
+     the 44px targets from the base rules. */
+  .hud .hud-coaster button,
+  .hud .hud-coaster .hud-coaster-select {
+    min-height: 38px;
+  }
+  .hud-coaster-info {
+    gap: 4px;
+  }
+  .hud-blueprint-row > button {
+    padding-block: 2px;
+  }
   /* The builder occupies the inspector's slot while open; keep the hidden
      pill out of keyboard focus and out from under the glass card. */
   #app:has(#hud-coaster-panel:not([hidden])) .ride-pill {

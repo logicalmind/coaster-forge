@@ -2,7 +2,9 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './e2e',
-  timeout: 30_000,
+  // CI software-WebGL runners render slower than local machines; keep a
+  // generous per-test budget so long guided-playthrough specs do not flake.
+  timeout: 60_000,
   retries: 0,
   use: {
     baseURL: 'http://127.0.0.1:4173',

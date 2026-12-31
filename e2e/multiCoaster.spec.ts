@@ -146,7 +146,7 @@ test('places a second coaster beside the first, switches between them, and Inspe
   await expect(page.locator('#hud-status')).toHaveText('Switched to Coaster 1.');
   await expect(switcher).toHaveValue('1');
   await expect(page.locator('[data-hud="coaster-guide"]')).toContainText(
-    'choose Ride controls below to open it, or New coaster to build another',
+    'open it with Ride controls, or build another with New coaster',
   );
   await expect(page.locator('button[data-action="clear"]')).toBeVisible();
 

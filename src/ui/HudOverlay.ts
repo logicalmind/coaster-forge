@@ -1663,7 +1663,9 @@ export class HudOverlay {
     const trainChip = document.createElement('span');
     trainChip.className = 'hud-coaster-chip';
     trainChip.textContent = 'Train: idle';
-    chips.append(piecesChip, ratingsChip, trainChip);
+    // Cost + train are short and share the first wrapped row; the ratings
+    // chip takes its own row when wide, keeping the desktop card compact.
+    chips.append(piecesChip, trainChip, ratingsChip);
     info.append(guide, chips);
 
     // Actions row: Undo / Clear / Run-test.
@@ -2012,7 +2014,7 @@ export class HudOverlay {
         if (state.coasterClosed) {
           guideText =
             // QA-03 + multi-coaster: name the concrete next actions in the shared actions row.
-            'Circuit closed — choose Ride controls below to open it, or New coaster to build another.';
+            'Circuit closed — open it with Ride controls, or build another with New coaster.';
           guideState = 'info';
         } else if (state.activeBlueprintId === null) {
           guideText =
@@ -2038,7 +2040,7 @@ export class HudOverlay {
           ? 'Circuit closed — ride operations run the trains while the ride is open.'
           : // QA-03: point at the concrete next action instead of leaving the
             // player to discover the ride controls on their own.
-            'Circuit closed — choose Ride controls below to open it, or New coaster to build another.';
+            'Circuit closed — open it with Ride controls, or build another with New coaster.';
         guideState = 'info';
       } else if (state.placementHint !== null) {
         const hint = state.placementHint;
