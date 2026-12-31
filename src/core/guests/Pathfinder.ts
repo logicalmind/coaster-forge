@@ -25,8 +25,22 @@ import {
 
 type ElevationAt = (x: number, z: number) => number | null;
 
+/**
+ * Minimal read-only grid surface needed for reachability queries. Structurally
+ * satisfied by `ParkMap`, `WorldMap` and smaller core views (e.g. placement
+ * diagnostics) so connectivity can be shared without importing the map class.
+ * `getPathElevation` is optional; when present, ramp-aware connectivity is
+ * applied (matching `WorldMap.isConnectedToEntrance`).
+ */
+export interface WalkableMapView {
+  readonly width: number;
+  readonly height: number;
+  isWalkable(x: number, z: number): boolean;
+  getPathElevation?(x: number, z: number): number | null;
+}
+
 /** Structural elevation accessor; null when the map is a plain M2 ParkMap. */
-function elevationAccessor(map: ParkMap): ElevationAt | null {
+function elevationAccessor(map: WalkableMapView): ElevationAt | null {
   const candidate = map as Partial<ElevatedPathMap>;
   if (typeof candidate.getPathElevation === 'function') {
     return (x, z) => candidate.getPathElevation!(x, z);
@@ -222,7 +236,7 @@ export function findPathToAny(
  * Row-major indices of every walkable tile reachable from `origin` via
  * 4-neighbour `'path'`/`'entrance'` tiles (includes `origin` when walkable).
  */
-export function computeReachable(map: ParkMap, origin: GridPos): Set<number> {
+export function computeReachable(map: WalkableMapView, origin: GridPos): Set<number> {
   const reached = new Set<number>();
   if (!map.isWalkable(origin.x, origin.z)) return reached;
   const elevationAt = elevationAccessor(map);

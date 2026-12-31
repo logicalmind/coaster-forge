@@ -41,7 +41,7 @@ const TUTORIAL_STEPS: readonly TutorialStep[] = [
   {
     title: 'Paths & stalls first',
     body:
-      'Guests need footpaths: pick the Path tool and click tiles to lay path ($15/tile). ' +
+      'Guests need footpaths: pick Path and start beside the park gate. Click tiles that touch side to side ($15 each). ' +
       'Page Up / Page Down (or the − / + deck buttons) lift the path over water or ' +
       'uneven ground. Stalls ($300) must face a path tile from their front side.',
   },

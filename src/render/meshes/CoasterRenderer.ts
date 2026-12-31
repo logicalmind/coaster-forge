@@ -66,6 +66,19 @@
  *  - R-key rotation is Lane 3's job: the renderer just follows
  *    `ghost.rotation`/`ghost.anchor` as they change per frame.
  *
+ * UX next-placement marker (`getPlacementHint`, renderer-local extension):
+ *  - `CoasterRenderView` OPTIONALLY gains a read-only
+ *    `getPlacementHint?: () => TrackPlacementHint | null` (structurally
+ *    `CoasterBuilder.getNextPlacement()`, gated by Lane 3 however it likes);
+ *    the renderer narrows at runtime via `typeof view.getPlacementHint ===
+ *    'function'` and draws a STANDALONE persistent marker on the hinted tile
+ *    via `NextPlacementMarkerMesh`: white high-contrast tile frame + amber
+ *    fill + a raised amber arrow along the required entry heading. No hover
+ *    dependence, no animation — legible in a frozen frame and independent of
+ *    the transient green/red ghost. Cleared the frame the hint goes null
+ *    (empty/closed chain or Lane 3 gate off); a view without the getter is
+ *    byte-identical to M3–M9 rendering.
+ *
  * Resource hygiene: track geometry is rebuilt only when the chain, circuit or
  * terrain revision changes; the blueprint ghost is rebuilt only when its
  * blueprint/rotation/anchor/validity/bounds/footprint or the terrain revision
@@ -84,9 +97,11 @@ import type {
   TrackNode,
   TrackPreview,
   TrackSample,
+  TrackPlacementHint,
   TrackSpecialType,
   WorldMap as WorldMapContract,
 } from '../../core/types.ts';
+import { NextPlacementMarkerMesh } from './NextPlacementMarkerMesh.ts';
 import {
   ELEVATION_UNIT,
   TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE,
@@ -119,6 +134,13 @@ export interface CoasterRenderView
     Partial<Omit<BlueprintGhostView, keyof CoasterView>> {
   /** Current builder chain in travel order (empty → [], closed → its nodes). */
   getNodes(): readonly TrackNode[];
+  /**
+   * OPTIONAL read-only next-placement hint (structurally
+   * `CoasterBuilder.getNextPlacement()`; Lane 3 owns any mode gating). Drives
+   * the persistent next-track tile marker (white frame + raised heading
+   * arrow, `NextPlacementMarkerMesh`); absent getter = no marker at all.
+   */
+  getPlacementHint?: () => TrackPlacementHint | null;
 }
 
 // Palette (AGENTS.md §3) --------------------------------------------------------
@@ -287,6 +309,12 @@ export class CoasterRenderer {
   private sourceMap: WorldMapContract | null = null;
   /** Signature of the last ghost state (avoids per-frame attribute writes). */
   private ghostSignature = '';
+  /**
+   * Persistent next-track tile marker; lazy-inits on the first frame the
+   * view actually exposes a hint, so views without `getPlacementHint` (and
+   * empty/closed chains) never allocate it.
+   */
+  private nextHintMarker: NextPlacementMarkerMesh | null = null;
   /** Ghost pulse clock (visual only; never affects simulation). */
   private clock = 0;
 
@@ -480,7 +508,34 @@ export class CoasterRenderer {
     const blueprintGhostActive = this.blueprintSignature !== '';
     this.refreshGhost(blueprintGhostActive ? null : view.getPreview());
     this.refreshTrain(view.getTrain());
+    this.refreshPlacementHint(view, map);
     return rebuilt;
+  }
+
+  // ---------------------------------------------------------------------------
+  // UX next-placement tile marker (optional `getPlacementHint` surface)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Keep the standalone persistent next-tile marker in sync. Dormant (never
+   * even allocated) for views without the optional getter; strictly
+   * read-only over the hint, hover-free and motion-free; cleared as soon as
+   * the hint resolves to null.
+   */
+  private refreshPlacementHint(
+    view: CoasterRenderView,
+    map: WorldMapContract,
+  ): void {
+    const hint =
+      typeof view.getPlacementHint === 'function'
+        ? view.getPlacementHint()
+        : null;
+    if (!hint && this.nextHintMarker === null) return;
+    if (!this.nextHintMarker) {
+      this.nextHintMarker = new NextPlacementMarkerMesh();
+      this.group.add(this.nextHintMarker.group);
+    }
+    this.nextHintMarker.refresh(hint, map);
   }
 
   // ---------------------------------------------------------------------------
@@ -1080,6 +1135,11 @@ export class CoasterRenderer {
     this.disposeBlueprintGhostBuild();
     this.blueprintSignature = '';
     this.blueprintSourceMap = null;
+    if (this.nextHintMarker) {
+      this.group.remove(this.nextHintMarker.group);
+      this.nextHintMarker.dispose();
+      this.nextHintMarker = null;
+    }
     this.group.clear();
     for (const geometry of this.geometries) geometry.dispose();
     for (const material of this.materials) material.dispose();

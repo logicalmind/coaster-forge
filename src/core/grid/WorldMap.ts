@@ -49,7 +49,6 @@ import {
   SCENERY_EXCITEMENT_BONUS_PER_ITEM,
   SCENERY_EXCITEMENT_RADIUS,
   SCENERY_TYPES,
-  STALL_TYPES,
   TILE_SIZE,
   WATER_LEVEL,
   type BuildRotation,
@@ -74,6 +73,11 @@ import {
   type WorldPoint,
 } from '../types.ts';
 import { validateCornerLattice, validateWorldSnapshot } from '../sim/SaveValidation.ts';
+import {
+  boothAccessTile,
+  checkBoothPlacement,
+  checkStallPlacement,
+} from './PlacementFeedback.ts';
 
 /** Number of lattice points per axis (33). */
 const LATTICE = CORNER_LATTICE_SIZE;
@@ -602,15 +606,9 @@ export class WorldMap implements ElevatedPathMap {
     type: StallType,
     rotation: BuildRotation,
   ): boolean {
-    if (!this.isInBounds(x, z)) return false;
-    if (!isStallType(type) || !isBuildRotation(rotation)) return false;
-    const tile = this.tiles[z * GRID_SIZE + x];
-    if (tile.occupancy !== 'empty' || tile.surface === 'water') return false;
-
-    const service = serviceTileFor(x, z, rotation);
-    if (service === null || !this.isInBounds(service.x, service.z)) return false;
-    if (!this.isWalkable(service.x, service.z)) return false;
-    return this.isConnectedToEntrance(service.x, service.z);
+    // Share the placement diagnostics implementation so preview and commit
+    // cannot drift apart while preserving the exact stall placement rules.
+    return checkStallPlacement(this, x, z, type, rotation).reason === null;
   }
 
   /**
@@ -706,26 +704,14 @@ export class WorldMap implements ElevatedPathMap {
   ): boolean {
     if (!Number.isInteger(rideId) || rideId <= 0) return false;
     if (this.findRideEntranceExit(rideId) !== null) return false;
-    if (!isGridPos(entrancePos) || !isGridPos(exitPos)) return false;
-    if (!isBuildRotation(entranceRotation) || !isBuildRotation(exitRotation)) return false;
-    if (entrancePos.x === exitPos.x && entrancePos.z === exitPos.z) return false;
-
-    const entranceTile = this.getTile(entrancePos.x, entrancePos.z);
-    const exitTile = this.getTile(exitPos.x, exitPos.z);
-    if (entranceTile === null || exitTile === null) return false;
-    if (entranceTile.occupancy !== 'empty' || exitTile.occupancy !== 'empty') return false;
-    if (entranceTile.surface === 'water' || exitTile.surface === 'water') return false;
-
-    const entranceAccess = serviceTileFor(entrancePos.x, entrancePos.z, entranceRotation);
-    const exitAccess = serviceTileFor(exitPos.x, exitPos.z, exitRotation);
-    if (entranceAccess === null || exitAccess === null) return false;
-    if (!this.isInBounds(entranceAccess.x, entranceAccess.z)) return false;
-    if (!this.isInBounds(exitAccess.x, exitAccess.z)) return false;
-    if (!this.isWalkable(entranceAccess.x, entranceAccess.z)) return false;
-    if (!this.isWalkable(exitAccess.x, exitAccess.z)) return false;
-    if (!this.isConnectedToEntrance(entranceAccess.x, entranceAccess.z)) return false;
-    if (!this.isConnectedToEntrance(exitAccess.x, exitAccess.z)) return false;
-    return true;
+    // Geometry, dry/occupancy, walkable access and connectivity share the
+    // placement diagnostics implementation so preview and commit cannot drift.
+    return (
+      checkBoothPlacement(this, exitPos, exitRotation, {
+        pos: entrancePos,
+        rotation: entranceRotation,
+      }).reason === null
+    );
   }
 
   /**
@@ -1624,11 +1610,6 @@ function isGridPos(value: unknown): value is GridPos {
   );
 }
 
-/** Runtime guard for supported stall kinds. */
-function isStallType(value: unknown): value is StallType {
-  return typeof value === 'string' && (STALL_TYPES as readonly string[]).includes(value);
-}
-
 /** Runtime guard for supported scenery kinds. */
 function isSceneryType(value: unknown): value is SceneryType {
   return typeof value === 'string' && (SCENERY_TYPES as readonly string[]).includes(value);
@@ -1661,16 +1642,6 @@ function isBuildRotation(value: unknown): value is BuildRotation {
  *   180° → south (z + 1); 270° → west (x - 1).
  */
 function serviceTileFor(x: number, z: number, rotation: BuildRotation): GridPos | null {
-  switch (rotation) {
-    case 0:
-      return { x, z: z - 1 };
-    case 90:
-      return { x: x + 1, z };
-    case 180:
-      return { x, z: z + 1 };
-    case 270:
-      return { x: x - 1, z };
-    default:
-      return null;
-  }
+  if (!isBuildRotation(rotation)) return null;
+  return boothAccessTile({ x, z }, rotation);
 }

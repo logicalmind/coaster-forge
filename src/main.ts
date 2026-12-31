@@ -114,6 +114,8 @@
 import { WorldMap } from './core/grid/WorldMap';
 import { EconomyManager } from './core/economy/EconomyManager';
 import { GuestManager } from './core/guests/GuestManager';
+import { computeReachable, tileFromIndex } from './core/guests/Pathfinder';
+import { nextAccessPathTile } from './core/grid/GuidedPath';
 import { CoasterBuilder } from './core/coaster/CoasterBuilder';
 import { CoasterOperations } from './core/coaster/CoasterOperations';
 import { CoasterPhysics, sampleTrackTelemetry } from './core/coaster/CoasterPhysics';
@@ -223,6 +225,32 @@ import {
 import { SaveLoadDialog } from './ui/SaveLoadDialog';
 import type { SaveLoadDialogMeta } from './ui/SaveLoadDialog';
 import { FinanceModal } from './ui/FinanceModal';
+// --- Milestone "Guided Ride Building" (UX-3): visible guidance wiring -------
+// Placement diagnostics are the SINGLE source shared with the renderer's
+// preview mesh (Lane 1/Lane 2 contracts — imported read-only, never edited
+// here): the guidance panel, the DOM status line and the WebGL ghost all
+// derive from the same `PlacementCheck`, so preview and commit can never
+// drift apart.
+import {
+  checkFlatRidePlacement,
+  checkBoothPlacement,
+  checkStallPlacement,
+} from './core/grid/PlacementFeedback';
+import type { PlacementCheck, PlacementBlock } from './core/grid/PlacementFeedback';
+import type { PlacementPreviewView } from './render/SceneManager';
+import {
+  BuildGuidance,
+  describePlacementBlock,
+  GUIDANCE_FACING_NAMES,
+  isFlatRideToolValue,
+} from './ui/BuildGuidance';
+import type {
+  BoothSuggestion,
+  BuildGuidanceState,
+  GuidanceLine,
+  GuidanceNote,
+} from './ui/BuildGuidance';
+import * as THREE from 'three';
 
 /**
  * Fixed simulation clock step (docs/SPEC.md §3): 0.016 s, shared by the guest
@@ -333,6 +361,7 @@ interface CoasterSceneView
     Omit<BlueprintGhostView, keyof CoasterView> {
   /** Current builder chain in travel order (live, read-only). */
   getNodes(): readonly TrackNode[];
+  getPlacementHint(): ReturnType<CoasterBuilder['getNextPlacement']>;
 }
 
 function requireElement<T extends HTMLElement>(selector: string): T {
@@ -353,6 +382,8 @@ function bootstrap(): void {
   // every legacy HUD root in index.html so toolbar button order is intact).
   const guestMount = requireElement<HTMLElement>('#guest-root');
   const tutorialMount = requireElement<HTMLElement>('#tutorial-root');
+  // UX-3: persistent build-guidance panel (flat-ride flow + booth checklist).
+  const guidanceMount = requireElement<HTMLElement>('#build-guidance-root');
 
   // --- Post-M10 QA: HUD overlay anchoring -------------------------------------
   // Publish the real top-bar / bottom-dock heights as CSS variables so the
@@ -373,6 +404,15 @@ function bootstrap(): void {
   };
   setHudHeightVar(topMount, '--hud-top-h');
   setHudHeightVar(bottomMount, '--hud-dock-h');
+  const positionBuildGuidance = (): void => {
+    guidanceMount.toggleAttribute(
+      'data-dock-tall',
+      bottomMount.getBoundingClientRect().height > window.innerHeight * 0.3,
+    );
+  };
+  new ResizeObserver(positionBuildGuidance).observe(bottomMount);
+  window.addEventListener('resize', positionBuildGuidance);
+  positionBuildGuidance();
 
   // --- Lanes 1 & 2: simulation truth + renderer -----------------------------
   const world = new WorldMap();
@@ -459,6 +499,79 @@ function bootstrap(): void {
     pathElevation: MIN_PATH_ELEVATION,
     selectedGuestId: null,
   };
+
+  // --- Milestone "Guided Ride Building" (UX-3): guided build-flow state ------
+  // Declared beside the selection state because every tool switch cancels it
+  // (selectTool runs from the HUD handlers and the dock's digit shortcuts).
+  // The persistence rules live in the UX-3 section below; only the state and
+  // its reset live here so no call path can hit a temporal dead zone.
+
+  /** The candidate a persistent flat-ride blocked note was recorded for. */
+  interface FlatBlockedKey {
+    readonly type: FlatRideType;
+    readonly x: number;
+    readonly z: number;
+    readonly rotation: BuildRotation;
+    readonly reason: PlacementBlock;
+  }
+
+  interface AccessPathDetour {
+    readonly type: FlatRideType | StallType;
+    readonly anchor: GridPos;
+    readonly rotation: BuildRotation;
+  }
+  let flatPathDetour: AccessPathDetour | null = null;
+  let stallFeedback: GuidanceNote | null = null;
+  let stallPathTarget: AccessPathDetour | null = null;
+
+  interface BuildFlowState {
+    /** Keyboard map cursor (arrow keys + Enter); null = inactive. */
+    cursor: GridPos | null;
+    /** Touch-staged flat-ride candidate awaiting the Build confirm. */
+    touchCandidate: GridPos | null;
+    /** Persistent blocked note from the last rejected attempt; null = none. */
+    blockedNote: string | null;
+    /** The candidate the note was recorded for (null for a cash note). */
+    blockedKey: FlatBlockedKey | null;
+    /**
+     * Persistent visible feedback for a rejected BOOTH click (UX-3 follow-up,
+     * parity with the flat-ride blocked note): survives the pointer moving
+     * away, cleared by the next attempt, a validity change (tile fixed or
+     * rotation) or cancellation. null = none.
+     */
+    boothBlockedNote: string | null;
+    /** The booth tile + facing + reason the booth note was recorded for. */
+    boothBlockedKey: {
+      readonly x: number;
+      readonly z: number;
+      readonly rotation: BuildRotation;
+      readonly reason: PlacementBlock;
+    } | null;
+    /**
+     * Persistent visible feedback for a tap that missed the diorama while a
+     * flat/booth placement flow is active; null = none. Cleared by the next
+     * resolved tap or cancellation — never silent misses (inspect stays quiet).
+     */
+    missNote: string | null;
+    /** Transient success flash ("built at …") — visible confirmation. */
+    successNote: string | null;
+    successExpiresAt: number;
+  }
+
+  const buildFlow: BuildFlowState = {
+    cursor: null,
+    touchCandidate: null,
+    blockedNote: null,
+    blockedKey: null,
+    boothBlockedNote: null,
+    boothBlockedKey: null,
+    missNote: null,
+    successNote: null,
+    successExpiresAt: 0,
+  };
+
+  /** Flat-ride hover candidate (mouse/pen only; touch stages on pointerup). */
+  let flatHover: GridPos | null = null;
 
   /**
    * App-owned park clock adapter (locked ParkClock contract): a scenario
@@ -675,6 +788,8 @@ function bootstrap(): void {
 
   const coasterView: CoasterSceneView = {
     getCoaster: () => builder.getCoaster(),
+    getPlacementHint: () => selection.coasterActive && !isBlueprintMode()
+      ? builder.getNextPlacement() : null,
     // Locked contract: while blueprint mode is active the single-piece ghost
     // is suppressed (null), and vice versa the blueprint ghost is null.
     getPreview: () =>
@@ -730,7 +845,8 @@ function bootstrap(): void {
     get toolMode(): ExpansionBuildToolMode {
       return selection.toolMode;
     },
-    getHoverTile: (): TileCoord | null => hoverTile,
+    getHoverTile: (): TileCoord | null => hoverTile ??
+      (selection.toolMode === 'path' ? markedGuidePath() : null),
   };
   const scene = new SceneManager(
     sceneRoot,
@@ -774,9 +890,27 @@ function bootstrap(): void {
    * track builder; switching off Inspect also clears the flat-ride and guest
    * selections (their cards close).
    */
+  let disconnectedPath: GridPos | null = null;
+
   function selectTool(tool: ExpansionBuildToolMode): void {
+    if (tool !== selection.toolMode) disconnectedPath = null;
     selection.toolMode = tool;
+    if (tool !== 'path') {
+      boothPathDetour = null;
+      flatPathDetour = null;
+    }
     if (booth.active) exitBoothMode();
+    stallFeedback = null;
+    stallPathTarget = null;
+    hoverTile = null;
+    // UX-3: switching tools is a cancel — the map cursor, any touch staging
+    // and the persistent blocked note never leak across tools.
+    buildFlow.cursor = null;
+    buildFlow.touchCandidate = null;
+    buildFlow.blockedNote = null;
+    buildFlow.blockedKey = null;
+    buildFlow.missNote = null;
+    flatHover = null;
     if (tool !== 'inspect') {
       selection.selectedFlatRideId = null;
       selection.selectedGuestId = null;
@@ -947,6 +1081,10 @@ function bootstrap(): void {
     exitRotation: BuildRotation;
     hoverValid: boolean;
     hoverBlocked: string | null;
+    /** UX-3: tile under the cursor (guidance line + preview ghost anchor). */
+    hoverTile: GridPos | null;
+    /** UX-3: nearest legal spots for the current step (capped, nearest-first). */
+    suggestions: BoothSuggestion[];
   }
   const booth: BoothModeState = {
     active: false,
@@ -956,7 +1094,16 @@ function bootstrap(): void {
     exitRotation: 0,
     hoverValid: false,
     hoverBlocked: null,
+    hoverTile: null,
+    suggestions: [],
   };
+
+  let boothPathDetour: {
+    rideId: number;
+    entrancePos: GridPos | null;
+    entranceRotation: BuildRotation;
+    exitRotation: BuildRotation;
+  } | null = null;
 
   function exitBoothMode(): void {
     booth.active = false;
@@ -964,11 +1111,23 @@ function bootstrap(): void {
     booth.entrancePos = null;
     booth.hoverValid = false;
     booth.hoverBlocked = null;
+    booth.hoverTile = null;
+    booth.suggestions = [];
+    // UX-3: cancellation drops the persistent booth rejection and any miss
+    // feedback with it — the checklist stage itself is untouched.
+    buildFlow.boothBlockedNote = null;
+    buildFlow.boothBlockedKey = null;
+    buildFlow.missNote = null;
   }
 
   function enterBoothMode(): void {
+    boothPathDetour = null;
     if (operations.rideId === null) {
       announceAfterHud('Close a circuit first — the ride inspector needs a coaster.');
+      return;
+    }
+    if (operations.brokenDown) {
+      announceAfterHud('Wait until the coaster is repaired before moving its booths.');
       return;
     }
     if (operations.phase !== 'closed') {
@@ -979,14 +1138,9 @@ function bootstrap(): void {
       announceAfterHud('Booths are already placed — clear them first.');
       return;
     }
-    // Booth placement takes the map pointer away from the track builder.
-    // (The resulting "Coaster builder off." HudOverlay announcement lands
-    // before this one — announceAfterHud flushes last within the frame.)
-    selection.coasterActive = false;
-    hoverPreview = null;
-    coasterIssue = null;
-    // M9 T9.3: booth placement also exits blueprint ghost mode.
-    resetBlueprintState();
+    // Retire the previous build tool as well as the track builder, so a
+    // previously selected flat ride cannot take over after the exit is placed.
+    selectTool('inspect');
     booth.active = true;
     booth.step = 'entrance';
     booth.entrancePos = null;
@@ -994,9 +1148,14 @@ function bootstrap(): void {
     booth.exitRotation = selection.buildRotation;
     booth.hoverValid = false;
     booth.hoverBlocked = null;
+    booth.hoverTile = null;
+    // UX-3: seed the suggested legal spots for the entrance step immediately
+    // (the panel shows them as clickable chips; empty → the path-rule note).
+    booth.suggestions = computeBoothSuggestions(null);
+    boothSuggestionRevision = world.revision;
     announceAfterHud(
-      'Booth placement, step 1 of 2: click the entrance tile. Press R to rotate the booth — ' +
-        'each booth must face a walkable path tile connected to the park entrance. Booths are free.',
+      'Booth placement, step 1 of 3: click the entrance tile — or pick a suggested spot. ' +
+        'Press R to rotate the booth — each booth must face a walkable path tile connected to the park entrance. Booths are free.',
     );
   }
 
@@ -1013,61 +1172,204 @@ function bootstrap(): void {
       booth.exitRotation = next;
     }
     booth.hoverBlocked = null; // refreshed by the next pointer move
+    // UX-3 follow-up: re-rank the suggestion chips around the NEW facing so
+    // they stay useful after R / the Rotate button. Chips keep their own
+    // facing (picked with a click, never overridden), and the staged facing
+    // set above is only a ranking preference — nothing here overrides it.
+    refreshBoothSuggestions();
     announceAfterHud(`Booth facing ${FACING_NAMES[next]}.`);
   }
 
   /**
-   * Local partial validation of one booth tile (in-bounds, empty, dry, and a
-   * walkable access tile in front). Pair connectivity is NOT checkable here —
-   * `operations.canPlaceEntranceExit` verifies both booths atomically.
+   * UX-3: the single placement diagnostic for one booth tile (in-bounds,
+   * empty, dry, walkable + connected access tile). On the exit step the
+   * staged entrance is passed through so BOTH booths validate atomically —
+   * the same check the renderer's ghost uses, so preview and commit cannot
+   * drift. Pair connectivity beyond the access rule stays with
+   * `operations.placeEntranceExit` (the commit authority).
    */
-  function describeBoothTileBlock(
-    x: number,
-    z: number,
+  function boothPlacementCheck(
+    tile: GridPos | null,
     rotation: BuildRotation,
-  ): string | null {
-    const tile = world.getTile(x, z);
-    if (tile === null) return 'That tile is outside the park.';
-    if (tile.surface === 'water') return 'Booths cannot stand on water.';
-    if (tile.occupancy !== 'empty') {
-      return 'Booth tiles must be empty ground.';
-    }
-    const dx = rotation === 90 ? 1 : rotation === 180 ? 0 : rotation === 270 ? -1 : 0;
-    const dz = rotation === 0 ? -1 : rotation === 180 ? 1 : 0;
-    const access = world.getTile(x + dx, z + dz);
-    if (access === null || !world.isWalkable(access.x, access.z)) {
-      return 'The booth must face a walkable path tile.';
-    }
-    return null;
+  ): PlacementCheck | null {
+    if (tile === null || !booth.active) return null;
+    const staged =
+      booth.step === 'exit' && booth.entrancePos !== null
+        ? { pos: booth.entrancePos, rotation: booth.entranceRotation }
+        : undefined;
+    return checkBoothPlacement(world, tile, rotation, staged);
   }
 
-  /** Hover feedback for the booth tile under the cursor (guidance row only). */
+  /** Rotation of the booth currently being placed (entrance vs exit step). */
+  function boothCurrentRotation(): BuildRotation {
+    return booth.step === 'entrance'
+      ? booth.entranceRotation
+      : booth.exitRotation;
+  }
+
+  /** UX-3: suggested legal spots — nearest-first around the track, capped. */
+  const BOOTH_MAX_SUGGESTIONS = 6;
+  /** Ring radius (Chebyshev) scanned around every track node. */
+  const BOOTH_SUGGESTION_RADIUS = 2;
+  /** Last map revision the suggestions were computed at (staleness guard). */
+  let boothSuggestionRevision = -1;
+
+  function computeBoothSuggestions(
+    staged: GridPos | null,
+  ): BoothSuggestion[] {
+    const nodes = builder.getNodes();
+    const out: BoothSuggestion[] = [];
+    if (nodes.length === 0) return out;
+    // Candidate tiles: the ring around every node (node tiles themselves are
+    // track-occupied and would fail the check anyway — skip them cheaply).
+    const seen = new Set<number>();
+    const candidates: GridPos[] = [];
+    for (const node of nodes) {
+      for (let dz = -BOOTH_SUGGESTION_RADIUS; dz <= BOOTH_SUGGESTION_RADIUS; dz++) {
+        for (let dx = -BOOTH_SUGGESTION_RADIUS; dx <= BOOTH_SUGGESTION_RADIUS; dx++) {
+          if (dx === 0 && dz === 0) continue;
+          const x = node.x + dx;
+          const z = node.z + dz;
+          if (!world.isInBounds(x, z)) continue;
+          if (staged !== null && staged.x === x && staged.z === z) continue;
+          const key = z * world.width + x;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          candidates.push({ x, z });
+        }
+      }
+    }
+    // Nearest-first (distance to the closest node), then row-major for
+    // determinism — the same order the renderer draws the suggestion pins.
+    const nearestNodeDistance = (pos: GridPos): number => {
+      let best = Number.POSITIVE_INFINITY;
+      for (const node of nodes) {
+        const dx = pos.x - node.x;
+        const dz = pos.z - node.z;
+        const dist = dx * dx + dz * dz;
+        if (dist < best) best = dist;
+      }
+      return best;
+    };
+    candidates.sort(
+      (a, b) =>
+        nearestNodeDistance(a) - nearestNodeDistance(b) ||
+        a.z - b.z ||
+        a.x - b.x,
+    );
+    const gate = world.getEntrance();
+    const keepClear = (pos: GridPos): boolean =>
+      pos.x === gate.x && pos.z === gate.z + 2 && world.getPathElevation(gate.x, gate.z + 1) !== null;
+    const stagedEntrance =
+      staged !== null
+        ? { pos: staged, rotation: booth.entranceRotation }
+        : undefined;
+    for (const pos of candidates) {
+      if (out.length >= BOOTH_MAX_SUGGESTIONS) break;
+      if (keepClear(pos)) continue;
+      // Prefer the current build rotation (what the player just set with R),
+      // then scan the remaining facings in contract order.
+      const preferredIndex = BUILD_ROTATIONS.indexOf(boothCurrentRotation());
+      for (let i = 0; i < BUILD_ROTATIONS.length; i++) {
+        const rotation =
+          BUILD_ROTATIONS[(preferredIndex + i) % BUILD_ROTATIONS.length];
+        const check = checkBoothPlacement(
+          world,
+          pos,
+          rotation,
+          booth.step === 'exit' ? stagedEntrance : undefined,
+        );
+        if (check.reason === null) {
+          out.push({ pos, rotation });
+          break;
+        }
+      }
+    }
+    // If the park has a connected path but none of it reaches the track yet,
+    // show usable spots beside that path. Booths need guest access, not track
+    // adjacency. Keep near-track picks first when they exist.
+    if (out.length < 2) {
+      const directions = [[0, 1, 0], [-1, 0, 90], [0, -1, 180], [1, 0, 270]] as const;
+      for (const index of connectedPathTiles()) {
+        const access = tileFromIndex(index, world.width);
+        if (access.x === gate.x && access.z === gate.z) continue;
+        for (const [dx, dz, rotation] of directions) {
+          const pos = { x: access.x + dx, z: access.z + dz };
+          if (keepClear(pos) || out.some((item) => item.pos.x === pos.x && item.pos.z === pos.z)) continue;
+          if (checkBoothPlacement(world, pos, rotation, stagedEntrance).reason === null) {
+            out.push({ pos, rotation });
+            if (out.length >= BOOTH_MAX_SUGGESTIONS) return out;
+          }
+        }
+      }
+    }
+    if (out.length === 0) {
+      const extension = { x: gate.x, z: gate.z + 2 };
+      if (keepClear(extension) && checkBoothPlacement(world, extension, 0, stagedEntrance).reason === null) {
+        out.push({ pos: extension, rotation: 0 });
+      }
+    }
+    return out;
+  }
+
+  /** UX-3: recompute the suggestion chips when the map changed underneath. */
+  function refreshBoothSuggestions(): void {
+    if (!booth.active) return;
+    booth.suggestions = computeBoothSuggestions(
+      booth.step === 'exit' ? booth.entrancePos : null,
+    );
+    boothSuggestionRevision = world.revision;
+  }
+
+  /**
+   * UX-3: the staged entrance is revalidated whenever the map revision
+   * changes (defensive — nothing normally mutates the map mid-booth-mode):
+   * an entrance that stopped being legal is dropped back to step 1 with the
+   * reason explained, never left as a silent zombie preview.
+   */
+  let boothStageRevision = -1;
+  function revalidateBoothStage(): void {
+    if (
+      !booth.active ||
+      booth.step !== 'exit' ||
+      booth.entrancePos === null
+    ) {
+      return;
+    }
+    if (world.revision === boothStageRevision) return;
+    boothStageRevision = world.revision;
+    const check = checkBoothPlacement(
+      world,
+      booth.entrancePos,
+      booth.entranceRotation,
+    );
+    if (check.reason === null) return;
+    const text = describePlacementBlock(check.reason, 'booth');
+    announceAfterHud(
+      `The staged entrance is no longer valid — ${text.message} ${text.action} ` +
+        'Choose the entrance tile again.',
+    );
+    booth.entrancePos = null;
+    booth.step = 'entrance';
+    booth.hoverValid = false;
+    booth.hoverBlocked = null;
+    refreshBoothSuggestions();
+  }
+
+  /** Hover feedback for the booth tile under the cursor (guidance line only). */
   function updateBoothHover(clientX: number, clientY: number): void {
     const tile = scene.pickTile(clientX, clientY);
-    if (tile === null) {
+    booth.hoverTile = tile;
+    const check = boothPlacementCheck(tile, boothCurrentRotation());
+    if (check === null) {
       booth.hoverValid = false;
       booth.hoverBlocked = null;
       return;
     }
-    const rotation =
-      booth.step === 'entrance' ? booth.entranceRotation : booth.exitRotation;
-    const block = describeBoothTileBlock(tile.x, tile.z, rotation);
-    if (block !== null) {
+    if (check.reason !== null) {
+      const text = describePlacementBlock(check.reason, 'booth');
       booth.hoverValid = false;
-      booth.hoverBlocked = block;
-      return;
-    }
-    if (booth.step === 'exit' && booth.entrancePos !== null) {
-      const ok = operations.canPlaceEntranceExit(
-        booth.entrancePos,
-        booth.entranceRotation,
-        tile,
-        booth.exitRotation,
-      );
-      booth.hoverValid = ok;
-      booth.hoverBlocked = ok
-        ? null
-        : 'Both booths must face path tiles connected to the park entrance.';
+      booth.hoverBlocked = `${text.message} ${text.action}`;
       return;
     }
     booth.hoverValid = true;
@@ -1081,19 +1383,43 @@ function bootstrap(): void {
       exitBoothMode();
       return;
     }
+    // UX-3: one diagnostic source — the staged entrance (exit step) is
+    // validated together with the candidate, so "same tile", occupancy and
+    // connectivity refusals all carry their specific reason.
+    const check = boothPlacementCheck({ x, z }, boothCurrentRotation());
+    if (check !== null && check.reason !== null) {
+      const text = describePlacementBlock(check.reason, 'booth');
+      // UX-3 follow-up: the rejected booth click stays visible after the
+      // pointer moves away (flat-ride parity) — a persistent panel note
+      // cleared by the next attempt, a validity change or cancellation.
+      buildFlow.boothBlockedNote = `${text.message} ${text.action}`;
+      buildFlow.boothBlockedKey = {
+        x,
+        z,
+        rotation: boothCurrentRotation(),
+        reason: check.reason,
+      };
+      buildFlow.missNote = null; // this attempt supersedes earlier feedback
+      announceAfterHud(`${text.message} ${text.action}`);
+      return;
+    }
+    // A resolved (legal) booth attempt supersedes earlier miss/rejection
+    // feedback — the success confirmation below is the new record.
+    buildFlow.boothBlockedNote = null;
+    buildFlow.boothBlockedKey = null;
+    buildFlow.missNote = null;
     if (booth.step === 'entrance') {
-      const block = describeBoothTileBlock(x, z, booth.entranceRotation);
-      if (block !== null) {
-        announceAfterHud(block);
-        return;
-      }
       booth.entrancePos = { x, z };
       booth.step = 'exit';
       booth.hoverValid = false;
       booth.hoverBlocked = null;
+      boothStageRevision = world.revision;
+      // Keep the first booth visible as a staged preview: suggestions for
+      // the exit step exclude the staged tile and re-rank around it.
+      refreshBoothSuggestions();
       announceAfterHud(
         `Entrance booth staged at ${x}, ${z} facing ${FACING_NAMES[booth.entranceRotation]}. ` +
-          'Step 2 of 2: click the exit tile — both booths place together.',
+          'Step 2 of 3: click the exit tile — or pick a suggested spot. Both booths place together.',
       );
       return;
     }
@@ -1101,10 +1427,9 @@ function bootstrap(): void {
       booth.step = 'entrance';
       return;
     }
-    if (booth.entrancePos.x === x && booth.entrancePos.z === z) {
-      announceAfterHud('The entrance and exit booths need different tiles.');
-      return;
-    }
+    // check.reason === null with the staged entrance passed through means
+    // both booths are legal — commit the atomic pair (operations stays the
+    // single authority for the actual placement).
     const pair = operations.placeEntranceExit(
       booth.entrancePos,
       booth.entranceRotation,
@@ -1112,21 +1437,904 @@ function bootstrap(): void {
       booth.exitRotation,
     );
     if (pair === null) {
-      const block = describeBoothTileBlock(x, z, booth.exitRotation);
+      // Defensive: the check passed but the commit refused (should not
+      // happen — both read the same map revision). Explain without charge.
       announceAfterHud(
-        block !== null
-          ? `${block} Both booths place together, or not at all.`
-          : 'Both booths must face path tiles connected to the park entrance — ' +
-              'try different tiles or rotate with R.',
+        'Both booths must face path tiles connected to the park entrance — ' +
+          'try different tiles or rotate with R.',
       );
       return;
     }
     announceAfterHud(
       `Booths placed — entrance at ${pair.entrance.pos.x}, ${pair.entrance.pos.z} facing ` +
         `${FACING_NAMES[pair.entrance.rotation]}, exit at ${pair.exit.pos.x}, ${pair.exit.pos.z} ` +
-        `facing ${FACING_NAMES[pair.exit.rotation]}. Open the ride when ready.`,
+        `facing ${FACING_NAMES[pair.exit.rotation]}. Step 3 of 3: open the ride when ready.`,
     );
     exitBoothMode();
+  }
+
+  // =============================================================================
+  // Milestone "Guided Ride Building" (UX-3) — visible guidance + preview ghost
+  // -----------------------------------------------------------------------------
+  // ONE diagnostic source (`PlacementFeedback.check*Placement`, shared with the
+  // renderer's preview mesh) feeds three surfaces: the WebGL ghost, the
+  // frosted-glass guidance panel and the polite live region. A rejected click
+  // leaves the tool active and its reason visible until the next attempt, a
+  // validity change or cancellation; success visibly confirms; touch previews
+  // before charging (tap a spot, then tap Build).
+  // =============================================================================
+
+  /** Success-flash lifetime (ms): long enough to read, short enough to fade. */
+  const FLAT_SUCCESS_NOTE_MS = 6000;
+
+  /** Visible + spoken feedback for a tap that missed the diorama (UX-3). */
+  const MISS_TAP_NOTE =
+    'That tap missed the park — tap a tile inside the diorama.';
+
+  /** Cancel semantics: drop cursor/staging/notes (tool switch, Esc, cancel). */
+  function resetBuildFlowState(): void {
+    disconnectedPath = null;
+    boothPathDetour = null;
+    flatPathDetour = null;
+    stallFeedback = null;
+    stallPathTarget = null;
+    buildFlow.cursor = null;
+    buildFlow.touchCandidate = null;
+    buildFlow.blockedNote = null;
+    buildFlow.blockedKey = null;
+    buildFlow.boothBlockedNote = null;
+    buildFlow.boothBlockedKey = null;
+    buildFlow.missNote = null;
+    buildFlow.successNote = null;
+    buildFlow.successExpiresAt = 0;
+    flatHover = null;
+  }
+
+  /** True while a flat-ride tool owns the map pointer (no booth/POV/builder). */
+  function flatFlowActive(): boolean {
+    return (
+      isFlatRideToolValue(selection.toolMode) &&
+      !booth.active &&
+      !selection.coasterActive &&
+      !isRidePovActive()
+    );
+  }
+
+  /** Resolve the flat-ride candidate: cursor > touch staging > hover. */
+  function flatCandidate(): GridPos | null {
+    if (buildFlow.cursor !== null) return buildFlow.cursor;
+    if (buildFlow.touchCandidate !== null) return buildFlow.touchCandidate;
+    return flatHover;
+  }
+
+  /** Input source of the current candidate (wording for the ready line). */
+  function flatCandidateSource(): 'cursor' | 'touch' | 'hover' | null {
+    if (buildFlow.cursor !== null) return 'cursor';
+    if (buildFlow.touchCandidate !== null) return 'touch';
+    return flatHover === null ? null : 'hover';
+  }
+
+  /**
+   * UX-3 touch flow: a tap previews before charging — the candidate is staged
+   * (ghost + guidance line + Build button) and only the Build confirm commits.
+   * Mouse/pen clicks place directly (dispatchFlatRideAt).
+   */
+  function stageFlatRideCandidate(x: number, z: number): void {
+    const tool = selection.toolMode;
+    if (!isFlatRideToolValue(tool)) return;
+    buildFlow.touchCandidate = { x, z };
+    buildFlow.cursor = null;
+    const label = FLAT_RIDE_LABELS[tool];
+    const cost = FLAT_RIDE_BUILD_COSTS[tool];
+    const check = checkFlatRidePlacement(
+      world,
+      x,
+      z,
+      tool,
+      selection.buildRotation,
+    );
+    if (check.reason !== null) {
+      const text = describePlacementBlock(check.reason, 'flat-ride');
+      announceAfterHud(
+        `${label} preview at ${x}, ${z} — ${text.message} ${text.action}`,
+      );
+      return;
+    }
+    if (!research.isFlatRideUnlocked(tool)) {
+      announceAfterHud(
+        `${label} preview at ${x}, ${z} — it is research-locked; open R&D to unlock it.`,
+      );
+      return;
+    }
+    if (!economy.canAfford(cost)) {
+      announceAfterHud(
+        `${label} preview at ${x}, ${z} — not enough cash yet; it costs $${cost}.`,
+      );
+      return;
+    }
+    announceAfterHud(
+      `${label} preview at ${x}, ${z} facing ${FACING_NAMES[selection.buildRotation]} — ` +
+        `tap Build to place it for $${cost}.`,
+    );
+  }
+
+  /**
+   * UX-3 persistence rule: the blocked note survives "until the next attempt,
+   * a change in validity, or cancellation" — it is cleared as soon as the
+   * recorded candidate rotates, becomes legal or changes reason.
+   */
+  function refreshFlatBlockedNote(
+    candidate: GridPos | null,
+    check: PlacementCheck | null,
+  ): void {
+    if (buildFlow.blockedNote === null) return;
+    const key = buildFlow.blockedKey;
+    if (key === null) {
+      // Cash note: clears once the park can afford the ride again (guests
+      // pay in) or the tool changes away from a flat ride.
+      const tool = selection.toolMode;
+      if (
+        !isFlatRideToolValue(tool) ||
+        economy.canAfford(FLAT_RIDE_BUILD_COSTS[tool])
+      ) {
+        buildFlow.blockedNote = null;
+      }
+      return;
+    }
+    // Keep the last attempted spot while the player moves across the map to
+    // reach the Build a path button. Rotation or a new attempt replaces it.
+    const sameTile = candidate?.x === key.x && candidate.z === key.z;
+    if (selection.buildRotation !== key.rotation || (sameTile && check?.reason !== key.reason)) {
+      buildFlow.blockedNote = null;
+      buildFlow.blockedKey = null;
+    }
+  }
+
+  /** Record a rejected flat-ride attempt (persistent note + announcement). */
+  function recordFlatBlockNote(
+    type: FlatRideType,
+    x: number,
+    z: number,
+    rotation: BuildRotation,
+    check: PlacementCheck,
+  ): void {
+    if (check.reason === null) return;
+    const text = describePlacementBlock(check.reason, 'flat-ride');
+    buildFlow.blockedNote = `${text.message} ${text.action}`;
+    buildFlow.blockedKey = { type, x, z, rotation, reason: check.reason };
+  }
+
+  /** Live candidate line for the flat-ride guidance panel. */
+  function flatGuidanceLine(
+    type: FlatRideType,
+    candidate: GridPos | null,
+    check: PlacementCheck | null,
+  ): GuidanceLine | null {
+    if (!research.isFlatRideUnlocked(type)) {
+      return {
+        state: 'blocked',
+        text: `Research-locked — open the R&D panel to research and unlock the ${FLAT_RIDE_LABELS[type]}.`,
+      };
+    }
+    if (candidate === null || check === null) return null;
+    const pos = `${candidate.x}, ${candidate.z}`;
+    if (check.reason !== null) {
+      const text = describePlacementBlock(check.reason, 'flat-ride');
+      return { state: 'blocked', text: `${pos} — ${text.message} ${text.action}` };
+    }
+    const cost = FLAT_RIDE_BUILD_COSTS[type];
+    if (!economy.canAfford(cost)) {
+      return {
+        state: 'blocked',
+        text: `${pos} — the site is ready, but a ${FLAT_RIDE_LABELS[type]} costs $${cost}.`,
+      };
+    }
+    const source = flatCandidateSource();
+    const how =
+      source === 'touch'
+        ? 'Tap Build to place it'
+        : source === 'cursor'
+          ? 'Press Enter to place it'
+          : 'Click to place it';
+    return {
+      state: 'ready',
+      text: `${pos} — ready. ${how} for $${cost}.`,
+    };
+  }
+
+  /** Persistent note slot for the flat-ride panel (success / blocked record). */
+  function flatGuidanceNote(
+    candidate: GridPos | null,
+    check: PlacementCheck | null,
+  ): GuidanceNote | null {
+    if (buildFlow.successNote !== null) {
+      return { kind: 'success', text: buildFlow.successNote };
+    }
+    if (buildFlow.missNote !== null) {
+      // A tap that missed the diorama keeps saying so until the next attempt
+      // or cancellation — build flows never fail silently.
+      return { kind: 'blocked', text: buildFlow.missNote };
+    }
+    if (buildFlow.blockedNote === null) return null;
+    const key = buildFlow.blockedKey;
+    if (key === null) {
+      // Cash note: keep it visible as the record of the refused attempt.
+      return { kind: 'blocked', text: buildFlow.blockedNote };
+    }
+    const sameSpot =
+      candidate !== null && candidate.x === key.x && candidate.z === key.z;
+    const stillBlocked =
+      check !== null && check.reason !== null && check.reason === key.reason;
+    // The live line already carries this exact block — hide the duplicate
+    // note until the candidate moves, becomes valid or the pointer leaves.
+    if (sameSpot && stillBlocked) return null;
+    return { kind: 'blocked', text: buildFlow.blockedNote };
+  }
+
+  /**
+   * UX-3 follow-up persistence rule for the booth rejection note (flat
+   * parity): the recorded rejection survives the pointer moving away, but is
+   * cleared by the next attempt (dispatchBoothAt), a validity change (the
+   * tile becomes legal, a different reason, or the facing rotates) or
+   * cancellation (exitBoothMode). The booth stage itself is never touched.
+   */
+  function refreshBoothBlockedNote(
+    candidate: GridPos | null,
+    check: PlacementCheck | null,
+  ): void {
+    if (buildFlow.boothBlockedNote === null) return;
+    const key = buildFlow.boothBlockedKey;
+    if (key === null) {
+      buildFlow.boothBlockedNote = null;
+      return;
+    }
+    // R / the Rotate button is an explicit act: a different facing than the
+    // one the rejection was recorded for invalidates the record.
+    if (key.rotation !== boothCurrentRotation()) {
+      buildFlow.boothBlockedNote = null;
+      buildFlow.boothBlockedKey = null;
+      return;
+    }
+    if (candidate === null) return; // pointer away: keep as the last record
+    const stillSame =
+      candidate.x === key.x &&
+      candidate.z === key.z &&
+      check !== null &&
+      check.reason !== null &&
+      check.reason === key.reason;
+    if (!stillSame) {
+      buildFlow.boothBlockedNote = null;
+      buildFlow.boothBlockedKey = null;
+    }
+  }
+
+  /** Live candidate line for the booth guidance panel. */
+  function boothGuidanceLine(
+    candidate: GridPos | null,
+    check: PlacementCheck | null,
+  ): GuidanceLine | null {
+    if (candidate === null || check === null) return null;
+    const pos = `${candidate.x}, ${candidate.z}`;
+    if (check.reason !== null) {
+      const text = describePlacementBlock(check.reason, 'booth');
+      return { state: 'blocked', text: `${pos} — ${text.message} ${text.action}` };
+    }
+    return {
+      state: 'ready',
+      text:
+        booth.step === 'entrance'
+          ? `${pos} — ready. Click to stage the entrance booth.`
+          : `${pos} — ready. Click to place both booths together.`,
+    };
+  }
+
+  /** Checklist stage for a finished track: null = no checklist needed. */
+  function coasterChecklistStage(): 'booths' | 'placed' | null {
+    const rideId = operations.rideId;
+    if (rideId === null || operations.phase !== 'closed' || operations.brokenDown) return null;
+    if (operations.entranceExit === null) return 'booths';
+    // Setup isn't an operations panel. A coaster that already opened is
+    // managed in the Ride Inspector, including after closing or repairing.
+    return operations.openedRideId === rideId ? null : 'placed';
+  }
+
+  let connectedPathCache: { revision: number; tiles: Set<number> } | null = null;
+
+  function connectedPathTiles(): Set<number> {
+    if (connectedPathCache?.revision !== world.revision) {
+      connectedPathCache = {
+        revision: world.revision,
+        tiles: computeReachable(world, world.getEntrance()),
+      };
+    }
+    return connectedPathCache.tiles;
+  }
+
+  function markedStarterPath(): GridPos | null {
+    if (connectedPathTiles().size > 1) return null;
+    const gate = world.getEntrance();
+    const gateLevel = world.getPathElevation(gate.x, gate.z);
+    const level = selection.pathElevation;
+    if (gateLevel === null || level !== gateLevel) return null;
+    for (const [dx, dz] of [[0, 1], [-1, 0], [1, 0], [0, -1]]) {
+      const x = gate.x + dx;
+      const z = gate.z + dz;
+      if (world.canPlacePathAt(x, z, level)) return { x, z };
+    }
+    return null;
+  }
+
+  let flatPathCache: {
+    detour: AccessPathDetour;
+    revision: number;
+    elevation: number;
+    check: PlacementCheck;
+    marked: GridPos | null;
+  } | null = null;
+
+  function wantsPath(reason: PlacementBlock | null): boolean {
+    return reason === 'missing-path' || reason === 'disconnected-path';
+  }
+
+  function getFlatPathGuide(detour: AccessPathDetour): NonNullable<typeof flatPathCache> {
+    const elevation = selection.pathElevation;
+    if (flatPathCache?.detour === detour && flatPathCache.revision === world.revision &&
+        flatPathCache.elevation === elevation) return flatPathCache;
+    const { anchor, type, rotation } = detour;
+    const check = isStallTool(type)
+      ? checkStallPlacement(world, anchor.x, anchor.z, type, rotation)
+      : checkFlatRidePlacement(world, anchor.x, anchor.z, type, rotation);
+    const access = [check.entranceAccess, check.exitAccess].filter((pos): pos is GridPos => pos !== null);
+    const marked = wantsPath(check.reason)
+      ? nextAccessPathTile(world, connectedPathTiles(), access, check.footprint, elevation)
+      : null;
+    flatPathCache = { detour, revision: world.revision, elevation, check, marked };
+    return flatPathCache;
+  }
+
+  function markedGuidePath(): GridPos | null {
+    if (flatPathDetour !== null) return getFlatPathGuide(flatPathDetour).marked;
+    const boothDetourActive = boothPathDetour !== null && boothPathDetour.rideId === operations.rideId;
+    return boothDetourActive || freePathToolActive() ? markedStarterPath() : null;
+  }
+
+  function isStallTool(tool: ExpansionBuildToolMode): tool is StallType {
+    return tool === 'burger' || tool === 'drinks' || tool === 'restroom';
+  }
+
+  function stallFlowActive(): boolean {
+    return isStallTool(selection.toolMode) && !booth.active && !selection.coasterActive && !isRidePovActive();
+  }
+
+  function stallBlockText(reason: PlacementBlock): string {
+    if (reason === 'missing-path') return 'The stall needs a path at its front. Choose Build a path after selecting the spot, or rotate the stall.';
+    const { message, action } = describePlacementBlock(reason, 'flat-ride');
+    return `${message} ${action}`;
+  }
+
+  /** Assemble one guidance frame (pure read of the live managers). */
+  function buildGuidanceState(): BuildGuidanceState {
+    if (
+      buildFlow.successNote !== null &&
+      performance.now() > buildFlow.successExpiresAt
+    ) {
+      buildFlow.successNote = null;
+    }
+    const tool = selection.toolMode;
+    if (tool === 'path' && flatPathDetour !== null) {
+      const detour = flatPathDetour;
+      const guide = getFlatPathGuide(detour);
+      const marked = guide.marked;
+      const cost = marked === null ? null : world.getPathBuildCost(marked.x, marked.z, selection.pathElevation);
+      const pathsReady = guide.check.reason === null;
+      const kind = detour.type;
+      const label = isStallTool(kind) ? STALL_LABELS[kind] : FLAT_RIDE_LABELS[kind];
+      const buildCost = isStallTool(kind) ? BUILD_TOOL_COSTS[kind] : FLAT_RIDE_BUILD_COSTS[kind];
+      return {
+        mode: 'flat',
+        flat: {
+          label,
+          cost: buildCost,
+          facing: GUIDANCE_FACING_NAMES[detour.rotation],
+          locked: false,
+          instruction: isStallTool(kind)
+            ? 'Connect the marked square at the stall’s front to the park gate. Keep the stall square clear.'
+            : 'Connect both marked access squares to the park gate. Keep the ride’s four squares clear.',
+          line: pathsReady
+            ? { state: 'ready', text: isStallTool(kind) ? 'The stall’s path is connected. Go back to build it.' : `Both paths are connected. Go back to build the ${label}.` }
+            : cost !== null && !economy.canAfford(cost)
+              ? { state: 'blocked', text: `The next path tile costs $${cost}. You need more cash.` }
+              : marked === null
+                ? { state: 'blocked', text: 'No route at this path height. Try another height or go back and move the ride.' }
+                : { state: 'ready', text: 'Keep choosing Place marked path until the guide says the route is connected.' },
+          note: null,
+          showBuild: cost !== null && economy.canAfford(cost),
+          buildLabel: `Place marked path — $${cost ?? 0}`,
+          offerPath: false,
+          pathDetour: true,
+        },
+        booth: null,
+      };
+    }
+    if (flatFlowActive() && isFlatRideToolValue(tool)) {
+      const candidate = flatCandidate();
+      const rotation = selection.buildRotation;
+      const check =
+        candidate === null
+          ? null
+          : checkFlatRidePlacement(world, candidate.x, candidate.z, tool, rotation);
+      refreshFlatBlockedNote(candidate, check);
+      return {
+        mode: 'flat',
+        flat: {
+          label: FLAT_RIDE_LABELS[tool],
+          cost: FLAT_RIDE_BUILD_COSTS[tool],
+          facing: GUIDANCE_FACING_NAMES[rotation],
+          locked: !research.isFlatRideUnlocked(tool),
+          instruction:
+            'Pick an empty, dry 2×2 tile — its marked access squares need paths ' +
+            'connected to the park gate. Choose a spot to get help building missing paths.',
+          line: flatGuidanceLine(tool, candidate, check),
+          note: flatGuidanceNote(candidate, check),
+          showBuild: buildFlow.touchCandidate !== null,
+          buildLabel: `Build — $${FLAT_RIDE_BUILD_COSTS[tool].toLocaleString('en-US')}`,
+          offerPath: buildFlow.blockedKey !== null && wantsPath(buildFlow.blockedKey.reason),
+          pathDetour: false,
+        },
+        booth: null,
+      };
+    }
+    if (isStallTool(tool) && stallFlowActive()) {
+      const tile = buildFlow.cursor ?? buildFlow.touchCandidate ?? hoverTile;
+      const cost = BUILD_TOOL_COSTS[tool];
+      const check = tile === null ? null : checkStallPlacement(world, tile.x, tile.z, tool, selection.buildRotation);
+      const line: GuidanceLine | null = check === null ? null : check.reason !== null
+        ? { state: 'blocked', text: stallBlockText(check.reason) }
+        : economy.canAfford(cost)
+          ? { state: 'ready', text: `Ready. Click to build for $${cost}.` }
+          : { state: 'blocked', text: `Not enough cash. This stall costs $${cost}.` };
+      return {
+        mode: 'flat', booth: null,
+        flat: {
+          label: STALL_LABELS[tool], cost, facing: GUIDANCE_FACING_NAMES[selection.buildRotation], locked: false,
+          instruction: 'Place the stall on empty ground with its arrow facing a path connected to the park gate.',
+          line,
+          note: stallFeedback?.text === line?.text ? null : stallFeedback,
+          showBuild: buildFlow.touchCandidate !== null,
+          buildLabel: `Build — $${cost}`,
+          offerPath: stallPathTarget?.rotation === selection.buildRotation,
+          pathDetour: false,
+        },
+      };
+    }
+    const stage = coasterChecklistStage();
+    if (!booth.active && stage === null) {
+      return { mode: null, flat: null, booth: null };
+    }
+    const rideOpen = operations.phase === 'open';
+    const pathDetour = !booth.active && stage === 'booths' && tool === 'path' &&
+      boothPathDetour !== null && boothPathDetour.rideId === operations.rideId;
+    const pathConnected = pathDetour && connectedPathTiles().size > 1;
+    const starterPath = pathDetour ? markedStarterPath() : null;
+    const starterCost = starterPath === null ? null :
+      world.getPathBuildCost(starterPath.x, starterPath.z, selection.pathElevation);
+    const candidate = booth.active
+      ? buildFlow.cursor ?? booth.hoverTile
+      : null;
+    const check = booth.active
+      ? boothPlacementCheck(candidate, boothCurrentRotation())
+      : null;
+    refreshBoothBlockedNote(candidate, check);
+    // "No suggestions" must never read as "near-track required": the panel
+    // explains the path rule instead (the simulation never needs booths next
+    // to the track — only a walkable, connected access tile in front).
+    const exhausted =
+      booth.active &&
+      booth.suggestions.length === 0 &&
+      builder.getNodes().length > 0;
+    let line: GuidanceLine | null;
+    let note: GuidanceNote | null;
+    if (pathDetour) {
+      line = pathConnected
+        ? { state: 'ready', text: 'Path connected to the park gate. Go back to choose your booth spots.' }
+        : starterCost !== null && !economy.canAfford(starterCost)
+          ? { state: 'blocked', text: `The marked path tile costs $${starterCost}. You need more cash.` }
+          : starterPath !== null
+            ? { state: 'ready', text: 'Start with the marked square next to the gate.' }
+            : { state: 'idle', text: 'Place a path directly beside the gate at the same height.' };
+      note = hoverTile !== null && !pathConnected &&
+        !world.canPlacePathAt(hoverTile.x, hoverTile.z, selection.pathElevation)
+        ? { kind: 'blocked', text: describePathPlacementBlock(hoverTile.x, hoverTile.z, selection.pathElevation) ?? 'Try an empty square beside the gate.' }
+        : null;
+    } else if (!booth.active) {
+      line =
+        stage === 'placed'
+          ? {
+              state: 'ready',
+              text: 'Both booths are placed — press Open ride when ready.',
+            }
+          : {
+              state: 'idle',
+              text: 'Track finished — add the entrance and exit booths next.',
+            };
+      note = null;
+    } else {
+      line = boothGuidanceLine(candidate, check);
+      note = exhausted
+        ? buildFlow.boothBlockedNote !== null
+          ? // The player's most recent rejection outranks the generic
+            // path-rule note — it is cleared by the next attempt, a
+            // validity change or cancellation (flat-ride parity).
+            candidate !== null &&
+              buildFlow.boothBlockedKey !== null &&
+              candidate.x === buildFlow.boothBlockedKey.x &&
+              candidate.z === buildFlow.boothBlockedKey.z
+            ? null // the live line already carries this exact block
+            : { kind: 'blocked', text: buildFlow.boothBlockedNote }
+          : {
+              kind: 'blocked',
+              text:
+                'No suggested spots nearby — booths do not need to touch the track. ' +
+                'Build a path connected to the park gate, then place a booth facing it.',
+            }
+        : booth.step === 'exit' && booth.entrancePos !== null
+          ? {
+              kind: 'success',
+              text: `Entrance staged at ${booth.entrancePos.x}, ${booth.entrancePos.z} — it stays visible until the exit is placed.`,
+            }
+          : buildFlow.boothBlockedNote !== null
+            ? candidate !== null &&
+                buildFlow.boothBlockedKey !== null &&
+                candidate.x === buildFlow.boothBlockedKey.x &&
+                candidate.z === buildFlow.boothBlockedKey.z
+              ? // The live line already carries this exact block — hide the
+                // duplicate until the pointer moves or the tile is fixed.
+                null
+              : { kind: 'blocked', text: buildFlow.boothBlockedNote }
+            : buildFlow.missNote !== null
+              ? { kind: 'blocked', text: buildFlow.missNote }
+              : null;
+    }
+    return {
+      mode: 'booth',
+      flat: null,
+      booth: {
+        active: booth.active,
+        stage: operations.entranceExit !== null ? 'placed' : 'booths',
+        step: booth.step,
+        entrancePos: booth.entrancePos,
+        suggestions: booth.active ? booth.suggestions : [],
+        suggestionsExhausted: exhausted,
+        pathDetour,
+        starterPathLabel: starterCost !== null && economy.canAfford(starterCost)
+          ? `Place marked path — $${starterCost}`
+          : null,
+        canOpen: operations.canOpen(),
+        rideOpen,
+        line,
+        note,
+      },
+    };
+  }
+
+  /** Per-frame guidance panel update (change-cached inside the component). */
+  function updateBuildGuidance(): void {
+    // UX-3: staged-entrance revalidation + suggestion staleness poll cheaply
+    // per frame (both no-op without a map change or an active staging).
+    revalidateBoothStage();
+    if (booth.active && world.revision !== boothSuggestionRevision) {
+      refreshBoothSuggestions();
+    }
+    const state = buildGuidanceState();
+    guidanceMount.toggleAttribute('data-path-detour', state.booth?.pathDetour === true || state.flat?.pathDetour === true);
+    buildGuidance.update(state);
+  }
+
+  /** Signature of the last pushed preview ghost (skip identical frames). */
+  let previewSignature: string | null = null;
+
+  /**
+   * Build the renderer's preview view for the current flow (null clears).
+   * The SAME `PlacementCheck` objects the commit path uses — preview and
+   * commit can never disagree.
+   */
+  function currentPlacementPreview(): PlacementPreviewView | null {
+    if (isRidePovActive()) return null;
+    const tool = selection.toolMode;
+    if (tool === 'path' && flatPathDetour !== null) {
+      const { type, anchor, rotation } = flatPathDetour;
+      const { check, marked } = getFlatPathGuide(flatPathDetour);
+      return {
+        candidate: { kind: type, anchor, rotation, check, valid: check.reason === null },
+        suggestions: marked === null ? [] : [marked],
+      };
+    }
+    if (
+      isFlatRideToolValue(tool) &&
+      !booth.active &&
+      !selection.coasterActive
+    ) {
+      const candidate = flatCandidate();
+      if (candidate === null) return null;
+      const rotation = selection.buildRotation;
+      const check = checkFlatRidePlacement(
+        world,
+        candidate.x,
+        candidate.z,
+        tool,
+        rotation,
+      );
+      const valid =
+        check.reason === null &&
+        research.isFlatRideUnlocked(tool) &&
+        economy.canAfford(FLAT_RIDE_BUILD_COSTS[tool]);
+      return {
+        candidate: { kind: tool, anchor: candidate, rotation, check, valid },
+      };
+    }
+    if (isStallTool(tool) && stallFlowActive()) {
+      const anchor = buildFlow.cursor ?? buildFlow.touchCandidate ?? hoverTile;
+      if (anchor === null) return null;
+      const rotation = selection.buildRotation;
+      const check = checkStallPlacement(world, anchor.x, anchor.z, tool, rotation);
+      return { candidate: { kind: tool, anchor, rotation, check,
+        valid: check.reason === null && economy.canAfford(BUILD_TOOL_COSTS[tool]) } };
+    }
+    if (booth.active) {
+      const candidate = buildFlow.cursor ?? booth.hoverTile;
+      const rotation = boothCurrentRotation();
+      const staged =
+        booth.step === 'exit' && booth.entrancePos !== null
+          ? { pos: booth.entrancePos, rotation: booth.entranceRotation }
+          : undefined;
+      const check =
+        candidate === null
+          ? null
+          : checkBoothPlacement(world, candidate, rotation, staged);
+      const suggestions = booth.suggestions.map((s) => s.pos);
+      if (
+        candidate === null &&
+        staged === undefined &&
+        suggestions.length === 0
+      ) {
+        return null;
+      }
+      return {
+        candidate:
+          candidate !== null && check !== null
+            ? {
+                kind:
+                  booth.step === 'entrance'
+                    ? 'entrance-booth'
+                    : 'exit-booth',
+                anchor: candidate,
+                rotation,
+                check,
+                valid: check.reason === null,
+              }
+            : null,
+        stagedEntrance: staged,
+        suggestions,
+      };
+    }
+    return null;
+  }
+
+  function updatePlacementPreview(): void {
+    const view = currentPlacementPreview();
+    const signature = view === null ? '' : JSON.stringify(view);
+    if (signature === previewSignature) return;
+    previewSignature = signature;
+    scene.setPlacementPreview(view);
+  }
+
+  /** UX-3: arrow keys move the map cursor inside a guided build flow. */
+  const ARROW_KEY_CODES = new Set([
+    'ArrowUp',
+    'ArrowDown',
+    'ArrowLeft',
+    'ArrowRight',
+  ]);
+
+  function buildCursorFlowActive(): boolean {
+    return !isRidePovActive() && (booth.active || flatFlowActive() || stallFlowActive());
+  }
+
+  /** Move (or seed) the keyboard map cursor; false outside a build flow. */
+  function moveBuildCursor(code: string): boolean {
+    if (!buildCursorFlowActive()) return false;
+    let cursor = buildFlow.cursor;
+    if (cursor === null) {
+      // Seed from the live candidate (booth hover / flat candidate), else the
+      // park-gate plaza — a predictable, on-screen starting point.
+      const seed =
+        booth.hoverTile ??
+        (booth.active ? null : stallFlowActive() ? hoverTile : flatCandidate()) ??
+        { x: PARK_ENTRANCE.x, z: Math.min(PARK_ENTRANCE.z + 2, world.height - 1) };
+      cursor = { x: seed.x, z: seed.z };
+    } else {
+      const dx = code === 'ArrowLeft' ? -1 : code === 'ArrowRight' ? 1 : 0;
+      const dz = code === 'ArrowUp' ? -1 : code === 'ArrowDown' ? 1 : 0;
+      cursor = {
+        x: Math.min(Math.max(cursor.x + dx, 0), world.width - 1),
+        z: Math.min(Math.max(cursor.z + dz, 0), world.height - 1),
+      };
+    }
+    buildFlow.cursor = cursor;
+    return true;
+  }
+
+  /** Enter/NumpadEnter confirms the cursor tile inside a build flow. */
+  function confirmBuildCursor(): boolean {
+    if (buildFlow.cursor === null || !buildCursorFlowActive()) return false;
+    const cursor = buildFlow.cursor;
+    if (booth.active) {
+      dispatchBoothAt(cursor.x, cursor.z);
+      return true;
+    }
+    const tool = selection.toolMode;
+    if (isFlatRideToolValue(tool)) {
+      dispatchFlatRideAt(cursor.x, cursor.z, tool);
+      return true;
+    }
+    if (isStallTool(tool)) {
+      dispatchStallTool(cursor.x, cursor.z, tool);
+      return true;
+    }
+    return false;
+  }
+
+  // --- UX-3: guidance panel instance (handlers only touch hoisted fns) -------
+  const buildGuidance = new BuildGuidance(guidanceMount, {
+    onRotateRequested: () => {
+      if (booth.active) {
+        rotateBoothStep();
+        return;
+      }
+      if (flatFlowActive() || stallFlowActive()) cycleBuildRotation();
+    },
+    onCancelRequested: () => {
+      if (stallFlowActive()) {
+        stallFeedback = null;
+        stallPathTarget = null;
+        buildFlow.touchCandidate = null;
+        buildFlow.cursor = null;
+        return;
+      }
+      if (booth.active) {
+        exitBoothMode();
+        buildFlow.cursor = null;
+        buildFlow.missNote = null;
+        announceAfterHud('Booth placement cancelled.');
+        return;
+      }
+      if (
+        buildFlow.cursor !== null ||
+        buildFlow.touchCandidate !== null ||
+        buildFlow.blockedNote !== null ||
+        buildFlow.missNote !== null
+      ) {
+        buildFlow.cursor = null;
+        buildFlow.touchCandidate = null;
+        buildFlow.blockedNote = null;
+        buildFlow.blockedKey = null;
+        buildFlow.missNote = null;
+        announceAfterHud('Build preview cleared.');
+      }
+    },
+    onConfirmBuildRequested: () => {
+      if (selection.toolMode === 'path') {
+        const starter = markedGuidePath();
+        if (starter !== null) dispatchPathTool(starter.x, starter.z);
+        return;
+      }
+      const candidate = buildFlow.touchCandidate;
+      const tool = selection.toolMode;
+      if (candidate === null) return;
+      if (isStallTool(tool)) dispatchStallTool(candidate.x, candidate.z, tool);
+      else if (isFlatRideToolValue(tool)) dispatchFlatRideAt(candidate.x, candidate.z, tool);
+    },
+    onSuggestionPicked: (index) => {
+      if (!booth.active) return;
+      const suggestion = booth.suggestions[index];
+      if (suggestion === undefined) return;
+      if (booth.step === 'entrance') {
+        booth.entranceRotation = suggestion.rotation;
+      } else {
+        booth.exitRotation = suggestion.rotation;
+      }
+      dispatchBoothAt(suggestion.pos.x, suggestion.pos.z);
+    },
+    onStartBoothsRequested: () => {
+      enterBoothMode();
+    },
+    onBuildPathRequested: () => {
+      const key = buildFlow.blockedKey;
+      if (flatFlowActive() && key !== null && wantsPath(key.reason)) {
+        flatPathDetour = { type: key.type, anchor: { x: key.x, z: key.z }, rotation: key.rotation };
+        selectTool('path');
+        syncPathDeckToEntrance();
+        hoverTile = null;
+        announceAfterHud('Path tool on. Place the marked path squares to connect both ride doors.');
+        return;
+      }
+      if (stallFlowActive() && stallPathTarget?.rotation === selection.buildRotation) {
+        flatPathDetour = stallPathTarget;
+        selectTool('path');
+        syncPathDeckToEntrance();
+        announceAfterHud('Path tool on. Place the marked squares to connect the stall.');
+        return;
+      }
+      const rideId = operations.rideId;
+      if (!booth.active || rideId === null) return;
+      boothPathDetour = {
+        rideId,
+        entrancePos: booth.entrancePos,
+        entranceRotation: booth.entranceRotation,
+        exitRotation: booth.exitRotation,
+      };
+      selectTool('path');
+      syncPathDeckToEntrance();
+      hoverTile = null;
+      announceAfterHud('Path tool on. Start with the marked square next to the park gate.');
+    },
+    onBackToCoasterSetupRequested: () => {
+      if (flatPathDetour !== null) {
+        const detour = flatPathDetour;
+        selectTool(detour.type);
+        selection.buildRotation = detour.rotation;
+        if (isStallTool(detour.type)) buildFlow.touchCandidate = detour.anchor;
+        else stageFlatRideCandidate(detour.anchor.x, detour.anchor.z);
+        return;
+      }
+      const detour = boothPathDetour;
+      if (detour === null || detour.rideId !== operations.rideId) return;
+      selectTool('inspect');
+      enterBoothMode();
+      if (!booth.active) return;
+      booth.entranceRotation = detour.entranceRotation;
+      booth.exitRotation = detour.exitRotation;
+      if (detour.entrancePos !== null) {
+        if (checkBoothPlacement(world, detour.entrancePos, detour.entranceRotation).reason === null) {
+          booth.entrancePos = detour.entrancePos;
+          booth.step = 'exit';
+          announceAfterHud('Entrance kept. Choose a spot for the exit booth.');
+        } else {
+          announceAfterHud('The old entrance spot is no longer available. Choose a new entrance.');
+        }
+      }
+      refreshBoothSuggestions();
+    },
+    onOpenRideRequested: () => {
+      if (operations.open()) return; // success announced via phase transitions
+      announceAfterHud(
+        'The ride cannot open yet — close a circuit and place both connected booths first.',
+      );
+    },
+  });
+
+  // --- UX-3 e2e seam: deterministic tile → screen projection -----------------
+  // Gated behind `?e2e` (Playwright specs opt in via the URL): projects a map
+  // tile centre through the LIVE perspective camera so tests can click exact
+  // tiles without hard-coded screen coordinates. Production URLs never expose
+  // it. Read-only: mutates nothing.
+  if (new URLSearchParams(window.location.search).has('e2e')) {
+    const projected = new THREE.Vector3();
+    (window as unknown as { __coasterforge?: unknown }).__coasterforge = {
+      projectTile(x: number, z: number, heightOffset = 0): { x: number; y: number } | null {
+        const tileX = Math.floor(x);
+        const tileZ = Math.floor(z);
+        if (!world.isInBounds(tileX, tileZ)) return null;
+        const centre = world.tileToWorld(tileX, tileZ);
+        projected.set(centre.x + x - tileX, centre.y + heightOffset, centre.z + z - tileZ);
+        projected.project(camera.perspective);
+        const rect = canvas.getBoundingClientRect();
+        return {
+          x: rect.left + ((projected.x + 1) / 2) * rect.width,
+          y: rect.top + ((1 - projected.y) / 2) * rect.height,
+        };
+      },
+    };
   }
 
   const hud = new HudOverlay(
@@ -1143,7 +2351,12 @@ function bootstrap(): void {
         selection.coasterActive = active;
         // Post-M10 QA: the builder floats over the map centre; collapse the
         // inspector card to its pill while it is open so neither hides the other.
-        if (active) inspector.collapse();
+        if (active) {
+          inspector.collapse();
+          // Start with a ready-made circuit in an empty park. Reopening an
+          // existing build keeps the manual tools and never replaces track.
+          selection.builderTab = builder.getNodes().length === 0 ? 'blueprints' : 'pieces';
+        }
         if (booth.active) exitBoothMode();
         if (!active) {
           hoverPreview = null;
@@ -1818,6 +3031,8 @@ function bootstrap(): void {
     scene.setThemePalette(scenario.themePalette);
     selection.selectedFlatRideId = null;
     if (booth.active) exitBoothMode();
+    // UX-3: the previous park's guided-build state never leaks in.
+    resetBuildFlowState();
     selection.coasterActive = false;
     hoverPreview = null;
     coasterIssue = null;
@@ -1868,6 +3083,8 @@ function bootstrap(): void {
     // success — a failed start mutates nothing and keeps the player's state).
     selection.selectedFlatRideId = null;
     if (booth.active) exitBoothMode();
+    // UX-3: the park was rebuilt — drop any guided-build cursor/staging/notes.
+    resetBuildFlowState();
     selection.coasterActive = false;
     hoverPreview = null;
     coasterIssue = null;
@@ -1933,6 +3150,7 @@ function bootstrap(): void {
    * the phase-transition detector below (no duplicate announcements here).
    */
   function releaseRideBeforeTrackRemoval(): void {
+    boothPathDetour = null;
     if (booth.active) exitBoothMode();
     if (operations.phase !== 'closed') {
       operations.close();
@@ -2123,6 +3341,34 @@ function bootstrap(): void {
     return null;
   }
 
+  const PATH_GAP_HINT = 'This path isn’t connected to the park gate yet. Fill the gap with tiles that touch side to side.';
+
+  function pathReachesGate(x: number, z: number): boolean {
+    return connectedPathTiles().has(z * world.width + x);
+  }
+
+  function freePathToolActive(): boolean {
+    return selection.toolMode === 'path' && !selection.coasterActive &&
+      !booth.active && boothPathDetour === null && flatPathDetour === null;
+  }
+
+  function pathCoachText(): string | null {
+    if (!freePathToolActive()) return null;
+    if (disconnectedPath !== null && !pathReachesGate(disconnectedPath.x, disconnectedPath.z)) return PATH_GAP_HINT;
+    return markedStarterPath() !== null
+      ? 'Start at the marked square beside the park gate. Click one square at a time.'
+      : 'Extend a path from the park gate. Click squares that touch side to side, not corner to corner.';
+  }
+
+  function announceBuiltPath(x: number, z: number, message: string): void {
+    if (freePathToolActive() && !pathReachesGate(x, z)) {
+      disconnectedPath = { x, z };
+      hud.announce(`${message} ${PATH_GAP_HINT}`);
+    } else {
+      hud.announce(message);
+    }
+  }
+
   function dispatchPathTool(x: number, z: number): void {
     // M10 T10.3: explicit-elevation path placement — the deck target level
     // (PageUp/PageDown or the dock −/+) decides WHERE the node sits; the
@@ -2150,7 +3396,7 @@ function bootstrap(): void {
         return;
       }
       if (economy.spend(legacyCost, 'build', 'Build footpath')) {
-        hud.announce(`Footpath built at ${x}, ${z} for $${legacyCost}.`);
+        announceBuiltPath(x, z, `Footpath built at ${x}, ${z} for $${legacyCost}.`);
       }
       return;
     }
@@ -2178,34 +3424,37 @@ function bootstrap(): void {
       return;
     }
     if (economy.spend(cost, 'build', 'Build footpath')) {
-      hud.announce(
-        `Footpath deck L${elevation} built at ${x}, ${z} for $${cost}.`,
-      );
+      announceBuiltPath(x, z, `Footpath deck L${elevation} built at ${x}, ${z} for $${cost}.`);
     }
   }
 
   function dispatchStallTool(x: number, z: number, type: StallType): void {
     const cost = BUILD_TOOL_COSTS[type];
     const rotation = selection.buildRotation;
-    if (!park.canPlaceStall(x, z, type, rotation)) {
-      hud.announce(
-        'Stalls need an empty dry tile with a connected path in front.',
-      );
+    const reject = (text: string): void => {
+      stallFeedback = { kind: 'blocked', text };
+      announceAfterHud(text);
+    };
+    const { reason } = checkStallPlacement(world, x, z, type, rotation);
+    stallPathTarget = wantsPath(reason) ? { type, anchor: { x, z }, rotation } : null;
+    if (reason !== null) {
+      reject(stallBlockText(reason));
       return;
     }
     if (!economy.canAfford(cost)) {
-      hud.announce(`Not enough cash — a stall costs $${cost}.`);
+      reject(`Not enough cash — a stall costs $${cost}.`);
       return;
     }
     const stall = park.placeStall(x, z, type, rotation);
     if (!stall) {
-      hud.announce('Could not place the stall there.');
+      reject('Could not place the stall there.');
       return;
     }
     if (economy.spend(cost, 'build', `Build ${STALL_LABELS[type]} stall`)) {
-      hud.announce(
-        `${STALL_LABELS[type]} stall built at ${x}, ${z} facing ${FACING_NAMES[rotation]} for $${cost}.`,
-      );
+      buildFlow.touchCandidate = null;
+      const text = `${STALL_LABELS[type]} stall built at ${x}, ${z} facing ${FACING_NAMES[rotation]} for $${cost}.`;
+      stallFeedback = { kind: 'success', text };
+      announceAfterHud(text);
     }
   }
 
@@ -2271,6 +3520,16 @@ function bootstrap(): void {
       selection.selectedFlatRideId = null;
       return;
     }
+    inspectFlatRide(ride.id);
+  }
+
+  function inspectFlatRide(id: number): void {
+    const ride = flatRides.getFlatRide(id);
+    if (ride === null) return;
+    selection.selectedGuestId = null;
+    // A direct click is an explicit request to inspect, even if the player
+    // previously collapsed the card or is selecting the same ride again.
+    inspector.reveal();
     if (selection.selectedFlatRideId === ride.id) return;
     selection.selectedFlatRideId = ride.id;
     // M8 T8.3: smooth camera focus on the selected flat ride (2×2 centre).
@@ -2293,24 +3552,34 @@ function bootstrap(): void {
     }
     const cost = FLAT_RIDE_BUILD_COSTS[type];
     const rotation = selection.buildRotation;
-    if (!flatRides.canPlaceFlatRide(x, z, type, rotation)) {
-      hud.announce(
-        `A ${FLAT_RIDE_LABELS[type]} needs a flat 2×2 footprint with connected path ` +
-          'access — try another spot or rotate with R.',
+    // UX-3: ONE diagnostic source (the same check as the renderer ghost and
+    // the guidance line) — a rejected click leaves the tool active, records
+    // the specific reason persistently (until the next attempt, a validity
+    // change or cancellation) and never charges.
+    const check = checkFlatRidePlacement(world, x, z, type, rotation);
+    if (check.reason !== null) {
+      const text = describePlacementBlock(check.reason, 'flat-ride');
+      recordFlatBlockNote(type, x, z, rotation, check);
+      announceAfterHud(
+        `A ${FLAT_RIDE_LABELS[type]} was not placed — ${text.message} ${text.action}`,
       );
       return;
     }
     if (!economy.canAfford(cost)) {
-      hud.announce(
+      buildFlow.blockedNote =
+        `Not enough cash — a ${FLAT_RIDE_LABELS[type]} costs $${cost}. ` +
+        'Guests pay in as the park runs; try again once the cash is there.';
+      buildFlow.blockedKey = null;
+      announceAfterHud(
         `Not enough cash — a ${FLAT_RIDE_LABELS[type]} costs $${cost}.`,
       );
       return;
     }
     const ride = flatRides.placeFlatRide(x, z, type, rotation);
     if (ride === null) {
-      // canPlaceFlatRide passed but placement still refused (defensive):
+      // The check passed but placement still refused (defensive):
       // no money moved, nothing to roll back.
-      hud.announce(
+      announceAfterHud(
         `Could not place the ${FLAT_RIDE_LABELS[type]} there — try another spot.`,
       );
       return;
@@ -2318,7 +3587,16 @@ function bootstrap(): void {
     if (
       economy.spend(cost, 'build', `Build ${FLAT_RIDE_LABELS[type]}`)
     ) {
-      hud.announce(
+      // UX-3: visible success confirmation — the blocked record never
+      // survives a successful placement and the touch staging is consumed.
+      buildFlow.blockedNote = null;
+      buildFlow.blockedKey = null;
+      buildFlow.touchCandidate = null;
+      buildFlow.successNote =
+        `${FLAT_RIDE_LABELS[type]} built at ${x}, ${z} facing ` +
+        `${FACING_NAMES[rotation]} for $${cost}.`;
+      buildFlow.successExpiresAt = performance.now() + FLAT_SUCCESS_NOTE_MS;
+      announceAfterHud(
         `${FLAT_RIDE_LABELS[type]} built at ${x}, ${z} facing ` +
           `${FACING_NAMES[rotation]} for $${cost}. ` +
           'Inspect it to set the ticket price.',
@@ -2571,6 +3849,21 @@ function bootstrap(): void {
       }
       return;
     }
+    // --- UX-3: guided-build keyboard flow ------------------------------------
+    // Arrow keys move the map cursor while a flat-ride tool or booth
+    // placement owns the map pointer; Enter confirms the cursor tile. Every
+    // other key keeps its existing meaning (WASD pan, Q/E rotate, …).
+    if (ARROW_KEY_CODES.has(event.code)) {
+      if (moveBuildCursor(event.code)) event.preventDefault();
+      return;
+    }
+    if (event.code === 'Enter' || event.code === 'NumpadEnter') {
+      // Enter on a focused button belongs to that button (native activation)
+      // — the global confirm only runs outside controls.
+      if (target !== null && target.tagName === 'BUTTON') return;
+      if (confirmBuildCursor()) event.preventDefault();
+      return;
+    }
     // --- M10 T10.3: Space pause/resume + 1/2/3 brush + PgUp/PgDn deck -------
     if (event.code === 'Space' && !event.repeat) {
       // Space/Enter on a focused button belongs to that button (native
@@ -2645,7 +3938,25 @@ function bootstrap(): void {
       }
       if (booth.active) {
         exitBoothMode();
+        buildFlow.cursor = null;
         announceAfterHud('Booth placement cancelled.');
+        return;
+      }
+      // UX-3: Esc first cancels the guided build flow (map cursor, touch
+      // staging, persistent blocked note, miss feedback) before the selection
+      // chain — same semantics as the panel's Cancel button.
+      if (
+        buildFlow.cursor !== null ||
+        buildFlow.touchCandidate !== null ||
+        buildFlow.blockedNote !== null ||
+        buildFlow.missNote !== null
+      ) {
+        buildFlow.cursor = null;
+        buildFlow.touchCandidate = null;
+        buildFlow.blockedNote = null;
+        buildFlow.blockedKey = null;
+        buildFlow.missNote = null;
+        announceAfterHud('Build preview cleared.');
         return;
       }
       if (selection.selectedGuestId !== null) {
@@ -2805,9 +4116,25 @@ function bootstrap(): void {
     if (
       selection.toolMode === 'raise' ||
       selection.toolMode === 'lower' ||
-      selection.toolMode === 'path'
+      selection.toolMode === 'path' ||
+      stallFlowActive()
     ) {
       hoverTile = scene.pickTile(event.clientX, event.clientY);
+    }
+    // UX-3: flat-ride hover candidate — mouse/pen hover previews the ghost
+    // and the guidance line; touch never hovers (the tap stages the
+    // candidate on pointerup so it previews before charging).
+    if (
+      isFlatRideToolValue(selection.toolMode) &&
+      !booth.active &&
+      !selection.coasterActive &&
+      !isRidePovActive()
+    ) {
+      flatHover =
+        event.pointerType === 'touch'
+          ? null
+          : scene.pickTile(event.clientX, event.clientY);
+      return;
     }
     // Booth placement hover: guidance-row validity for the staged tile pair;
     // otherwise the coaster hover ghost (no-ops when the builder is inactive
@@ -2835,9 +4162,13 @@ function bootstrap(): void {
     // anchor/preview so it disappears when the pointer leaves the diorama.
     blueprintAnchor = null;
     blueprintPreview = null;
+    // UX-3: the flat-ride hover candidate and booth hover tile follow the
+    // pointer — both vanish when it leaves the diorama.
+    flatHover = null;
     if (booth.active) {
       booth.hoverValid = false;
       booth.hoverBlocked = null;
+      booth.hoverTile = null;
     }
   });
 
@@ -2886,9 +4217,51 @@ function bootstrap(): void {
         selectGuest(guestId);
         return;
       }
+      if (!booth.active && !selection.coasterActive && !isRidePovActive()) {
+        const rideId = scene.pickFlatRide(event.clientX, event.clientY);
+        if (rideId !== null) {
+          inspectFlatRide(rideId);
+          return;
+        }
+      }
     }
     const tile = scene.pickTile(event.clientX, event.clientY);
-    if (!tile) return; // clicked off the diorama
+    if (!tile) {
+      if (stallFlowActive()) {
+        stallFeedback = { kind: 'blocked', text: MISS_TAP_NOTE };
+        announceAfterHud(MISS_TAP_NOTE);
+        return;
+      }
+      // UX-3: build flows never fail silently — a tap that misses the
+      // diorama says so visibly (persistent guidance note) AND in the live
+      // region; the tool stays active (inspect taps stay quiet by design).
+      if (booth.active || isFlatRideToolValue(selection.toolMode)) {
+        buildFlow.missNote = MISS_TAP_NOTE;
+        buildFlow.blockedNote = null;
+        buildFlow.blockedKey = null;
+        buildFlow.boothBlockedNote = null;
+        buildFlow.boothBlockedKey = null;
+        announceAfterHud(MISS_TAP_NOTE);
+      }
+      return; // clicked off the diorama
+    }
+    // A resolved tap supersedes any earlier miss feedback.
+    if (booth.active || isFlatRideToolValue(selection.toolMode)) {
+      buildFlow.missNote = null;
+    }
+    // UX-3 touch flow: a tap previews before charging — stage the candidate
+    // (ghost + guidance line + Build button) and let Build confirm. Mouse and
+    // pen taps place directly.
+    if (
+      event.pointerType === 'touch' &&
+      isFlatRideToolValue(selection.toolMode) &&
+      !booth.active &&
+      !selection.coasterActive &&
+      !isRidePovActive()
+    ) {
+      stageFlatRideCandidate(tile.x, tile.z);
+      return;
+    }
     dispatchToolAt(tile.x, tile.z);
   });
 
@@ -3127,6 +4500,7 @@ function bootstrap(): void {
       refreshBlueprintPreview();
     }
     const hudState: HudCoasterState = {
+      pathCoach: pathCoachText(),
       cash: economy.cash,
       guests: guests.guestCount,
       simSpeed: selection.simSpeed,
@@ -3268,6 +4642,11 @@ function bootstrap(): void {
     // M7 T7.3: research drawer reads the live ResearchView (no-op while
     // hidden; change-cached DOM writes while open).
     researchPanel.update(research);
+    // UX-3: guidance panel + placement preview ghost (both change-cached;
+    // the preview and the panel read the same PlacementCheck the commit path
+    // uses, so what you see is exactly what you get).
+    updateBuildGuidance();
+    updatePlacementPreview();
     scene.update(frameDt);
 
     requestAnimationFrame(frame);

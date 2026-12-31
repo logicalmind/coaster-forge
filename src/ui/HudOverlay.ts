@@ -125,6 +125,8 @@ export interface HudCoasterState
   coaster: HudCoasterPickerState;
   /** Expected next placement for an open non-empty chain; null when empty/closed. */
   readonly placementHint: TrackPlacementHint | null;
+  /** Contextual instructions for the free path tool, separate from detours. */
+  readonly pathCoach: string | null;
   /** Current invalid-placement reason (hover preview or last refused click), or null. */
   readonly placementError: TrackPlacementError | null;
   /**
@@ -654,6 +656,7 @@ export class HudOverlay {
   /** M7 T7.3: cached rendered objective pill (change-cached DOM writes). */
   private lastScenarioKey: string | null = null;
   private lastTool: ExpansionBuildToolMode | null = null;
+  private readonly pathCoach = document.createElement('p');
   // M10 T10.3 change caches (brush size / deck level / group visibility /
   // admission-fee tooltip).
   private lastTerrainBrush: TerrainBrushSize | null = null;
@@ -1357,7 +1360,9 @@ export class HudOverlay {
     hint.innerHTML =
       '<kbd>W A S D</kbd> or right-drag pan &nbsp;·&nbsp; <kbd>Q</kbd>/<kbd>E</kbd> rotate camera &nbsp;·&nbsp; scroll or pinch to zoom &nbsp;·&nbsp; <kbd>Space</kbd> pause &nbsp;·&nbsp; <kbd>R</kbd> rotate build &nbsp;·&nbsp; <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> terrain brush size &nbsp;·&nbsp; <kbd>PgUp</kbd>/<kbd>PgDn</kbd> path deck height &nbsp;·&nbsp; Inspect a flat ride or guest &nbsp;·&nbsp; <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo track &nbsp;·&nbsp; <kbd>Esc</kbd> exit coaster / booths / cards';
 
-    bottom.replaceChildren(bar, hint);
+    this.pathCoach.className = 'hud-path-coach';
+    this.pathCoach.hidden = true;
+    bottom.replaceChildren(bar, this.pathCoach, hint);
     return {
       toolButtons: buttons,
       rotationValue,
@@ -1774,6 +1779,9 @@ export class HudOverlay {
    * region is only written for discrete tool/speed/orientation/piece switches.
    */
   update(state: HudCoasterState): void {
+    const coachText = state.pathCoach ?? '';
+    this.pathCoach.hidden = coachText === '';
+    if (this.pathCoach.textContent !== coachText) this.pathCoach.textContent = coachText;
     if (state.cash !== this.lastCash) {
       this.lastCash = state.cash;
       this.cashValue.textContent = formatCash(state.cash);
@@ -1909,7 +1917,7 @@ export class HudOverlay {
           guideState = 'info';
         } else if (state.activeBlueprintId === null) {
           guideText =
-            'Choose a blueprint below, then hover the park to preview it. R rotates; click a tile to build.';
+            'Build a complete coaster: choose a blueprint below, then point at the park to preview it. Use Track pieces to build your own.';
           guideState = 'info';
         } else if (status === null) {
           guideText =
@@ -1936,7 +1944,7 @@ export class HudOverlay {
       } else if (state.placementHint !== null) {
         const hint = state.placementHint;
         const face = ROTATION_FACES[hint.heading];
-        guideText = `Next: tile ${hint.x}, ${hint.z} · facing ${face.compass} ${hint.heading}° · height ${hint.y.toFixed(1)}`;
+        guideText = `Place the next piece on the marked square (${hint.x}, ${hint.z}) · facing ${face.compass} · height ${hint.y.toFixed(1)}`;
         guideState = 'info';
       } else {
         guideText = 'Choose a heading with R, then click a tile to place the first station piece.';

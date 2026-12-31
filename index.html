@@ -100,6 +100,17 @@
            wrapper keeps the pointer passthrough, only the card accepts input. -->
       <div id="tutorial-root" class="hud hud--tutorial"></div>
 
+      <!-- Milestone "Guided Ride Building" (UX-3): persistent, non-modal
+           build guidance — flat-ride cost/facing/instruction with the live
+           ✓/✗ candidate line and the touch Build confirm, the coaster
+           "1. Add entrance → 2. Add exit → 3. Open ride" checklist with
+           suggested-spot chips, and the Rotate / Cancel quick controls.
+           Positioned above the dock, centered; hidden outside the guided
+           flows. Built by src/ui/BuildGuidance.ts; the wrapper keeps the
+           pointer passthrough, only the panel accepts input. Mounted after
+           every other HUD root so legacy toolbar order stays untouched. -->
+      <div id="build-guidance-root" class="hud hud--build-guidance"></div>
+
       <!-- Polite live region for discrete announcements (tool/speed changes,
            rejected edits). Never written every frame. -->
       <p

@@ -449,7 +449,8 @@ body {
 
 /* --- Control hints (informational, never blocks input) -------------------- */
 
-.hud-hint {
+.hud-hint,
+.hud-path-coach {
   pointer-events: none;
   margin: 0;
   padding: 4px 10px;
@@ -458,6 +459,16 @@ body {
   color: var(--text-muted);
   font-size: 12px;
   text-align: center;
+}
+
+.hud-path-coach {
+  background: rgba(15, 23, 42, 0.9);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.hud-path-coach:not([hidden]) + .hud-hint {
+  display: none;
 }
 
 .hud-hint kbd {
@@ -1117,6 +1128,13 @@ body {
   background: rgba(2, 6, 23, 0.55);
   backdrop-filter: blur(2px);
   -webkit-backdrop-filter: blur(2px);
+}
+
+.cf-finance-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .cf-dialog-head h2 {
@@ -2234,5 +2252,392 @@ body {
 
   .tutorial-card {
     width: calc(100vw - 24px);
+  }
+}
+
+/* =============================================================================
+   Milestone "Guided Ride Building" — ticket UX-3: visible build guidance.
+   A persistent, non-modal frosted-glass panel above the dock: flat-ride
+   cost/facing/instruction + live ✓/✗ candidate line + touch Build confirm;
+   booth checklist (1. Add entrance → 2. Add exit → 3. Open ride) with
+   suggested-spot chips; Rotate / Cancel quick controls. Ready/blocked state
+   is encoded as glyph + text + color + (blocked) hatching — never color
+   alone.
+
+   Pointer model (docs/GUIDED_BUILDING_PLAYTHROUGH.md follow-up fixes):
+   the wrapper AND the panel chrome are inert — pointer-events pass through
+   to the map (a placement or an explicit miss note lands there, never
+   silence); only the panel's buttons/chips accept input. When the CSS
+   height clamp truncates the panel, BuildGuidance flips `data-overflowing`
+   so the panel can scroll and keeps pointer input for the gesture.
+   ========================================================================== */
+
+.hud--build-guidance {
+  top: auto;
+  left: 50%;
+  right: auto;
+  /* Sit above the real dock (dock height grows with contextual rows). */
+  bottom: calc(var(--hud-dock-h, 96px) + 12px);
+  /* Below the inspector/guest/tutorial cards (z 12–14) so those keep their
+     close buttons; above the canvas. */
+  z-index: 11;
+  transform: translateX(-50%);
+  flex-direction: column;
+  align-items: center;
+}
+
+/* UX-3 follow-up (docs/GUIDED_BUILDING_PLAYTHROUGH.md issue 1): when the
+   measured bottom dock grows past ~30% of the viewport height, the
+   bottom-centred panel lands over the map's natural aim point. main.ts
+   flips `data-dock-tall` on the wrapper (same ResizeObserver source as
+   `--hud-dock-h`, plus window resize); move the panel to the top edge below
+   the stats bar and clamp its height between the bars so it can never grow
+   into the dock. The panel stays visible — never hidden, never moved to
+   dodge a test: the map keeps its centre, the controls stay clickable. */
+.hud--build-guidance[data-dock-tall] {
+  top: calc(var(--hud-top-h, 64px) + 8px);
+  bottom: auto;
+}
+
+.hud--build-guidance[data-dock-tall] .build-guidance {
+  max-height: calc(
+    100vh - var(--hud-top-h, 64px) - var(--hud-dock-h, 96px) - 24px
+  );
+  overflow-y: auto;
+  /* The clamped panel must not hand the wheel gesture back to the map
+     (canvas zoom) while scrolling its own content. */
+  overscroll-behavior: contain;
+}
+
+/* UX-3 follow-up (blind-novice playthrough, 1280×800): the tall-dock
+   relocation above used to park the panel dead-centre at the top edge —
+   straight over the park gate and the first paths a novice aims at, hiding
+   the very tiles the instruction refers to. On desktop the panel instead
+   docks to the LEFT edge under the top bar: compact width, every section
+   kept visible (checklist, suggestions, all quick actions) and internal
+   scrolling when the clamp truncates (BuildGuidance flips
+   `data-overflowing` so the wheel gesture stays with the panel). The
+   exhausted-suggestions detour keeps its own dedicated right-edge treatment
+   below, hence the :not([data-path-detour]) scope. Narrow/touch viewports
+   deliberately keep the previous top-centre placement. */
+@media (min-width: 900px) {
+  .hud--build-guidance[data-dock-tall]:not([data-path-detour]) {
+    top: calc(var(--hud-top-h, 64px) + 8px);
+    bottom: auto;
+    left: 12px;
+    right: auto;
+    transform: none;
+  }
+  .hud--build-guidance[data-dock-tall]:not([data-path-detour])
+    .build-guidance {
+    width: min(330px, calc(100vw - 24px));
+    padding: 8px 12px;
+    max-height: calc(
+      100dvh - var(--hud-top-h, 64px) - var(--hud-dock-h, 96px) - 24px
+    );
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  /* The Staff & Guest Thoughts drawer (top-left) and the onboarding tutorial
+     card (bottom-left, z 14 — always above the panel) both compete for the
+     left edge; when either is open the panel flips to the right edge so the
+     guidance controls stay hittable. If the ride inspector is open there too
+     it wins on z-order (11 < 12) — the guidance stays reachable by scrolling
+     and closing the inspector. */
+  body:has(
+      #staff-root .staff-drawer:not([hidden]),
+      #tutorial-root .tutorial-card:not([hidden])
+    )
+    .hud--build-guidance[data-dock-tall]:not([data-path-detour]) {
+    left: auto;
+    right: 12px;
+  }
+}
+
+/* Leave the gate and the centre of the diorama visible while laying the
+   first path. Narrow screens retain the existing bottom placement. */
+@media (min-width: 900px) {
+  .hud--build-guidance[data-path-detour] {
+    top: calc(var(--hud-top-h, 64px) + 8px);
+    right: 12px;
+    bottom: auto;
+    left: auto;
+    transform: none;
+  }
+  .hud--build-guidance[data-path-detour] .build-guidance {
+    width: min(320px, 30dvw);
+    max-height: calc(100dvh - var(--hud-top-h, 64px) - var(--hud-dock-h, 96px) - 24px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+
+.hud--build-guidance[data-path-detour] [data-hud='guidance-checklist'],
+.hud--build-guidance[data-path-detour] [data-hud='guidance-cancel'] {
+  display: none;
+}
+
+.build-guidance {
+  /* Inert chrome: see the pointer model note above. */
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(640px, calc(100vw - 24px));
+  padding: 10px 14px;
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  backdrop-filter: blur(var(--glass-blur));
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius);
+  box-shadow: var(--glass-shadow);
+}
+
+/* `hidden` must win over the display rules above. */
+.build-guidance[hidden],
+.ride-actions[hidden] {
+  display: none;
+}
+
+/* The desktop path guide temporarily owns the inspector’s right-hand slot.
+   Hide the whole surface without changing its open/collapsed state. */
+@media (min-width: 900px) {
+  #app:has(.hud--build-guidance[data-path-detour] .build-guidance:not([hidden])) #inspector-root {
+    display: none;
+  }
+}
+
+/* Interactive controls re-enable pointer input inside the inert chrome.
+   Suggestion chips are buttons too, so they are covered by the same rule. */
+.build-guidance button {
+  pointer-events: auto;
+}
+
+/* Clamped + overflowing panel: re-take pointer input so the wheel/touch
+   scroll gesture reaches the panel instead of the map. */
+.build-guidance[data-overflowing='true'] {
+  pointer-events: auto;
+}
+
+/* Section elements toggle their own `hidden` attribute (checklist, note,
+   suggestions, buttons); the display rules further down must never win over
+   it — e.g. `.bg-checklist` is a flex row and would otherwise stay visible. */
+.build-guidance [hidden] {
+  display: none;
+}
+
+.build-guidance:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.bg-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bg-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.bg-instruction {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* --- Checklist: 1. Add entrance → 2. Add exit → 3. Open ride --------------- */
+
+.bg-checklist {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+
+.bg-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--glass-border);
+  border-radius: 999px;
+  color: var(--text-secondary);
+}
+
+.bg-step[data-done='true'] {
+  color: var(--text-primary);
+  border-color: rgba(74, 222, 128, 0.45);
+}
+
+.bg-step[aria-current='step'] {
+  color: var(--text-primary);
+  border-color: var(--accent);
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.bg-step-mark {
+  font-weight: 700;
+}
+
+/* --- Candidate line: ✓ ready / ✗ blocked / · idle ---------------------------
+   Shape + text + color + hatching: blocked also gets a diagonal hatch so the
+   state reads without color (matches the map preview's hatched footprint). */
+
+.bg-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.bg-line[data-state='ready'] {
+  color: #86efac;
+  border-color: rgba(74, 222, 128, 0.5);
+}
+
+.bg-line[data-state='blocked'] {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.5);
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(248, 113, 113, 0.10) 0px,
+    rgba(248, 113, 113, 0.10) 6px,
+    transparent 6px,
+    transparent 12px
+  );
+}
+
+.bg-line-mark {
+  font-weight: 700;
+}
+
+.bg-line-text {
+  flex: 1;
+}
+
+/* --- Persistent note: last blocked reason / success confirmation ------------ */
+
+.bg-note {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 10px;
+  font-size: 12px;
+}
+
+.bg-note[hidden] {
+  display: none;
+}
+
+.bg-note[data-kind='blocked'] {
+  color: #fca5a5;
+  background: rgba(248, 113, 113, 0.10);
+}
+
+.bg-note[data-kind='success'] {
+  color: #86efac;
+  background: rgba(74, 222, 128, 0.10);
+}
+
+/* --- Suggested booth spots (capped, nearest-first) --------------------------- */
+
+.bg-suggestions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bg-suggestions[hidden] {
+  display: none;
+}
+
+.bg-suggestions-label {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.bg-suggestion-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bg-suggestion {
+  font-size: 12px !important;
+  padding: 6px 10px !important;
+}
+
+/* --- Quick controls: Rotate / Cancel / Build / checklist primaries -----------
+   `.hud button` already guarantees the 44px hit target; these add the glass
+   chip look and the accent primaries. */
+
+.bg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.bg-actions .bg-btn {
+  border: 1px solid var(--glass-border);
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.bg-actions .bg-btn:hover {
+  background: rgba(148, 163, 184, 0.18);
+}
+
+.bg-actions .bg-btn[hidden] {
+  display: none;
+}
+
+.bg-actions .bg-build,
+.bg-actions .bg-start,
+.bg-actions .bg-open,
+.bg-actions .bg-path,
+.bg-actions .bg-back {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.bg-actions .bg-build:hover,
+.bg-actions .bg-start:hover,
+.bg-actions .bg-open:hover,
+.bg-actions .bg-path:hover,
+.bg-actions .bg-back:hover {
+  background: #7dd3fc;
+}
+
+@media (max-width: 640px) {
+  .hud--build-guidance {
+    bottom: calc(var(--hud-dock-h, 96px) + 8px);
+  }
+  .build-guidance {
+    width: calc(100vw - 16px);
+    padding: 8px 10px;
+  }
+  .bg-title {
+    font-size: 12px;
+  }
+  .bg-instruction,
+  .bg-line,
+  .bg-note {
+    font-size: 11.5px;
   }
 }

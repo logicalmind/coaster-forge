@@ -24,7 +24,6 @@ import {
   FLAT_RIDE_TICKET_LABEL,
   FLAT_RIDE_TICKET_PRICE_MAX,
   FLAT_RIDE_TICKET_PRICE_MIN,
-  FLAT_RIDE_TYPES,
   RIDE_MAX_RIDES_PER_GUEST,
   type BuildRotation,
   type EconomyManager as EconomyManagerContract,
@@ -43,19 +42,11 @@ import {
   type SaveableFlatRideManager,
 } from '../types.ts';
 import { makeLiveMapContext, validateFlatRideSnapshot } from '../sim/SaveValidation.ts';
-import { computeReachable } from '../guests/Pathfinder.ts';
+import { checkFlatRidePlacement } from '../grid/PlacementFeedback.ts';
 
 // -----------------------------------------------------------------------------
 // Small helpers
 // -----------------------------------------------------------------------------
-
-function isFlatRideType(value: unknown): value is FlatRideType {
-  return typeof value === 'string' && (FLAT_RIDE_TYPES as readonly string[]).includes(value);
-}
-
-function isBuildRotation(value: unknown): value is BuildRotation {
-  return value === 0 || value === 90 || value === 180 || value === 270;
-}
 
 function isFlatBoundState(state: string): boolean {
   return state === 'to-ride' || state === 'in-queue' || state === 'boarding' || state === 'riding';
@@ -320,30 +311,7 @@ export class FlatRideManager implements SaveableFlatRideManager {
     type: FlatRideType,
     rotation: BuildRotation,
   ): boolean {
-    if (!isBuildRotation(rotation)) return false;
-    if (!isFlatRideType(type)) return false;
-    if (!Number.isInteger(x) || !Number.isInteger(z)) return false;
-    if (!this.map.isInBounds(x, z)) return false;
-
-    const layout = FLAT_RIDE_LAYOUTS[rotation];
-    const footprint = layout.footprint.map((offset) => ({ x: x + offset.x, z: z + offset.z }));
-    if (!this.map.canReserveTiles(footprint)) return false;
-
-    const entranceAccess = {
-      x: x + layout.entranceAccess.x,
-      z: z + layout.entranceAccess.z,
-    };
-    const exitAccess = { x: x + layout.exitAccess.x, z: z + layout.exitAccess.z };
-    for (const access of [entranceAccess, exitAccess]) {
-      if (!this.map.isInBounds(access.x, access.z)) return false;
-      if (!this.map.isWalkable(access.x, access.z)) return false;
-    }
-
-    const reachable = computeReachable(this.map, this.map.getEntrance());
-    const width = this.map.width;
-    if (!reachable.has(entranceAccess.z * width + entranceAccess.x)) return false;
-    if (!reachable.has(exitAccess.z * width + exitAccess.x)) return false;
-    return true;
+    return checkFlatRidePlacement(this.map, x, z, type, rotation).reason === null;
   }
 
   placeFlatRide(
@@ -352,15 +320,15 @@ export class FlatRideManager implements SaveableFlatRideManager {
     type: FlatRideType,
     rotation: BuildRotation,
   ): FlatRideEntity | null {
-    if (!this.canPlaceFlatRide(x, z, type, rotation)) return null;
+    // Preview and commit share the exact same geometry/validation implementation.
+    const check = checkFlatRidePlacement(this.map, x, z, type, rotation);
+    if (check.reason !== null) return null;
+    const entranceAccess = check.entranceAccess;
+    const exitAccess = check.exitAccess;
+    if (entranceAccess === null || exitAccess === null) return null;
 
     const layout = FLAT_RIDE_LAYOUTS[rotation];
-    const footprint = layout.footprint.map((offset) => freezePos({ x: x + offset.x, z: z + offset.z }));
-    const entranceAccess = freezePos({
-      x: x + layout.entranceAccess.x,
-      z: z + layout.entranceAccess.z,
-    });
-    const exitAccess = freezePos({ x: x + layout.exitAccess.x, z: z + layout.exitAccess.z });
+    const footprint = check.footprint;
     const entrancePos = freezePos({
       x: x + layout.entranceBooth.x,
       z: z + layout.entranceBooth.z,

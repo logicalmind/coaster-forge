@@ -13,8 +13,14 @@
  *   camera: DioramaCamera
  *   update(dt: number): void   // revision sync + resize + draw
  *   setThemePalette(palette: ThemePalette): void  // M7 (idempotent)
+ *   setPlacementPreview(view: PlacementPreviewView | null): void  // UX-2
+ *     (null clears; ghost silhouette + footprint + access markers + ready/
+ *     blocked state + staged booth + suggestion pins; never pickable)
  *   pickTile(clientX, clientY): TileCoord | null
  *   pickGuest(clientX, clientY): number | null   // M10 (visible instances only)
+ *   pickFlatRide(clientX, clientY): number | null // direct flat-ride model pick
+ *     (canopy/wheel/tower/pad/booth huts; nearest VISIBLE ride wins —
+ *     terrain/deck occlusion respected; tile picks unchanged)
  *   dispose(): void
  *  M8 camera surface (on `scene.camera`, locked `RidePovView` contract):
  *   camera.setRidePov(active: boolean): void  // Ride POV toggle (idempotent;
@@ -36,7 +42,12 @@
  *    animated InstancedMesh each `update(dt)`.
  *  - Milestone 3 coaster: an optional read-only `CoasterRenderView` (builder
  *    chain + ghost preview + test-train snapshot) drives the spline rails,
- *    ties, supports, ghost and 3-car train via `CoasterRenderer`.
+ *    ties, supports, ghost and 3-car train via `CoasterRenderer`. The view
+ *    OPTIONALLY exposes `getPlacementHint?: () => TrackPlacementHint | null`
+ *    (builder `getNextPlacement()`, Lane 3 gating): when present, a
+ *    persistent next-track tile marker (white high-contrast tile frame +
+ *    raised amber heading arrow, hover-free and motion-free, never
+ *    pickable) follows the hint and clears when it is null.
  *  - Milestone 4 ride operations: an optional read-only `RideParticleView`
  *    (open events + facility positions) drives the pooled confetti/steam
  *    `ParticleSystem` (open-event confetti + stall-roof vapour), the
@@ -95,6 +106,8 @@ import type { CoasterRenderView } from './meshes/CoasterRenderer.ts';
 import { FlatRideRenderer } from './meshes/FlatRideRenderer.ts';
 import { GuestRenderer } from './meshes/GuestRenderer.ts';
 import { ParkPropsMesh } from './meshes/ParkPropsMesh.ts';
+import { PlacementPreviewMesh } from './meshes/PlacementPreviewMesh.ts';
+import type { PlacementPreviewView } from './meshes/PlacementPreviewMesh.ts';
 import { ParticleSystem } from './ParticleSystem.ts';
 import type { SteamEmitter } from './ParticleSystem.ts';
 import { RideBoothsMesh } from './meshes/RideBoothsMesh.ts';
@@ -104,6 +117,10 @@ import { TerrainMesh } from './meshes/TerrainMesh.ts';
 
 /** Fallback theme before any palette is applied (`temperate` = M1–M6 look). */
 const DEFAULT_PALETTE: ThemePalette = 'temperate';
+
+// Locked UX-2 integration contract (docs/BUILDING_UX.md): Lane 3 imports the
+// preview view type from this module; the shape lives with its renderer.
+export type { PlacementPreviewView } from './meshes/PlacementPreviewMesh.ts';
 
 /**
  * Structural narrowing for the M2 `ParkMap` surface: the M1 `WorldMap` class
@@ -195,6 +212,14 @@ export class SceneManager {
    */
   private readonly terrainTools: TerrainToolView | null;
   private readonly particles: ParticleSystem | null;
+  /**
+   * UX-2 in-world build preview (Guided Ride Building). Lane 3 pushes the
+   * candidate/staging/suggestion view through `setPlacementPreview`; the
+   * mesh lazy-inits on first use and redraws only on signature changes.
+   * Strictly additive: scenes that never call the setter never allocate it.
+   */
+  private placementPreview: PlacementPreviewView | null = null;
+  private placementPreviewMesh: PlacementPreviewMesh | null = null;
   /** Cached `map.revision` used to re-seed steam emitters when stalls change. */
   private lastPropRevision = -1;
   /**
@@ -449,6 +474,11 @@ export class SceneManager {
       this.particles.pollBreakdowns(this.management, dt);
     }
     if (this.particles) this.particles.step(dt);
+    // UX-2: keep the placement ghost in sync (signature-deduped; only ever
+    // rebuilds when the pushed view or map.revision actually changed).
+    if (this.placementPreviewMesh) {
+      this.placementPreviewMesh.refresh(this.placementPreview, this.map);
+    }
     this.terrain.animate(dt, this.reducedMotion);
     this.camera.update(dt);
     this.renderer.render(this.scene, this.camera.perspective);
@@ -511,6 +541,42 @@ export class SceneManager {
     return this.guestRenderer.pickGuest(this.raycaster);
   }
 
+  /**
+   * Direct flat-ride MODEL picking for the Inspect flow at overview scale:
+   * raycasts client (CSS px) coordinates against the rendered flat-ride
+   * geometry itself — canopy, wheel/tower, base pad and the entrance/exit
+   * huts — instead of requiring a tile-level hit. The nearest ride ALONG the
+   * ray wins when rigs overlap on screen, and terrain/water/elevated-deck
+   * geometry is raycast in the same pass so a ride hidden behind a hill or a
+   * bridge deck is NOT picked (what you see is what you click). Completely
+   * separate from `pickTile`: construction/tile picks are unchanged, and the
+   * simulation is only READ (rig ids are validated against the live
+   * `FlatRideView` in case a removal landed after the last render frame).
+   * @returns the clicked flat ride's id, or null when the pointer is not on
+   *   a visible ride part (or no flat-ride view is wired into this scene).
+   */
+  pickFlatRide(clientX: number, clientY: number): number | null {
+    if (this.disposed || !this.flatRideRenderer || !this.flatRides) return null;
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return null;
+    this.pointerNdc.set(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1,
+    );
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera.perspective);
+    // Occluders: continuous terrain surface, water sheet, elevated decks /
+    // ramp aprons (same surfaces `pickTile` resolves against).
+    const occluders: THREE.Object3D[] = [this.terrain.top, this.terrain.water];
+    if (this.props) {
+      for (const mesh of this.props.getPickableMeshes()) occluders.push(mesh);
+    }
+    const rideId = this.flatRideRenderer.pickFlatRide(this.raycaster, occluders);
+    if (rideId === null) return null;
+    // Guard against a stale rig (ride cleared since the last rendered frame):
+    // only live entities from the read-only view are reportable.
+    return this.flatRides.getFlatRide(rideId) ? rideId : null;
+  }
+
   // ---------------------------------------------------------------------------
   // Theme palette (M7)
   // ---------------------------------------------------------------------------
@@ -545,6 +611,32 @@ export class SceneManager {
   }
 
   // ---------------------------------------------------------------------------
+  // Placement preview (UX-2, Guided Ride Building)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Show (or clear with `null`) the in-world build preview: translucent
+   * candidate silhouette, full footprint with ready/blocked outline (solid +
+   * ✓ vs hatched + ✗ with a pointer at the actual blocked tile), separate
+   * entrance/exit access markers, the staged first entrance booth, and legal
+   * spot suggestion pins. Idempotent — the mesh only rebuilds when a cheap
+   * signature over the view and `map.revision` changes, never per frame, and
+   * the whole preview raycasts as empty so it never blocks `pickTile`.
+   * Reads core state only; all facts come from the pushed `PlacementCheck`.
+   */
+  setPlacementPreview(view: PlacementPreviewView | null): void {
+    if (this.disposed) return;
+    this.placementPreview = view;
+    if (!this.placementPreviewMesh) {
+      this.placementPreviewMesh = new PlacementPreviewMesh();
+      this.scene.add(this.placementPreviewMesh.group);
+    }
+    // Immediate refresh so the preview updates even between rendered frames
+    // (signature-deduped; the update() call keeps it glued to map edits).
+    this.placementPreviewMesh.refresh(this.placementPreview, this.map);
+  }
+
+  // ---------------------------------------------------------------------------
   // Teardown
   // ---------------------------------------------------------------------------
 
@@ -560,6 +652,7 @@ export class SceneManager {
     if (this.sceneryRenderer) this.sceneryRenderer.dispose();
     if (this.staffRenderer) this.staffRenderer.dispose();
     if (this.particles) this.particles.dispose();
+    if (this.placementPreviewMesh) this.placementPreviewMesh.dispose();
     // Release the sun's 2048² shadow render target explicitly (Claude review
     // note): scene.clear() drops the light but not its GPU-side shadow map.
     this.sun.shadow.map?.dispose();

@@ -311,6 +311,7 @@ export class RideInspector {
   private readonly flatLastCycleValue: HTMLElement;
   private readonly priceForm: HTMLFormElement;
   private readonly priceInput: HTMLInputElement;
+  private priceDraftDirty = false;
   private readonly priceFeedback: HTMLElement;
   private readonly removeRideButton: HTMLButtonElement;
   private readonly showCoasterButton: HTMLButtonElement;
@@ -532,9 +533,12 @@ export class RideInspector {
     this.povButton.title =
       'Follow the lead car with the in-ride POV camera (Esc exits)';
     this.povButton.hidden = true;
+    const operatingActions = document.createElement('div');
+    operatingActions.className = 'ride-actions';
+    operatingActions.setAttribute('role', 'group');
+    operatingActions.setAttribute('aria-label', 'Coaster operating controls');
+    operatingActions.append(this.openButton, this.closeButton);
     actions.append(
-      this.openButton,
-      this.closeButton,
       this.boothsButton,
       this.rotateButton,
       this.clearBoothsButton,
@@ -565,6 +569,7 @@ export class RideInspector {
     const priceSection = this.buildSection('Ticket price');
     this.priceForm = document.createElement('form');
     this.priceForm.className = 'ride-price-form';
+    this.priceForm.noValidate = true;
     const priceLabel = document.createElement('label');
     priceLabel.htmlFor = 'flat-ticket-price';
     priceLabel.textContent = `Ticket price ($, ${FLAT_RIDE_TICKET_PRICE_MIN}–${FLAT_RIDE_TICKET_PRICE_MAX})`;
@@ -575,6 +580,7 @@ export class RideInspector {
     this.priceInput.min = String(FLAT_RIDE_TICKET_PRICE_MIN);
     this.priceInput.max = String(FLAT_RIDE_TICKET_PRICE_MAX);
     this.priceInput.step = '1';
+    this.priceInput.required = true;
     this.priceInput.inputMode = 'numeric';
     this.priceInput.autocomplete = 'off';
     this.priceInput.value = '10';
@@ -584,6 +590,8 @@ export class RideInspector {
     priceApply.textContent = 'Apply price';
     this.priceFeedback = document.createElement('p');
     this.priceFeedback.className = 'ride-price-feedback';
+    this.priceFeedback.id = 'flat-ticket-price-feedback';
+    this.priceInput.setAttribute('aria-describedby', this.priceFeedback.id);
     this.priceFeedback.dataset.state = 'info';
     this.priceFeedback.textContent =
       `Whole dollars per rider, $${FLAT_RIDE_TICKET_PRICE_MIN}–$${FLAT_RIDE_TICKET_PRICE_MAX}.`;
@@ -596,9 +604,13 @@ export class RideInspector {
       },
       listenerOptions,
     );
-    // Re-sync from the authoritative price when the field loses focus, so a
-    // rejected/aborted edit can never leave a stale value on screen.
-    this.priceInput.addEventListener('blur', () => this.syncPriceInput(), listenerOptions);
+    // Clicking Apply blurs the input before submitting. Keep its draft until
+    // submission or until the player inspects a different ride.
+    this.priceInput.addEventListener('input', () => {
+      this.priceDraftDirty = true;
+      this.priceInput.removeAttribute('aria-invalid');
+      this.setPriceFeedback('info', null);
+    }, listenerOptions);
     priceSection.section.append(this.priceForm);
 
     const flatRatings = this.buildSection('Flat-ride ratings');
@@ -632,14 +644,15 @@ export class RideInspector {
     this.flatSection.className = 'ride-flat';
     this.flatSection.hidden = true;
     this.flatSection.append(
-      flat.section,
       priceSection.section,
+      flat.section,
       flatRatings.section,
       flatStats.section,
       flatActions,
     );
 
     this.coasterSections.push(
+      operatingActions,
       ops.section,
       ratings.section,
       stats.section,
@@ -650,6 +663,7 @@ export class RideInspector {
       head,
       this.guidance,
       this.breakdownBanner,
+      operatingActions,
       this.flatSection,
       ops.section,
       ratings.section,
@@ -805,6 +819,9 @@ export class RideInspector {
       this.lastBoothKey = null;
       this.lastButtonKey = null;
       this.lastBreakdownKey = null;
+      this.card.scrollTop = 0;
+      this.priceDraftDirty = false;
+      this.priceInput.removeAttribute('aria-invalid');
       this.setPriceFeedback('info', null);
       this.syncPriceInput();
     }
@@ -1351,14 +1368,13 @@ export class RideInspector {
   // --- T5.3 ticket-price form helpers ------------------------------------------
 
   /**
-   * Sync the price input from the authoritative ride price. Never overwrites
-   * the field while it has focus (in-progress edits win); the blur listener
-   * and the per-frame update cover every other case.
+   * Sync the authoritative ride price only when there is no unsubmitted
+   * draft. Focus may move before a mouse or keyboard submit event.
    */
   private syncPriceInput(): void {
     const ride = this.currentFlatRide;
     if (ride === null) return;
-    if (document.activeElement === this.priceInput) return;
+    if (this.priceDraftDirty) return;
     const next = String(ride.ticketPrice);
     if (this.priceInput.value !== next) this.priceInput.value = next;
   }
@@ -1376,16 +1392,16 @@ export class RideInspector {
       price >= FLAT_RIDE_TICKET_PRICE_MIN &&
       price <= FLAT_RIDE_TICKET_PRICE_MAX;
     if (!valid) {
-      // Recovery guidance: explain the valid range and restore the
-      // authoritative price so the field never shows a stale/invalid value.
+      this.priceInput.setAttribute('aria-invalid', 'true');
       this.setPriceFeedback(
         'error',
         `Enter a whole-dollar price from $${FLAT_RIDE_TICKET_PRICE_MIN} to $${FLAT_RIDE_TICKET_PRICE_MAX}.`,
       );
-      this.priceInput.value = String(ride.ticketPrice);
       this.priceInput.focus();
       return;
     }
+    this.priceDraftDirty = false;
+    this.priceInput.removeAttribute('aria-invalid');
     if (price === ride.ticketPrice) {
       this.setPriceFeedback('info', `Already $${price} per rider.`);
       return;

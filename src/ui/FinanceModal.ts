@@ -232,6 +232,14 @@ export class FinanceModal {
     const title = document.createElement('h2');
     title.id = 'cf-finance-title';
     title.textContent = 'Finances & Marketing';
+    const headingRow = document.createElement('div');
+    headingRow.className = 'cf-finance-heading';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'cf-btn';
+    close.textContent = 'Close';
+    close.addEventListener('click', () => this.dialog.close(), listenerOptions);
+    headingRow.append(title, close);
     const description = document.createElement('p');
     description.id = 'cf-finance-desc';
     description.className = 'cf-dialog-desc';
@@ -239,7 +247,7 @@ export class FinanceModal {
       'Set the park entry fee, manage the bank loan, review monthly cash ' +
       'flow and launch timed marketing campaigns. Only one campaign can run ' +
       'at a time.';
-    head.append(title, description);
+    head.append(headingRow, description);
 
     // --- Admission --------------------------------------------------------------
     const admission = document.createElement('section');

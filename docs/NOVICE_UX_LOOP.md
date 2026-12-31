@@ -1,0 +1,20 @@
+# Novice UX iteration loop
+
+1. **Worker 3 playtests, without fixing.** Start a fresh browser context on the current production build, normal `/`, with no debug or saved state. Use only in-game controls, labels, and help; do not read implementation or previous playthroughs. Try to build and operate a small park: connected paths, a coaster, a second ride, and a stall. Report what worked, where progress stalled, and any reproducible issues. This is an agent simulation, not a test with a child or human player.
+2. **The orchestrator sorts findings.** Separate blockers from recoverable friction and unconfirmed observations. Record reproduction steps and success criteria. Prioritize the issues that prevent novices from finishing or getting useful feedback.
+3. **Workers 1 and 2 implement fixes in their lanes.** Worker 1 owns core simulation, placement rules, and unit tests. Worker 2 owns renderer and procedural visual feedback. For UI-only findings, they can diagnose and propose a patch without changing Lane 3 files; the orchestrator lands UI and app wiring changes and owns browser regressions. Worker 3 stays independent as the novice tester.
+4. **Verify, then repeat.** Run the full suite and send the integrated milestone to Claude for external review. Route blocking findings back to the appropriate owner. On a verified build, start another fresh Worker 3 pass. If it finds no new actionable issues, report that result rather than manufacturing changes; human playtesting is still needed.
+
+## Current batch
+
+First fix batch: [blind novice retest](BLIND_NOVICE_PARK_RETEST.md). Fixes: preserve the final coaster opening step when coming from another build tool, preserve a fare draft through mouse submission, move operating controls and fare input earlier in the inspector and reset its scroll on ride changes, add stall previews with actionable refusal reasons, and prevent the collapsed inspector button from covering the desktop path guide.
+
+Second fix batch: [Worker 3 round 2](NOVICE_UX_ROUND_2.md). Worker 1 added and tested shared access routing for stalls and flat rides. Worker 2 enlarged the access-square outlines and added raised, distinct markers. The orchestrator wired the stall path handoff, removed duplicate feedback, and exposed the finance close action in the header. The controlled mixed-park browser test uses both guided path handoffs, opens the coaster, places the flat ride and stall, confirms ticket income, and closes Finances without scrolling.
+
+[Worker 3 round 3](NOVICE_UX_ROUND_3.md) built the coaster, carousel, and Burger stall using the verified build. The orchestrator completed the pending fare check in the same session after the timeout. Remaining friction: finding blueprints before attempting manual construction, and connecting path segments on the first try.
+
+Third fix batch: the empty coaster builder opens to Blueprints, while manual track remains selectable and resumes on an existing chain. Worker 2 added the visible next-track square and heading arrow the manual instructions used to promise. Workers confirmed the observed path gaps were spaced clicks, not a changed default height; the free Path tool now labels the gate-side starting square and warns when a newly built tile is disconnected, without refusing the tile or changing its cost.
+
+[Worker 3 round 4](NOVICE_UX_ROUND_4.md) confirmed the blueprint-first coaster flow. Later attempts used multiple fresh sessions, so the incomplete flat ride and stall do not establish a routing bug. Screenshots did confirm the expanded inspector covered the desktop path guide; the guide now takes that slot during path building and restores the inspector afterward.
+
+[Worker 3 round 5](NOVICE_UX_ROUND_5.md) completed the entire park in a single fresh browser session and changed the carousel fare through the visible UI. No build or opening blockers remained in that run. The remaining observations concern shortcuts and the wording of breakdown recovery. No children or other human players participated.

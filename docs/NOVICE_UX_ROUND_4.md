@@ -1,0 +1,7 @@
+# Novice UX loop — Worker 3, round 4
+
+**Result: operating coaster; other attractions not completed.** This was an agent simulation, not a human or child playtest. Worker 3 used the production build at normal `/`, starting with fresh storage at 1280×800, and stopped at its timebox. The server and browser were shut down.
+
+- The tester went directly from **Coaster** to Meadow Runner, without first trying manual track. It spent $1,530. After two rejected booth tiles, the tester used **Build a path**, placed the $15 gate path, selected the suggested booth spots, and opened the coaster. Cash rose from $8,455 to $8,525 while the ride operated.
+- The tester selected Ferris wheel and Burger, but did not complete either build or retest a flat-ride fare. Path routing was attempted in multiple fresh browser sessions rather than one uninterrupted park. One screenshot shows a valid next path step and another shows the expanded Ride Inspector covering the path guide in an empty park. This confirms an overlay bug, not a stalled route or a validator error. The manual coaster marker and free-path starter were not independently exercised to completion.
+- Follow-up: on desktop, the path guide takes the inspector's slot during the detour and restores it afterward. The guide explicitly tells the player to repeat **Place marked path** until connected. The controlled mixed-park test verifies a multi-step route with the inspector expanded before the detour. The next novice run should use one browser context for the entire park.

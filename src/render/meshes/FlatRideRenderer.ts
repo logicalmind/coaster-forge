@@ -29,6 +29,11 @@
  * created ONCE and reused; `refresh()` re-composes ride rigs only when the
  * facility signature changes and disposes nothing (nothing is regenerated);
  * `dispose()` releases every GPU resource exactly once.
+ *
+ * Picking (Inspect at overview scale): every rig root AND its entrance/exit
+ * booth groups carry `userData.flatRideId`, so `pickFlatRide()` can resolve a
+ * raycast hit on ANY visible model part (canopy, wheel/tower, pad, hut) to
+ * the owning ride id after ancestor walk-up.
  */
 
 import * as THREE from 'three';
@@ -281,6 +286,44 @@ export class FlatRideRenderer {
     return rebuilt;
   }
 
+  /**
+   * Direct model pick: raycast a PREPARED raycaster (caller sets NDC +
+   * camera) against every visible ride/booth mesh AND the supplied terrain /
+   * deck occluders in ONE nearest-hit-wins pass. The first hit along the ray
+   * decides: a hit on ride geometry resolves (via ancestor walk-up of
+   * `userData.flatRideId`) to that ride's id; a hit on terrain/deck/water
+   * FIRST means the pointer is not on a visible ride part, so the pick
+   * returns null (a ride hidden behind a hill or a deck stays unpickable,
+   * matching what the player sees). The nearest ride along the ray therefore
+   * wins when rigs overlap in screen space.
+   *
+   * Pure query: never mutates the view, the rigs or the raycaster state
+   * beyond `Raycaster.intersectObjects`' internal bookkeeping.
+   *
+   * @param raycaster raycaster already positioned by the caller
+   * @param occluders terrain/deck/water meshes that may hide a ride
+   * @returns the clicked ride's id, or null when nothing ride-related was
+   *   hit first (or the hit carries no ride id).
+   */
+  pickFlatRide(
+    raycaster: THREE.Raycaster,
+    occluders: readonly THREE.Object3D[],
+  ): number | null {
+    // Event-driven (click) path: the small targets array allocation here is
+    // intentional — this NEVER runs in the per-frame refresh/animate loop.
+    const targets: THREE.Object3D[] = [this.ridesGroup, this.boothGroup];
+    for (const occluder of occluders) targets.push(occluder);
+    const hits = raycaster.intersectObjects(targets, true);
+    const hit = hits[0];
+    if (!hit) return null;
+    for (let node: THREE.Object3D | null = hit.object; node; node = node.parent) {
+      const rideId = node.userData.flatRideId;
+      if (typeof rideId === 'number') return rideId;
+      if (node === this.ridesGroup || node === this.boothGroup) break;
+    }
+    return null;
+  }
+
   dispose(): void {
     this.ridesGroup.clear();
     this.boothGroup.clear();
@@ -303,6 +346,7 @@ export class FlatRideRenderer {
     for (const facility of view.getFlatRideFacilities()) {
       const root = new THREE.Group();
       root.name = `flatRides.rig.${facility.flatRideId}`;
+      root.userData.flatRideId = facility.flatRideId;
       root.position.set(facility.center.x, facility.center.y, facility.center.z);
       // Models authored facing north (−Z); BuildRotation is CW from above.
       root.rotation.y = -THREE.MathUtils.degToRad(facility.rotation);
@@ -499,6 +543,7 @@ export class FlatRideRenderer {
   ): THREE.Group {
     const booth = new THREE.Group();
     booth.name = `flatRides.entrance.${rideId}`;
+    booth.userData.flatRideId = rideId;
     booth.position.set(origin.x, origin.y, origin.z);
     booth.rotation.y = -THREE.MathUtils.degToRad(rotation);
 
@@ -522,6 +567,7 @@ export class FlatRideRenderer {
   ): THREE.Group {
     const chute = new THREE.Group();
     chute.name = `flatRides.exit.${rideId}`;
+    chute.userData.flatRideId = rideId;
     chute.position.set(origin.x, origin.y, origin.z);
     chute.rotation.y = -THREE.MathUtils.degToRad(rotation);
 

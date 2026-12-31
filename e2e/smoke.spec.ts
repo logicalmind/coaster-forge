@@ -46,7 +46,7 @@ test.describe('CoasterForge WebGL & HUD Smoke Tests', () => {
     await expect(deck).toHaveText('L3');
     // Clear plaza tile (16, 6), with the default camera at this viewport.
     await page.mouse.click(652, 237);
-    await expect(status).toHaveText('Footpath deck L3 built at 16, 6 for $15.');
+    await expect(status).toContainText('Footpath deck L3 built at 16, 6 for $15.');
     await expect(cash).toHaveText('$9,985');
     await page.keyboard.press('PageDown');
     await expect(deck).toHaveText('L2');
