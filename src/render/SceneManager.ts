@@ -48,6 +48,18 @@
  *    persistent next-track tile marker (white high-contrast tile frame +
  *    raised amber heading arrow, hover-free and motion-free, never
  *    pickable) follows the hint and clears when it is null.
+ *    Multi-coaster: the ACTIVE `coasterView` OPTIONALLY exposes
+ *    `getAdditionalCoasterViews?: () => readonly CoasterRenderView[]` (Lane 3
+ *    supplies it). Each returned stable read-only view (for every OTHER
+ *    coaster unit, never the active primary) gets its OWN pooled
+ *    `CoasterRenderer`/group keyed by view identity, so multiple coasters and
+ *    their trains render + animate independently. Alternate views carry a
+ *    null `getPreview()` and no blueprint/hint getters, so they draw only
+ *    placed track + train (no preview/ghost/blueprint/marker). The primary
+ *    renderer keeps rendering the active unit's preview/blueprint/hint and
+ *    stays the POV camera source; an absent getter is byte-identical to
+ *    single-coaster rendering. Render order is deterministic (primary first,
+ *    then units in report order).
  *  - Milestone 4 ride operations: an optional read-only `RideParticleView`
  *    (open events + facility positions) drives the pooled confetti/steam
  *    `ParticleSystem` (open-event confetti + stall-roof vapour), the
@@ -117,6 +129,12 @@ import { TerrainMesh } from './meshes/TerrainMesh.ts';
 
 /** Fallback theme before any palette is applied (`temperate` = M1–M6 look). */
 const DEFAULT_PALETTE: ThemePalette = 'temperate';
+
+/**
+ * Shared empty list for the multi-coaster getter's absent/failed path (no
+ * per-frame allocation). Frozen so no pooled renderer can mutate it.
+ */
+const EMPTY_COASTER_VIEWS: readonly CoasterRenderView[] = Object.freeze([]);
 
 // Locked UX-2 integration contract (docs/BUILDING_UX.md): Lane 3 imports the
 // preview view type from this module; the shape lives with its renderer.
@@ -190,6 +208,26 @@ export class SceneManager {
   /** Read-only coaster view supplied by Lane 3 (never mutated here). */
   private readonly coasterView: CoasterRenderView | null;
   private readonly coasterRenderer: CoasterRenderer | null;
+  /**
+   * Multi-coaster pool: one INDEPENDENT `CoasterRenderer` per additional
+   * coaster unit reported by the primary view's OPTIONAL
+   * `getAdditionalCoasterViews()`. Keyed by the stable view-object IDENTITY
+   * (never index) so a coaster keeps its meshes + train animation across
+   * frames. The primary coaster (`this.coasterView` / `this.coasterRenderer`)
+   * is NEVER a member, so the active builder preview/blueprint/hint stays
+   * single-sourced and no view is rendered twice. The pool stays EMPTY
+   * whenever the getter is absent → byte-identical single-coaster behaviour.
+   */
+  private readonly additionalCoasterRenderers = new Map<
+    CoasterRenderView,
+    CoasterRenderer
+  >();
+  /**
+   * Monotonic counter handing out unique `'coaster.unit<N>'` scene-graph name
+   * prefixes to pooled renderers (identity-keyed entries may be created/
+   * disposed across the session; the counter never reuses a prefix).
+   */
+  private nextAdditionalCoasterPrefix = 0;
   /** Read-only ride-operations view supplied by Lane 3 (M4; never mutated). */
   private readonly operations: RideParticleView | null;
   private readonly rideBooths: RideBoothsMesh | null;
@@ -451,6 +489,10 @@ export class SceneManager {
     if (this.coasterRenderer && this.coasterView) {
       this.coasterRenderer.refresh(this.coasterView, this.map, dt);
     }
+    // Multi-coaster: keep one independent renderer per additional coaster
+    // unit the primary view exposes (no-op when `getAdditionalCoasterViews`
+    // is absent → identical to single-coaster rendering).
+    this.syncAdditionalCoasters(dt);
     if (this.flatRideRenderer && this.flatRides) {
       this.flatRideRenderer.refresh(this.flatRides, dt);
     }
@@ -647,6 +689,9 @@ export class SceneManager {
     if (this.props) this.props.dispose();
     if (this.guestRenderer) this.guestRenderer.dispose();
     if (this.coasterRenderer) this.coasterRenderer.dispose();
+    // Multi-coaster pool: release every additional unit's renderer + group
+    // (primary disposed above; scene.clear() drops the groups themselves).
+    this.disposeAdditionalCoasters();
     if (this.rideBooths) this.rideBooths.dispose();
     if (this.flatRideRenderer) this.flatRideRenderer.dispose();
     if (this.sceneryRenderer) this.sceneryRenderer.dispose();
@@ -693,6 +738,95 @@ export class SceneManager {
       });
     }
     this.particles.setSteamEmitters(emitters);
+  }
+
+  /**
+   * Multi-coaster pool sync (T-lane-2). Reads the ACTIVE primary view's
+   * OPTIONAL `getAdditionalCoasterViews()` and keeps one INDEPENDENT
+   * `CoasterRenderer` alive per additional coaster view, keyed by the stable
+   * view-object IDENTITY (never index) so each unit retains its own
+   * track/ghost/train/blueprint group and GPU resources across frames.
+   *
+   * Guarantees:
+   *  - the primary `coasterView`/`coasterRenderer` are untouched (still the
+   *    sole source of the active builder's preview/blueprint/hint, and the
+   *    POV camera source); any returned view that IS the primary object (or
+   *    a duplicate already rendered this frame) is skipped — no double-render;
+   *  - a missing getter, a thrown call, or a non-array return is treated as
+   *    EMPTY, so behaviour is byte-identical to single-coaster rendering;
+   *  - new views get a freshly-constructed renderer added to the scene root
+   *    with a unique `'coaster.unit<N>'` name namespace; departed views have
+   *    their group detached and the renderer `dispose()`d (resources freed);
+   *  - a deterministic render order is enforced via ascending
+   *    `group.renderOrder` following the view order Lane 3 reports (the
+   *    primary holds the default order `0`, additional units `1..N`).
+   *
+   * Alternate views are plain placed-track views (null `getPreview()`, no
+   * blueprint getter, no placement hint); `CoasterRenderer.refresh` already
+   * narrows those optional getters at runtime and hides the ghost/blueprint/
+   * marker for them, so no preview/ghost/hint is ever drawn for a non-active
+   * unit.
+   */
+  private syncAdditionalCoasters(dt: number): void {
+    const primary = this.coasterView;
+    if (!primary || typeof primary.getAdditionalCoasterViews !== 'function') {
+      // No getter wired: tear the pool down if one previously existed, then
+      // leave rendering exactly as the single-coaster path.
+      if (this.additionalCoasterRenderers.size > 0) this.disposeAdditionalCoasters();
+      return;
+    }
+
+    let views: readonly CoasterRenderView[];
+    try {
+      const result = primary.getAdditionalCoasterViews();
+      views = Array.isArray(result) ? result : EMPTY_COASTER_VIEWS;
+    } catch {
+      // A faulty supplier must never crash the frame loop.
+      views = EMPTY_COASTER_VIEWS;
+    }
+
+    // Deterministic iteration: de-dupe by identity in report order, dropping
+    // any entry that is the active primary object (already rendered).
+    const wanted: CoasterRenderView[] = [];
+    const seen = new Set<CoasterRenderView>();
+    for (const view of views) {
+      if (!view || typeof view !== 'object') continue;
+      if (view === primary) continue;
+      if (seen.has(view)) continue;
+      seen.add(view);
+      wanted.push(view);
+    }
+
+    // Retire pooled renderers whose view is gone this frame.
+    for (const [view, renderer] of this.additionalCoasterRenderers) {
+      if (seen.has(view)) continue;
+      this.scene.remove(renderer.group);
+      renderer.dispose();
+      this.additionalCoasterRenderers.delete(view);
+    }
+
+    // Create-then-refresh in report order so render order + names are stable.
+    for (let i = 0; i < wanted.length; i++) {
+      const view = wanted[i];
+      let renderer = this.additionalCoasterRenderers.get(view);
+      if (!renderer) {
+        renderer = new CoasterRenderer(`coaster.unit${this.nextAdditionalCoasterPrefix++}`);
+        this.scene.add(renderer.group);
+        this.additionalCoasterRenderers.set(view, renderer);
+      }
+      // Primary keeps order 0; additional units get 1..N for determinism.
+      renderer.group.renderOrder = i + 1;
+      renderer.refresh(view, this.map, dt);
+    }
+  }
+
+  /** Detach + dispose every pooled additional-coaster renderer. */
+  private disposeAdditionalCoasters(): void {
+    for (const renderer of this.additionalCoasterRenderers.values()) {
+      this.scene.remove(renderer.group);
+      renderer.dispose();
+    }
+    this.additionalCoasterRenderers.clear();
   }
 
   /** Warm sunlight + hemisphere fill + shadow rig covering the whole map.

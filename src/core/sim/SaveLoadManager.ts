@@ -16,6 +16,7 @@ import {
   SAVE_GAME_MAX_BYTES,
   SAVE_GAME_VERSION,
   STAFF_BREAKDOWN_CHANCE_PER_SECOND,
+  type CoasterFleetSnapshot,
   type SaveLoadContext,
   type SaveLoadManager as SaveLoadManagerContract,
   type SaveLoadManagerOptions,
@@ -85,6 +86,9 @@ export class SaveLoadManager implements SaveLoadManagerContract {
       parkElapsedSeconds: c.clock.getElapsedSeconds(),
       ...(c.finance !== undefined ? { finance: c.finance.exportFinanceSnapshot() } : {}),
       ...(c.marketing !== undefined ? { marketing: c.marketing.exportMarketingSnapshot() } : {}),
+      ...(c.coasterFleet !== undefined
+        ? { coasters: c.coasterFleet.exportCoasterFleetSnapshot() }
+        : {}),
     };
     return save;
   }
@@ -226,8 +230,14 @@ export class SaveLoadManager implements SaveLoadManagerContract {
   private hydrate(save: SerializedSaveGame): boolean {
     try {
       const c = this.context;
-      // 1-4. Reset live simulation managers.
-      c.operations.reset();
+      const fleet = c.coasterFleet;
+      // 1-4. Reset live simulation managers. With a fleet, resetAll clears every
+      // unit (operations/booths/track/physics) before the shared resets.
+      if (fleet !== undefined) {
+        fleet.resetAll();
+      } else {
+        c.operations.reset();
+      }
       c.flatRides.reset();
       c.staff.reset({
         seed: save.staff.seed,
@@ -236,18 +246,37 @@ export class SaveLoadManager implements SaveLoadManagerContract {
         forcedBreakdown: null,
       });
       c.guests.reset({ seed: save.scenario.guestSeed });
-      // 5. Clear builder and unload physics.
-      c.builder.clear();
-      c.physics.setCoaster(null);
+      // 5. Clear builder and unload physics (fleet resetAll already did every unit).
+      if (fleet === undefined) {
+        c.builder.clear();
+        c.physics.setCoaster(null);
+      }
       // 6. Restore world map objects/terrain.
       if (!c.world.importWorldSnapshot(save.world)) return false;
-      // 7-8. Restore builder chain and reload a parked idle train.
-      if (!c.builder.importCoasterSnapshot(save.builder)) return false;
-      c.physics.setCoaster(c.builder.getCoaster());
-      c.physics.reset();
+      // 7-8. Restore builder chain / fleet and reload parked idle trains.
+      if (fleet !== undefined) {
+        const fleetSnapshot: CoasterFleetSnapshot = save.coasters ?? {
+          units: [
+            {
+              unitId: 1,
+              builder: save.builder,
+              operations: save.operations,
+            },
+          ],
+          activeUnitId: 1,
+          nextUnitId: 2,
+        };
+        if (!fleet.importCoasterFleetSnapshot(fleetSnapshot)) return false;
+      } else {
+        if (!c.builder.importCoasterSnapshot(save.builder)) return false;
+        c.physics.setCoaster(c.builder.getCoaster());
+        c.physics.reset();
+      }
       // 9-14. Restore flat rides, operations, staff, research, scenario, economy.
       if (!c.flatRides.importFlatRideSnapshot(save.flatRides)) return false;
-      if (!c.operations.importOperationsSnapshot(save.operations)) return false;
+      if (fleet === undefined) {
+        if (!c.operations.importOperationsSnapshot(save.operations)) return false;
+      }
       if (!c.staff.importStaffSnapshot(save.staff)) return false;
       if (!c.research.importResearchSnapshot(save.research)) return false;
       if (!c.scenario.importScenarioSnapshot(save.scenario)) return false;

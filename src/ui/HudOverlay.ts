@@ -109,6 +109,14 @@ export interface HudCoasterPickerState extends CoasterPickerState {
   readonly pieceType: TrackPieceKind;
 }
 
+/** One selectable coaster unit shown in the builder's coaster switcher. */
+export interface HudCoasterFleetItem {
+  readonly unitId: number;
+  readonly label: string;
+  readonly status: string;
+  readonly active: boolean;
+}
+
 /**
  * Lane-3 HUD input state: the locked M3 `CoasterParkState` widened for M5 —
  * `toolMode` uses the closed `ExpansionBuildToolMode` union (T5.3 dock) and
@@ -187,6 +195,11 @@ export interface HudCoasterState
    * button tooltip; optional during the lock window.
    */
   readonly parkEntryFee?: number;
+  /**
+   * Coexisting coaster units in creation order. Drives the builder's active-
+   * coaster switcher and New coaster action; optional for legacy callers.
+   */
+  readonly coasterFleet?: readonly HudCoasterFleetItem[];
 }
 
 /** User-intent callbacks routed back to the app (main.ts owns selection). */
@@ -224,9 +237,13 @@ export interface HudHandlers {
   onBlueprintSelected(id: BlueprintId): void;
   /** M9 T9.3: rotate the blueprint ghost (R key or the dock rotate control). */
   onBlueprintRotateRequested(): void;
+  /** Select an existing coaster unit for building/inspection. */
+  onCoasterSelected(unitId: number): void;
+  /** Start (or select) a new empty coaster without clearing the others. */
+  onNewCoasterRequested(): void;
   /** M3: undo the most recently placed track piece. */
   onUndoRequested(): void;
-  /** M3: clear the whole coaster chain. */
+  /** M3: clear the active coaster chain and its booths. */
   onClearRequested(): void;
   /** M3: re-dispatch the free test train for a closed circuit. */
   onRunTestRequested(): void;
@@ -494,6 +511,7 @@ const ICONS = {
   // text carries the label).
   guide:
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6c-1.8-1.6-4.2-2-7-2v14c2.8 0 5.2.4 7 2 1.8-1.6 4.2-2 7-2V4c-2.8 0-5.2.4-7 2Z"/><path d="M12 6v14"/></svg>',
+  plus: '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>',
   audio:
     '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5v5h3.5L12 19V5L7.5 9.5H4Z"/><path d="M15.5 9.2a4 4 0 0 1 0 5.6"/><path d="M18 6.8a7.5 7.5 0 0 1 0 10.4"/></svg>',
   // --- M3 coaster pieces + controls (procedural, decorative) ----------------
@@ -631,8 +649,14 @@ export class HudOverlay {
   private readonly paletteRow: HTMLElement;
   /** The M9 blueprint catalog row (hidden unless the Blueprints tab is active). */
   private readonly blueprintRow: HTMLElement;
+  /** Rotate action shown beside the builder tabs on the Blueprints tab. */
+  private readonly blueprintRotateButton: HTMLButtonElement;
   /** One toggle button per catalog blueprint id. */
   private readonly blueprintButtons: ReadonlyMap<BlueprintId, HTMLButtonElement>;
+  /** Coaster switcher row (active-coaster select + New coaster button). */
+  private readonly fleetRow: HTMLElement;
+  private readonly coasterSelect: HTMLSelectElement;
+  private lastFleetKey = '';
 
   /** Rendered-value cache: DOM writes happen only on change. */
   private lastCash: number | null = null;
@@ -753,7 +777,10 @@ export class HudOverlay {
     this.builderTabButtons = panel.builderTabButtons;
     this.paletteRow = panel.paletteRow;
     this.blueprintRow = panel.blueprintRow;
+    this.blueprintRotateButton = panel.blueprintRotateButton;
     this.blueprintButtons = panel.blueprintButtons;
+    this.fleetRow = panel.fleetRow;
+    this.coasterSelect = panel.coasterSelect;
   }
 
   // --- Construction ---------------------------------------------------------
@@ -1448,7 +1475,10 @@ export class HudOverlay {
     builderTabButtons: Map<HudBuilderTab, HTMLButtonElement>;
     paletteRow: HTMLElement;
     blueprintRow: HTMLElement;
+    blueprintRotateButton: HTMLButtonElement;
     blueprintButtons: Map<BlueprintId, HTMLButtonElement>;
+    fleetRow: HTMLElement;
+    coasterSelect: HTMLSelectElement;
   } {
     const panel = document.createElement('div');
     panel.className = 'hud-bar hud-coaster';
@@ -1461,8 +1491,10 @@ export class HudOverlay {
     // M9 T9.3: builder tab row — 'Track pieces' (the M3/M5 palette) vs.
     // 'Blueprints' (one-click catalog ghost mode). Native toggle buttons with
     // aria-pressed; main.ts routes the switch through onBuilderTabSelected.
+    const tabsRow = document.createElement('div');
+    tabsRow.className = 'hud-coaster-row hud-coaster-tabs';
     const tabs = document.createElement('div');
-    tabs.className = 'hud-coaster-row hud-coaster-tabs';
+    tabs.className = 'hud-coaster-tab-group';
     tabs.setAttribute('role', 'group');
     tabs.setAttribute('aria-label', 'Coaster builder mode');
     const builderTabButtons = new Map<HudBuilderTab, HTMLButtonElement>();
@@ -1497,6 +1529,40 @@ export class HudOverlay {
     if (this.blueprintDefs.length === 0) {
       builderTabButtons.get('blueprints')!.hidden = true;
     }
+
+    // Coaster switcher row: choose among coexisting coasters or start a new
+    // one without clearing the current coasters. The native labelled select
+    // exposes each unit's state; New coaster creates/selects an empty draft.
+    const fleetRow = document.createElement('div');
+    fleetRow.className = 'hud-coaster-row hud-coaster-fleet';
+    const fleetLabel = document.createElement('label');
+    fleetLabel.className = 'visually-hidden';
+    fleetLabel.htmlFor = 'hud-coaster-select';
+    fleetLabel.textContent = 'Active coaster';
+    const coasterSelect = document.createElement('select');
+    coasterSelect.id = 'hud-coaster-select';
+    coasterSelect.className = 'hud-coaster-select';
+    coasterSelect.title = 'Choose which coaster to build or inspect';
+    coasterSelect.addEventListener(
+      'change',
+      () => {
+        const unitId = Number(coasterSelect.value);
+        if (Number.isInteger(unitId)) this.handlers.onCoasterSelected(unitId);
+      },
+      listenerOptions,
+    );
+    const newCoasterButton = document.createElement('button');
+    newCoasterButton.type = 'button';
+    newCoasterButton.dataset.action = 'new-coaster';
+    newCoasterButton.title = 'Start another coaster without clearing the others';
+    newCoasterButton.innerHTML =
+      ICONS.plus + '<span class="btn-label">New coaster</span>';
+    newCoasterButton.addEventListener(
+      'click',
+      () => this.handlers.onNewCoasterRequested(),
+      listenerOptions,
+    );
+    fleetRow.append(fleetLabel, coasterSelect, newCoasterButton);
 
     // Palette row: one native labelled toggle button per closed piece kind.
     const palette = document.createElement('div');
@@ -1574,7 +1640,9 @@ export class HudOverlay {
       () => this.handlers.onBlueprintRotateRequested(),
       listenerOptions,
     );
-    blueprintRow.append(this.makeSeparator(), blueprintRotate);
+    // Rotate sits beside the builder tabs (not under the blueprint grid) so
+    // the desktop side card fits its compact height budget without scrolling.
+    tabsRow.append(tabs, blueprintRotate);
 
     // Info row: guidance/status text + summary chips.
     const info = document.createElement('div');
@@ -1656,11 +1724,11 @@ export class HudOverlay {
     );
     actions.append(undo, clear, runTest, rideControls);
 
-    panel.append(tabs, palette, blueprintRow, info, actions);
-    // Post-M10 QA: float the builder above the dock as a fixed overlay
-    // (pinned by --hud-dock-h in CSS) so opening it never stretches the
-    // footer up over the map centre; the footer height stays stable for
-    // every other anchored panel.
+    panel.append(tabsRow, fleetRow, palette, blueprintRow, info, actions);
+    // Fixed overlay out of flow so opening the builder never stretches the
+    // footer. On narrow layouts CSS floats it above the dock; on desktop it
+    // docks right under the top bar, opposite guided building, so the park
+    // centre stays visible and clickable while placing a coaster.
     //
     // Mount site: a DIRECT child of #hud-bottom (the `.hud--bottom` wrapper),
     // never on <body> and never inside the dock's `.hud-bar`:
@@ -1692,7 +1760,10 @@ export class HudOverlay {
       builderTabButtons,
       paletteRow: palette,
       blueprintRow,
+      blueprintRotateButton: blueprintRotate,
       blueprintButtons,
+      fleetRow,
+      coasterSelect,
     };
   }
 
@@ -1892,6 +1963,35 @@ export class HudOverlay {
     if (this.blueprintRow.hidden !== !showBlueprints) {
       this.blueprintRow.hidden = !showBlueprints;
     }
+    const showRotate = showBlueprints && this.blueprintDefs.length > 0;
+    if (this.blueprintRotateButton.hidden !== !showRotate) {
+      this.blueprintRotateButton.hidden = !showRotate;
+    }
+    const fleet = state.coasterFleet;
+    const fleetVisible = coasterActive && fleet !== undefined && fleet.length > 0;
+    if (this.fleetRow.hidden !== !fleetVisible) {
+      this.fleetRow.hidden = !fleetVisible;
+    }
+    if (fleetVisible && fleet !== undefined) {
+      const activeId = fleet.find((unit) => unit.active)?.unitId ?? fleet[0].unitId;
+      const fleetKey =
+        `${activeId}|` +
+        fleet.map((unit) => `${unit.unitId}:${unit.label}:${unit.status}`).join('|');
+      if (fleetKey !== this.lastFleetKey) {
+        this.lastFleetKey = fleetKey;
+        const fragment = document.createDocumentFragment();
+        for (const unit of fleet) {
+          const option = document.createElement('option');
+          option.value = String(unit.unitId);
+          option.textContent = `${unit.label} — ${unit.status}`;
+          fragment.append(option);
+        }
+        this.coasterSelect.replaceChildren(fragment);
+        this.coasterSelect.value = String(activeId);
+      } else if (this.coasterSelect.value !== String(activeId)) {
+        this.coasterSelect.value = String(activeId);
+      }
+    }
     for (const [id, button] of this.blueprintButtons) {
       const pressed = showBlueprints && state.activeBlueprintId === id;
       const current = button.getAttribute('aria-pressed');
@@ -1911,9 +2011,8 @@ export class HudOverlay {
         const status = state.blueprintStatus;
         if (state.coasterClosed) {
           guideText =
-            // QA-03: point at the concrete next action on BOTH tabs — the
-            // Ride controls button is rendered in the shared actions row.
-            'Circuit closed — next step: Ride controls opens the inspector to place the booths and open the ride. Blueprints never replace existing track — clear the circuit to stamp another.';
+            // QA-03 + multi-coaster: name the concrete next actions in the shared actions row.
+            'Circuit closed — choose Ride controls below to open it, or New coaster to build another.';
           guideState = 'info';
         } else if (state.activeBlueprintId === null) {
           guideText =
@@ -1939,7 +2038,7 @@ export class HudOverlay {
           ? 'Circuit closed — ride operations run the trains while the ride is open.'
           : // QA-03: point at the concrete next action instead of leaving the
             // player to discover the ride controls on their own.
-            'Circuit closed — the test train is running. Next step: Ride controls opens the inspector to place the booths and open the ride.';
+            'Circuit closed — choose Ride controls below to open it, or New coaster to build another.';
         guideState = 'info';
       } else if (state.placementHint !== null) {
         const hint = state.placementHint;

@@ -141,6 +141,22 @@ export interface CoasterRenderView
    * arrow, `NextPlacementMarkerMesh`); absent getter = no marker at all.
    */
   getPlacementHint?: () => TrackPlacementHint | null;
+  /**
+   * OPTIONAL multi-coaster surface (renderer-local; supplied on the ACTIVE
+   * builder view by Lane 3). Returns stable read-only views for every OTHER
+   * coaster unit in the park — NEVER the active primary view object itself —
+   * each exposing `getCoaster()`/`getNodes()`/`getTrain()`. Their
+   * `getPreview()` is null, they expose no blueprint ghost surface, and no
+   * placement hint, so they render as plain placed track + train only.
+   *
+   * `SceneManager` keeps one independent `CoasterRenderer` per returned view
+   * (keyed by the stable view-object IDENTITY, not index) so multiple
+   * coasters and their trains coexist and animate independently. The primary
+   * view continues to render the active unit and all its preview/ghost/
+   * blueprint/hint exactly as before. An absent getter is byte-identical to
+   * the single-coaster M3–M10 rendering.
+   */
+  getAdditionalCoasterViews?: () => readonly CoasterRenderView[];
 }
 
 // Palette (AGENTS.md §3) --------------------------------------------------------
@@ -280,6 +296,15 @@ interface TrackBuild {
 export class CoasterRenderer {
   readonly group = new THREE.Group();
 
+  /**
+   * Scene-graph name namespace for this instance. The primary renderer keeps
+   * the default `'coaster'` prefix (byte-identical to single-coaster scenes);
+   * `SceneManager` passes a unique prefix per pooled additional-coaster
+   * renderer so no two instances share object names. Names are metadata only
+   * — they never affect rendering or picking.
+   */
+  private readonly namePrefix: string;
+
   /** Track sub-group rebuilt when the chain/circuit/terrain changes. */
   private readonly trackGroup = new THREE.Group();
   /** Persistent ghost pad + guide line (transform/color updated in place). */
@@ -326,9 +351,10 @@ export class CoasterRenderer {
   private readonly vPoint = new THREE.Vector3();
   private readonly basis = new THREE.Matrix4();
 
-  constructor() {
-    this.group.name = 'coaster';
-    this.trackGroup.name = 'coaster.track';
+  constructor(namePrefix = 'coaster') {
+    this.namePrefix = namePrefix;
+    this.group.name = namePrefix;
+    this.trackGroup.name = `${namePrefix}.track`;
     this.group.add(this.trackGroup);
 
     const standard = (
@@ -365,7 +391,7 @@ export class CoasterRenderer {
     pad.translate(0, -0.05, 0); // top face sits on the rail-top node height
     this.geometries.push(pad);
     this.ghostPad = new THREE.Mesh(pad, this.ghostMaterial);
-    this.ghostPad.name = 'coaster.ghost.pad';
+    this.ghostPad.name = `${namePrefix}.ghost.pad`;
     this.ghostPad.visible = false;
     this.ghostPad.frustumCulled = false;
 
@@ -385,7 +411,7 @@ export class CoasterRenderer {
     });
     this.materials.push(this.ghostLineMaterial);
     this.ghostLine = new THREE.Line(lineGeometry, this.ghostLineMaterial);
-    this.ghostLine.name = 'coaster.ghost.line';
+    this.ghostLine.name = `${namePrefix}.ghost.line`;
     this.ghostLine.visible = false;
     this.ghostLine.frustumCulled = false;
 
@@ -395,14 +421,14 @@ export class CoasterRenderer {
     const loopRing = new THREE.TorusGeometry(VERTICAL_LOOP_RADIUS, RAIL_RADIUS * 1.7, 8, 32);
     this.geometries.push(loopRing);
     this.ghostLoop = new THREE.Mesh(loopRing, this.ghostMaterial);
-    this.ghostLoop.name = 'coaster.ghost.loop';
+    this.ghostLoop.name = `${namePrefix}.ghost.loop`;
     this.ghostLoop.visible = false;
     this.ghostLoop.frustumCulled = false;
 
     const brakeBareGeometry = new THREE.BoxGeometry(0.78, 0.05, 0.14);
     this.geometries.push(brakeBareGeometry);
     this.ghostBrakeBar = new THREE.Mesh(brakeBareGeometry, this.ghostMaterial);
-    this.ghostBrakeBar.name = 'coaster.ghost.brakes';
+    this.ghostBrakeBar.name = `${namePrefix}.ghost.brakes`;
     this.ghostBrakeBar.position.set(0, 0.03, 0);
     this.ghostBrakeBar.visible = false;
     this.ghostPad.add(this.ghostBrakeBar);
@@ -410,7 +436,7 @@ export class CoasterRenderer {
     this.group.add(this.ghostPad, this.ghostLine, this.ghostLoop);
 
     // --- M9 blueprint ghost (persistent group; meshes rebuilt on change) -----
-    this.blueprintGroup.name = 'coaster.blueprint-ghost';
+    this.blueprintGroup.name = `${namePrefix}.blueprint-ghost`;
     this.blueprintGroup.visible = false;
     this.group.add(this.blueprintGroup);
     this.blueprintRailMaterial = standard(COLOR_GHOST_VALID, { transparent: 0.5 });
@@ -437,7 +463,7 @@ export class CoasterRenderer {
 
     for (let k = 0; k < TRAIN_CAR_COUNT; k++) {
       const car = new THREE.Group();
-      car.name = `coaster.train.car${k}`;
+      car.name = `${namePrefix}.train.car${k}`;
       const body = new THREE.Mesh(bodyGeometry, carBodyMaterial);
       const nose = new THREE.Mesh(noseGeometry, carNoseMaterial);
       for (const mesh of [body, nose]) {
@@ -633,7 +659,7 @@ export class CoasterRenderer {
         footprint.length,
       );
       pads.instanceMatrix.setUsage(THREE.StaticDrawUsage);
-      pads.name = 'coaster.blueprint.footprint';
+      pads.name = `${this.namePrefix}.blueprint.footprint`;
       pads.frustumCulled = false;
       const dummy = new THREE.Object3D();
       for (let i = 0; i < footprint.length; i++) {
@@ -686,7 +712,7 @@ export class CoasterRenderer {
         true,
       );
       const rail = new THREE.Mesh(railGeometry, this.blueprintRailMaterial);
-      rail.name = 'coaster.blueprint.rail';
+      rail.name = `${this.namePrefix}.blueprint.rail`;
       rail.frustumCulled = false;
       this.blueprintBuild.rail = rail;
       this.blueprintGroup.add(rail);
@@ -712,7 +738,7 @@ export class CoasterRenderer {
       const boundsGeometry = new THREE.BufferGeometry();
       boundsGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
       const boundsLine = new THREE.LineLoop(boundsGeometry, this.blueprintBoundsMaterial);
-      boundsLine.name = 'coaster.blueprint.bounds';
+      boundsLine.name = `${this.namePrefix}.blueprint.bounds`;
       boundsLine.frustumCulled = false;
       this.blueprintBuild.boundsLine = boundsLine;
       this.blueprintGroup.add(boundsLine);
@@ -796,7 +822,7 @@ export class CoasterRenderer {
     ties.instanceMatrix.setUsage(THREE.StaticDrawUsage);
     ties.castShadow = true;
     ties.receiveShadow = true;
-    ties.name = 'coaster.ties';
+    ties.name = `${this.namePrefix}.ties`;
     let tieN = 0;
     for (let i = 0; i < tieCount; i++) {
       const u = ((i + 0.5) / tieCount) % 1;
@@ -832,7 +858,7 @@ export class CoasterRenderer {
     supports.instanceMatrix.setUsage(THREE.StaticDrawUsage);
     supports.castShadow = true;
     supports.receiveShadow = true;
-    supports.name = 'coaster.supports';
+    supports.name = `${this.namePrefix}.supports`;
     const dummy = new THREE.Object3D();
     let supportN = 0;
     for (let i = 0; i < supportCount; i++) {
@@ -890,7 +916,7 @@ export class CoasterRenderer {
     ties.instanceMatrix.setUsage(THREE.StaticDrawUsage);
     ties.castShadow = true;
     ties.receiveShadow = true;
-    ties.name = 'coaster.ties';
+    ties.name = `${this.namePrefix}.ties`;
     const brakeColor = new THREE.Color(0xfbbf24);
     const tieColor = new THREE.Color(COLOR_TIE);
     let tieN = 0;
@@ -933,7 +959,7 @@ export class CoasterRenderer {
     supports.instanceMatrix.setUsage(THREE.StaticDrawUsage);
     supports.castShadow = true;
     supports.receiveShadow = true;
-    supports.name = 'coaster.supports';
+    supports.name = `${this.namePrefix}.supports`;
     const dummy = new THREE.Object3D();
     let supportN = 0;
     for (let i = 0; i < supportCount; i++) {

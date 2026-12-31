@@ -247,6 +247,11 @@ body {
   background: rgba(8, 47, 73, 0.18);
 }
 
+.hud button[aria-pressed='true'] .hud-coaster-chip {
+  color: var(--accent-ink);
+  background: rgba(8, 47, 73, 0.18);
+}
+
 /* --- M8 T8.3 audio controls (mute toggle + master volume) ------------------
    Native controls only: the mute button is a `.hud button` (inherits the
    shared button / hover / focus-visible / aria-pressed styling above); the
@@ -352,11 +357,12 @@ body {
 }
 
 .hud-coaster {
-  /* Post-M10 QA: the builder floats above the dock as a fixed overlay pinned
-     by --hud-dock-h, so opening it never stretches the footer up over the map
-     centre (and the footer height stays stable for panel anchoring). A column
-     flex container must never wrap into a phantom second column (that clipped
-     content off-screen); tall panels scroll internally instead.
+  /* Narrow layout: the builder floats above the dock as a fixed overlay
+     pinned by --hud-dock-h, so opening it never stretches the footer. From
+     900px up it becomes a compact right-side card instead (see below), leaving
+     the diorama centre and gate clear while choosing a placement spot. A
+     column flex container must never wrap into a phantom second column (that
+     clipped content off-screen); tall panels scroll internally instead.
      Mount site invariant: this panel is a DIRECT child of #hud-bottom (see
      HudOverlay.buildCoasterPanel) — the `.hud` ancestor supplies the shared
      button sizing / aria-pressed / focus-visible rules, and being outside the
@@ -385,6 +391,39 @@ body {
   justify-content: center;
   gap: 4px;
   flex-wrap: wrap;
+}
+
+/* Coexisting coasters: compact labelled select + New coaster action. */
+.hud-coaster-fleet {
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
+.hud-coaster-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 220px;
+  min-height: var(--hit-target);
+  padding: 6px 10px;
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.78);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+}
+
+.hud-coaster-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.hud-coaster-fleet [data-action='new-coaster'] {
+  flex: none;
+  padding-inline: 10px;
+  border-color: rgba(56, 189, 248, 0.35);
 }
 
 /* QA-03 (docs/PLAYTHROUGH_QA.md): the builder's "Ride controls" next-step
@@ -435,6 +474,85 @@ body {
   background: rgba(148, 163, 184, 0.14);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+/* Desktop: a compact side card keeps the diorama's centre and gate clear.
+   It takes the right-hand slot opposite the guided-build card on the left;
+   the bottom dock holds enough controls on its own. Stacking a wide builder
+   over the dock used to cover most of the park while choosing a spot. */
+@media (min-width: 900px) {
+  .hud-coaster {
+    top: calc(var(--hud-top-h, 64px) + 8px);
+    bottom: auto;
+    left: auto;
+    right: 12px;
+    width: min(352px, calc(100vw - 24px));
+    max-height: calc(
+      100dvh - var(--hud-top-h, 64px) - var(--hud-dock-h, 96px) - 8px
+    );
+    padding: 8px 12px;
+    gap: 3px;
+    transform: none;
+  }
+  .hud-coaster-row {
+    justify-content: flex-start;
+  }
+  .hud-coaster-guide {
+    text-align: left;
+  }
+  .hud-blueprint-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: stretch;
+    gap: 4px;
+  }
+  .hud-blueprint-row > button {
+    display: grid;
+    grid-template-columns: 16px minmax(0, 1fr);
+    align-content: center;
+    justify-content: start;
+    gap: 0 4px;
+    min-width: 0;
+    padding: 3px 8px;
+    font-size: 12px;
+    text-align: left;
+  }
+  .hud-blueprint-row > button .icon {
+    grid-row: 1 / span 2;
+    width: 16px;
+    height: 16px;
+  }
+  .hud-blueprint-row > button .btn-label {
+    grid-column: 2;
+    grid-row: 1;
+    white-space: nowrap;
+  }
+  .hud .hud-blueprint-row > button .hud-coaster-chip {
+    grid-column: 2;
+    grid-row: 2;
+    justify-self: start;
+    margin-left: 0;
+    padding: 1px 5px;
+    line-height: 1.35;
+  }
+  .hud-blueprint-row > .hud-sep {
+    display: none;
+  }
+  .hud-coaster-tabs [data-action='blueprint-rotate'] {
+    align-items: center;
+  }
+  .hud-coaster-actions > button {
+    flex: 1 1 auto;
+    padding-inline: 8px;
+  }
+  .hud-coaster-fleet .hud-coaster-select {
+    max-width: none;
+  }
+  /* The builder occupies the inspector's slot while open; keep the hidden
+     pill out of keyboard focus and out from under the glass card. */
+  #app:has(#hud-coaster-panel:not([hidden])) .ride-pill {
+    visibility: hidden;
+  }
 }
 
 /* Native disabled state for Undo / Clear when the chain is empty. */
@@ -1611,6 +1729,11 @@ body {
    the segmented tab row and the blueprint cost chips need extra rules. */
 
 .hud-coaster-tabs {
+  gap: 2px;
+}
+
+.hud-coaster-tab-group {
+  display: flex;
   gap: 2px;
 }
 

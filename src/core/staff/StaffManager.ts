@@ -12,10 +12,11 @@
  *    driven by a dedicated seeded mulberry32 PRNG;
  *  - the live cached 0..999 park rating computed from bound guest/ride views.
  *
- * One-way references only: `bindGuests(guests)` and `bindRides(coaster,
- * flatRides)`. None of the bound managers references this manager. All timing
- * is fixed-step and deterministic; no `three`, DOM, wall-clock time or
- * `Math.random`.
+ * One-way references only: `bindGuests(guests)`, `bindRides(coaster,
+ * flatRides)` (single-coaster legacy binding) and `bindCoasterRides(coasters)`
+ * (multi-coaster list preserving the flat-ride binding). None of the bound
+ * managers references this manager. All timing is fixed-step and
+ * deterministic; no `three`, DOM, wall-clock time or `Math.random`.
  */
 import {
   BREAKDOWN_AUTO_RECOVER_SECONDS,
@@ -241,7 +242,7 @@ export class StaffManager implements SaveableStaffManager {
 
   // One-way bindings (never referenced back by the bound managers).
   private guests: StaffGuestManager | null = null;
-  private coaster: BreakdownCoasterOperations | null = null;
+  private coasters: BreakdownCoasterOperations[] = [];
   private flatRides: BreakdownFlatRideManager | null = null;
 
   // Configured deterministic PRNG options.
@@ -448,8 +449,28 @@ export class StaffManager implements SaveableStaffManager {
     for (const member of this.staff) {
       if (member.state === 'to-repair' || member.state === 'repairing') return false;
     }
-    this.coaster = coaster;
+    this.coasters = coaster !== null ? [coaster] : [];
     this.flatRides = flatRides;
+    this.refreshRating();
+    return true;
+  }
+
+  /**
+   * Multi-coaster binding: replaces the coaster-operations list while keeping
+   * the current flat-ride binding. Live rebinding is allowed even while
+   * breakdown statuses/repairs exist (removed rides reconcile away next tick).
+   */
+  bindCoasterRides(coasters: readonly BreakdownCoasterOperations[] | null): boolean {
+    if (coasters === null) {
+      this.coasters = [];
+      this.refreshRating();
+      return true;
+    }
+    if (!Array.isArray(coasters)) return false;
+    for (const entry of coasters) {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    }
+    this.coasters = coasters.slice();
     this.refreshRating();
     return true;
   }
@@ -595,8 +616,20 @@ export class StaffManager implements SaveableStaffManager {
     // 2b. Random breakdown rolls (dedicated deterministic PRNG stream).
     if (this.autoBreakdowns) {
       const threshold = Math.min(1, this.chancePerSecond * dt);
-      const coaster = this.coaster;
-      if (coaster !== null) {
+      // Coasting rides are rolled in ascending rideId (creation order ties),
+      // each eligible coaster drawing one roll then (on trigger) one kind roll.
+      const coasterList = this.coasters
+        .map((ops, index) => ({ ops, index }))
+        .sort((a, b) => {
+          const aid = a.ops.rideId;
+          const bid = b.ops.rideId;
+          if (aid === null && bid === null) return a.index - b.index;
+          if (aid === null) return 1;
+          if (bid === null) return -1;
+          if (aid !== bid) return aid - bid;
+          return a.index - b.index;
+        });
+      for (const { ops: coaster } of coasterList) {
         const rideId = coaster.rideId;
         if (
           rideId !== null &&
@@ -793,8 +826,8 @@ export class StaffManager implements SaveableStaffManager {
     }
 
     // Restore every bound broken ride to operational before dropping trackers.
-    if (this.coaster !== null && this.coaster.brokenDown) {
-      this.coaster.setBroken(false);
+    for (const ops of this.coasters) {
+      if (ops.brokenDown) ops.setBroken(false);
     }
     if (this.flatRides !== null) {
       for (const ride of this.flatRides.getFlatRides().slice()) {
@@ -969,10 +1002,18 @@ export class StaffManager implements SaveableStaffManager {
     this.events.push(event);
   }
 
+  /** Finds the bound coaster operations currently owning `rideId`. */
+  private findCoasterOperations(rideId: number): BreakdownCoasterOperations | null {
+    for (const ops of this.coasters) {
+      if (ops.rideId === rideId) return ops;
+    }
+    return null;
+  }
+
   /** True iff the ride still exists AND its manager reports it broken. */
   private isRideTrackedBroken(rideKind: RideKind, rideId: number): boolean {
     if (rideKind === 'coaster') {
-      const ops = this.coaster;
+      const ops = this.findCoasterOperations(rideId);
       if (ops === null) return false;
       if (ops.rideId !== rideId) return false;
       if (ops.entranceExit === null) return false;
@@ -986,7 +1027,7 @@ export class StaffManager implements SaveableStaffManager {
 
   private applySetBroken(rideKind: RideKind, rideId: number, broken: boolean): boolean {
     if (rideKind === 'coaster') {
-      const ops = this.coaster;
+      const ops = this.findCoasterOperations(rideId);
       if (ops === null) return false;
       if (ops.rideId !== rideId) return false;
       return ops.setBroken(broken);
@@ -1007,7 +1048,7 @@ export class StaffManager implements SaveableStaffManager {
     let position: { x: number; y: number; z: number };
 
     if (rideKind === 'coaster') {
-      const ops = this.coaster;
+      const ops = this.findCoasterOperations(rideId);
       if (ops === null) return false;
       if (ops.rideId !== rideId) return false;
       if (ops.brokenDown) return false;

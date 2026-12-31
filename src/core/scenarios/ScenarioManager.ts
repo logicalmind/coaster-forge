@@ -16,6 +16,7 @@ import {
   PARK_ENTRANCE,
   STAFF_BREAKDOWN_CHANCE_PER_SECOND,
   WATER_LEVEL,
+  type Coaster,
   type ScenarioCatalog as ScenarioCatalogContract,
   type ScenarioDefinition,
   type ScenarioId,
@@ -242,7 +243,14 @@ export class ScenarioManager implements ScenarioManagerContract {
     const r = this.runtime;
 
     // Locked 11-step reset order (all validation above happened first).
-    r.operations.reset();
+    // With a fleet, resetAll replaces operations.reset + builder/physics clears
+    // and runs before guests.reset/map.applyScenarioTerrain.
+    const fleet = r.coasterFleet;
+    if (fleet !== undefined) {
+      fleet.resetAll();
+    } else {
+      r.operations.reset();
+    }
     r.flatRides.reset();
     r.staff.reset({
       seed: definition.staffSeed,
@@ -250,8 +258,10 @@ export class ScenarioManager implements ScenarioManagerContract {
       breakdownChancePerSecond: STAFF_BREAKDOWN_CHANCE_PER_SECOND,
       forcedBreakdown: null,
     });
-    r.builder.clear();
-    r.physics.setCoaster(null);
+    if (fleet === undefined) {
+      r.builder.clear();
+      r.physics.setCoaster(null);
+    }
     r.guests.reset({ seed: definition.guestSeed });
     r.map.applyScenarioTerrain(heights);
     r.economy.reset(definition.startingCash);
@@ -352,8 +362,21 @@ export class ScenarioManager implements ScenarioManagerContract {
   // Objective metric reads
   // ---------------------------------------------------------------------------
 
+  /** Closed (`builder.getCoaster() !== null`) coasters across fleet units. */
+  private closedFleetCoasters(): readonly Coaster[] {
+    const fleet = this.runtime.coasterFleet;
+    if (fleet === undefined) return [];
+    const closed: Coaster[] = [];
+    for (const unit of fleet.getUnits()) {
+      const coaster = unit.builder.getCoaster();
+      if (coaster !== null) closed.push(coaster);
+    }
+    return closed;
+  }
+
   private metric(kind: ScenarioObjectiveKind): number {
     const r = this.runtime;
+    const fleet = r.coasterFleet;
     switch (kind) {
       case 'guest_count':
         return r.guests.guestCount;
@@ -362,10 +385,14 @@ export class ScenarioManager implements ScenarioManagerContract {
       case 'park_rating':
         return r.staff.parkRating;
       case 'ride_count':
+        if (fleet !== undefined) {
+          return r.flatRides.getFlatRides().length + this.closedFleetCoasters().length;
+        }
         return r.flatRides.getFlatRides().length + (r.builder.getCoaster() !== null ? 1 : 0);
       case 'flat_ride_count':
         return r.flatRides.getFlatRides().length;
       case 'coaster_count':
+        if (fleet !== undefined) return this.closedFleetCoasters().length;
         return r.builder.getCoaster() !== null ? 1 : 0;
       case 'scenery_count':
         return r.map.getSceneryStats().total;
@@ -374,10 +401,28 @@ export class ScenarioManager implements ScenarioManagerContract {
       case 'staff_count':
         return r.staff.staffCount;
       case 'riders_completed':
+        if (fleet !== undefined) {
+          return (
+            fleet.getRiderStatsTotals().ridersCompleted +
+            r.flatRides.stats.ridersCompleted
+          );
+        }
         return r.operations.stats.ridersCompleted + r.flatRides.stats.ridersCompleted;
       case 'completed_rides':
+        if (fleet !== undefined) {
+          return fleet.getRiderStatsTotals().completedRides + r.flatRides.stats.completedCycles;
+        }
         return r.operations.stats.completedRides + r.flatRides.stats.completedCycles;
       case 'coaster_excitement': {
+        if (fleet !== undefined) {
+          let maxExcitement = 0;
+          for (const coaster of this.closedFleetCoasters()) {
+            if (coaster.ratings.excitement > maxExcitement) {
+              maxExcitement = coaster.ratings.excitement;
+            }
+          }
+          return maxExcitement;
+        }
         const coaster = r.builder.getCoaster();
         return coaster !== null ? coaster.ratings.excitement : 0;
       }

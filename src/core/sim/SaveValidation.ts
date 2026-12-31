@@ -68,6 +68,7 @@ import {
   WATER_LEVEL,
   type BuildRotation,
   type CoasterBuilderSnapshot,
+  type CoasterFleetSnapshot,
   type CoasterOperationsSnapshot,
   type EconomySnapshot,
   type ElevatedPathMap,
@@ -279,6 +280,9 @@ export function serviceTileFor(
 const LATTICE = CORNER_LATTICE_SIZE;
 const LATTICE_POINTS = LATTICE * LATTICE;
 const TILE_COUNT = GRID_SIZE * GRID_SIZE;
+
+/** Maximum coaster fleet units accepted in a save (bounded work/memory). */
+export const SAVE_GAME_MAX_FLEET_UNITS = 64;
 
 function tileIndex(x: number, z: number): number {
   return z * GRID_SIZE + x;
@@ -884,7 +888,10 @@ export function validateWorldSnapshot(raw: unknown): SaveIssue | null {
 // Snapshot map context (from validated WorldMapSnapshot + builder/flat lists)
 // -----------------------------------------------------------------------------
 
-function makeSnapshotMapContext(save: SerializedSaveGame): MapValidationContext {
+function makeSnapshotMapContext(
+  save: SerializedSaveGame,
+  additionalTrackNodes: readonly { readonly x: number; readonly z: number }[] = [],
+): MapValidationContext {
   const heights = save.world.cornerHeights;
   const worldOccupied = new Set<number>();
   worldOccupied.add(tileIndex(PARK_ENTRANCE.x, PARK_ENTRANCE.z));
@@ -898,6 +905,9 @@ function makeSnapshotMapContext(save: SerializedSaveGame): MapValidationContext 
 
   const trackTiles = new Set<number>();
   for (const node of save.builder.nodes) trackTiles.add(tileIndex(node.x, node.z));
+  // Coalition track nodes (e.g. all fleet units) only affect flat-footprint
+  // occupancy; track-vs-world/terrain checks stay unchanged.
+  for (const node of additionalTrackNodes) trackTiles.add(tileIndex(node.x, node.z));
 
   const flatFootprints = new Set<number>();
   for (const ride of save.flatRides.flatRides) {
@@ -1216,6 +1226,116 @@ export function validateOperationsSnapshot(raw: unknown): SaveIssue | null {
   const schemaIssue = checkOperationsSnapshotSchema(raw);
   if (schemaIssue !== null) return schemaIssue;
   return checkOperationsSnapshotSemantic(raw as CoasterOperationsSnapshot);
+}
+
+// -----------------------------------------------------------------------------
+// CoasterFleetSnapshot schema + semantic (additive multi-coaster section)
+// -----------------------------------------------------------------------------
+
+const FLEET_SNAPSHOT_KEYS = ['units', 'activeUnitId', 'nextUnitId'] as const;
+const FLEET_UNIT_KEYS = ['unitId', 'builder', 'operations'] as const;
+
+export function checkCoasterFleetSnapshotSchema(raw: unknown): SaveIssue | null {
+  if (!isPlainRecord(raw)) return schema('coasters snapshot must be an object');
+  if (!hasExactKeys(raw, FLEET_SNAPSHOT_KEYS)) {
+    return schema('coasters snapshot has invalid keys');
+  }
+  if (
+    !Array.isArray(raw.units) ||
+    raw.units.length === 0 ||
+    raw.units.length > SAVE_GAME_MAX_FLEET_UNITS
+  ) {
+    return schema('coasters.units must be a bounded non-empty array');
+  }
+  for (const unit of raw.units) {
+    if (!isPlainRecord(unit) || !hasExactKeys(unit, FLEET_UNIT_KEYS)) {
+      return schema('coaster fleet unit has invalid keys');
+    }
+    if (!isInteger(unit.unitId)) return schema('coaster fleet unitId must be an integer');
+    const builderIssue = checkBuilderSnapshotSchema(unit.builder);
+    if (builderIssue !== null) return builderIssue;
+    const operationsIssue = checkOperationsSnapshotSchema(unit.operations);
+    if (operationsIssue !== null) return operationsIssue;
+  }
+  if (!isInteger(raw.activeUnitId)) {
+    return schema('coasters activeUnitId must be an integer');
+  }
+  if (!isInteger(raw.nextUnitId)) {
+    return schema('coasters nextUnitId must be an integer');
+  }
+  return null;
+}
+
+export function checkCoasterFleetSnapshotSemantic(
+  raw: CoasterFleetSnapshot,
+  ctx: MapValidationContext,
+): SaveIssue | null {
+  if (!isPlainRecord(raw)) return state('coasters snapshot is invalid');
+  if (!Array.isArray(raw.units) || raw.units.length === 0) {
+    return state('coasters.units must contain at least one unit');
+  }
+  const unitIds = new Set<number>();
+  const coasterIds = new Set<number>();
+  const trackTiles = new Set<number>();
+  let maxUnitId = 0;
+  let activeFound = false;
+
+  for (const unit of raw.units) {
+    if (!isPlainRecord(unit)) return state('coaster fleet unit is invalid');
+    const unitId = unit.unitId;
+    if (!isInteger(unitId) || unitId <= 0 || unitIds.has(unitId)) {
+      return state('fleet unit ids must be positive unique');
+    }
+    unitIds.add(unitId);
+    if (unitId > maxUnitId) maxUnitId = unitId;
+    if (unitId === raw.activeUnitId) activeFound = true;
+
+    const builderIssue = checkBuilderSnapshotSemantic(
+      unit.builder as CoasterBuilderSnapshot,
+      ctx,
+    );
+    if (builderIssue !== null) return builderIssue;
+    const operationsIssue = checkOperationsSnapshotSemantic(
+      unit.operations as CoasterOperationsSnapshot,
+    );
+    if (operationsIssue !== null) return operationsIssue;
+
+    const builderSnap = unit.builder as CoasterBuilderSnapshot;
+    if (builderSnap.closed && builderSnap.coasterId !== null) {
+      if (coasterIds.has(builderSnap.coasterId)) {
+        return state('fleet coaster ids must be unique');
+      }
+      coasterIds.add(builderSnap.coasterId);
+    }
+    for (const node of builderSnap.nodes) {
+      const tile = tileIndex(node.x, node.z);
+      if (trackTiles.has(tile)) {
+        return state('fleet track tiles must not overlap');
+      }
+      trackTiles.add(tile);
+    }
+  }
+
+  if (!isInteger(raw.activeUnitId) || raw.activeUnitId <= 0 || !activeFound) {
+    return state('coasters activeUnitId must match an existing unit');
+  }
+  if (
+    !isInteger(raw.nextUnitId) ||
+    raw.nextUnitId <= 0 ||
+    raw.nextUnitId <= maxUnitId
+  ) {
+    return state('coasters nextUnitId must exceed every unit id');
+  }
+  return null;
+}
+
+export function validateCoasterFleetSnapshot(
+  raw: unknown,
+  ctx: MapValidationContext,
+): SaveIssue | null {
+  const schemaIssue = checkCoasterFleetSnapshotSchema(raw);
+  if (schemaIssue !== null) return schemaIssue;
+  return checkCoasterFleetSnapshotSemantic(raw as CoasterFleetSnapshot, ctx);
 }
 
 // -----------------------------------------------------------------------------
@@ -1982,7 +2102,7 @@ const TOP_KEYS = [
   'research',
   'parkElapsedSeconds',
 ] as const;
-const TOP_OPTIONAL_KEYS = ['finance', 'marketing'] as const;
+const TOP_OPTIONAL_KEYS = ['finance', 'marketing', 'coasters'] as const;
 
 function hasValidSaveKeys(raw: Record<string, unknown>): boolean {
   const allowed = new Set<string>([...TOP_KEYS, ...TOP_OPTIONAL_KEYS]);
@@ -2043,6 +2163,9 @@ export function validateSerializedSave(raw: unknown): SaveValidationResult {
     if (hasOwn.call(raw, 'marketing')) {
       schemaChecks.push(() => checkMarketingSnapshotSchema(raw.marketing));
     }
+    if (hasOwn.call(raw, 'coasters')) {
+      schemaChecks.push(() => checkCoasterFleetSnapshotSchema(raw.coasters));
+    }
     for (const check of schemaChecks) {
       const result = check();
       if (result !== null) return failure(result);
@@ -2058,7 +2181,15 @@ export function validateSerializedSave(raw: unknown): SaveValidationResult {
     if (worldIssue !== null) return failure(worldIssue);
 
     // World snapshot is valid so the snapshot map context is well-formed.
-    const ctx = makeSnapshotMapContext(save);
+    // Coalition track nodes (legacy builder + all fleet units) feed the flat
+    // footprint occupancy checks; legacy/fleet duplicate track tiles stay legal.
+    const fleetTrackNodes: Array<{ readonly x: number; readonly z: number }> = [];
+    if (save.coasters !== undefined) {
+      for (const unit of save.coasters.units) {
+        for (const node of unit.builder.nodes) fleetTrackNodes.push(node);
+      }
+    }
+    const ctx = makeSnapshotMapContext(save, fleetTrackNodes);
 
     const builderIssue = checkBuilderSnapshotSemantic(save.builder, ctx);
     if (builderIssue !== null) return failure(builderIssue);
@@ -2068,6 +2199,11 @@ export function validateSerializedSave(raw: unknown): SaveValidationResult {
 
     const opsIssue = checkOperationsSnapshotSemantic(save.operations);
     if (opsIssue !== null) return failure(opsIssue);
+
+    if (save.coasters !== undefined) {
+      const fleetIssue = checkCoasterFleetSnapshotSemantic(save.coasters, ctx);
+      if (fleetIssue !== null) return failure(fleetIssue);
+    }
 
     const staffIssue = checkStaffSnapshotSemantic(save.staff, ctx);
     if (staffIssue !== null) return failure(staffIssue);

@@ -106,6 +106,103 @@ test.describe('CoasterForge WebGL & HUD Smoke Tests', () => {
     await expect(page.getByRole('button', { name: 'Place booths', exact: true })).toBeVisible();
   });
 
+  test('keeps the desktop coaster builder beside the park while choosing a placement', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Skip tour' }).click();
+    await page.locator('button[data-action="coaster"]').click();
+    await page.locator('button[data-blueprint="twin_dropper"]').click();
+    await page.mouse.move(640, 400);
+
+    const layout = await page.evaluate(() => {
+      const panel = document.querySelector('#hud-coaster-panel') as HTMLElement;
+      const top = document.querySelector('#hud-top')!.getBoundingClientRect();
+      const dock = document.querySelector('#hud-bottom')!.getBoundingClientRect();
+      const rect = panel.getBoundingClientRect();
+      const controls = [...panel.querySelectorAll<HTMLElement>('button')]
+        .filter((button) => button.getClientRects().length > 0)
+        .map((button) => button.getBoundingClientRect());
+      return {
+        width: rect.width,
+        height: rect.height,
+        left: rect.left,
+        right: rect.right,
+        belowTop: rect.top >= top.bottom,
+        aboveDock: rect.bottom <= dock.top,
+        contentFits: panel.scrollHeight <= panel.clientHeight + 1,
+        controlsWithinPanel: controls.every(
+          (box) => box.top >= rect.top && box.bottom <= rect.bottom,
+        ),
+        center: document.elementFromPoint(innerWidth / 2, innerHeight / 2)?.tagName,
+        overflowX: document.documentElement.scrollWidth > innerWidth,
+      };
+    });
+    expect(layout.width).toBe(352);
+    expect(layout.left).toBe(1280 - 12 - 352);
+    expect(layout.right).toBe(1280 - 12);
+    expect(layout.belowTop).toBe(true);
+    expect(layout.aboveDock).toBe(true);
+    expect(layout.contentFits).toBe(true);
+    expect(layout.controlsWithinPanel).toBe(true);
+    expect(layout.center).toBe('CANVAS');
+    expect(layout.overflowX).toBe(false);
+    expect(layout.height).toBeLessThanOrEqual(380);
+    await expect(page.locator('button[data-blueprint="twin_dropper"]'))
+      .toHaveAttribute('aria-pressed', 'true');
+  });
+
+  test('keeps the finished-coaster guide and Ride controls apart on desktop', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Skip tour' }).click();
+    await page.locator('button[data-action="coaster"]').click();
+    await page.locator('button[data-tab="blueprints"]').click();
+    await page.locator('button[data-blueprint="meadow_runner"]').click();
+
+    const hint = page.locator('[data-hud="coaster-guide"]');
+    let placement: { x: number; y: number } | undefined;
+    scan: for (const y of [220, 260, 300, 340, 380, 420]) {
+      for (const x of [300, 400, 500, 600, 700, 800, 850]) {
+        const tag = await page.evaluate(
+          ({ x, y }) => document.elementFromPoint(x, y)?.tagName ?? 'NONE',
+          { x, y },
+        );
+        if (tag !== 'CANVAS') continue;
+        await page.mouse.move(x, y);
+        await page.evaluate(() => new Promise<void>((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        }));
+        if (((await hint.textContent()) ?? '').includes('Ready to place')) {
+          placement = { x, y };
+          break scan;
+        }
+      }
+    }
+    expect(placement, 'No legal blueprint tile found').toBeDefined();
+    await page.mouse.click(placement!.x, placement!.y);
+
+    const guide = page.locator('.build-guidance');
+    const controls = page.getByRole('button', { name: 'Ride controls', exact: true });
+    await expect(guide).toBeVisible();
+    await expect(page.locator('[data-hud="guidance-title"]')).toHaveText('Open the coaster');
+    await expect(controls).toBeVisible();
+    await expect(controls).toBeInViewport();
+    const layout = await page.evaluate(() => {
+      const panel = document.querySelector('#hud-coaster-panel') as HTMLElement;
+      const guidance = document.querySelector('.build-guidance')!.getBoundingClientRect();
+      const rect = panel.getBoundingClientRect();
+      return {
+        overlap:
+          guidance.left < rect.right &&
+          guidance.right > rect.left &&
+          guidance.top < rect.bottom &&
+          guidance.bottom > rect.top,
+        panelFits: panel.scrollHeight <= panel.clientHeight + 1,
+      };
+    });
+    expect(layout).toEqual({ overlap: false, panelFits: true });
+  });
+
   test('keeps the mobile map usable with the blueprint picker open', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto('/');

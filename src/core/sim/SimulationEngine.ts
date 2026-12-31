@@ -155,9 +155,18 @@ export class SimulationEngine implements SimulationEngineContract {
     // physics, research).
     c.guests.tick(dt);
     c.flatRides.tick(dt);
-    c.operations.tick(dt);
+    // 3-8. With a fleet, tick every unit's operations/physics exactly once.
+    if (c.coasterFleet !== undefined) {
+      c.coasterFleet.tickOperations(dt);
+    } else {
+      c.operations.tick(dt);
+    }
     c.staff.tick(dt);
-    c.physics.tick(dt);
+    if (c.coasterFleet !== undefined) {
+      c.coasterFleet.tickPhysics(dt);
+    } else {
+      c.physics.tick(dt);
+    }
     c.research.tick(dt);
 
     // 9. M9: loan interest + monthly financial report rollover after wages/R&D.
@@ -225,8 +234,14 @@ export class SimulationEngine implements SimulationEngineContract {
     this.lastTotalSpent = c.economy.totalSpent;
     this.lastStartingCash = c.economy.startingCash;
 
-    // ride_open
-    this.lastOpenEventId = c.operations.openEventId;
+    // ride_open (aggregate across fleet units when present)
+    if (c.coasterFleet !== undefined) {
+      // Reconcile the aggregate opened-ride pointer without replaying.
+      c.coasterFleet.getOpenedRideId();
+      this.lastOpenEventId = c.coasterFleet.getOpenEventId();
+    } else {
+      this.lastOpenEventId = c.operations.openEventId;
+    }
 
     // breakdown
     this.lastBreakdownEventId = c.staff.lastBreakdownEventId;
@@ -239,8 +254,12 @@ export class SimulationEngine implements SimulationEngineContract {
   }
 
   private seedClickBaseline(): void {
-    const coaster = this.context.physics.coaster;
-    const train = this.context.physics.train;
+    const physics =
+      this.context.coasterFleet !== undefined
+        ? this.context.coasterFleet.getActiveUnit().physics
+        : this.context.physics;
+    const coaster = physics.coaster;
+    const train = physics.train;
     this.clickCoasterId = coaster !== null ? coaster.id : null;
     this.clickAccumulator = 0;
     this.clickPrevDistance = 0;
@@ -387,7 +406,14 @@ export class SimulationEngine implements SimulationEngineContract {
   // ---------------------------------------------------------------------------
 
   private collectRideOpen(): void {
-    const currentId = this.context.operations.openEventId;
+    const fleet = this.context.coasterFleet;
+    const currentId =
+      fleet !== undefined ? fleet.getOpenEventId() : this.context.operations.openEventId;
+    if (fleet !== undefined) {
+      // Reconcile the aggregate opened-ride pointer after the open counters so
+      // the visual confetti origin always names a live map booth.
+      fleet.getOpenedRideId();
+    }
     if (currentId < this.lastOpenEventId) {
       this.lastOpenEventId = currentId;
       return;
@@ -424,7 +450,10 @@ export class SimulationEngine implements SimulationEngineContract {
   // ---------------------------------------------------------------------------
 
   private collectCoasterClick(): void {
-    const physics = this.context.physics;
+    const physics =
+      this.context.coasterFleet !== undefined
+        ? this.context.coasterFleet.getActiveUnit().physics
+        : this.context.physics;
     const coaster = physics.coaster;
     const train = physics.train;
     const eligible =

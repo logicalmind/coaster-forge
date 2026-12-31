@@ -149,6 +149,17 @@ export class CoasterBuilder implements SaveableCoasterBuilder {
     return this.coaster;
   }
 
+  /**
+   * Sets the next 1-based closure id used by `closeCircuit()`.
+   * Returns true for positive integers; invalid input is a no-op returning
+   * false. Added for the multi-coaster fleet so ids stay unique per park.
+   */
+  setNextCoasterId(id: number): boolean {
+    if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) return false;
+    this.nextCoasterId = id;
+    return true;
+  }
+
   /** Expected next tile/heading/y for an open non-empty chain. */
   getNextPlacement(): TrackPlacementHint | null {
     if (this.coaster !== null || this.nodes.length === 0) return null;

@@ -1783,6 +1783,12 @@ export interface CoasterBuilder {
   isClosed(): boolean;
   /** The closed coaster snapshot, or null while the chain is empty/open. */
   getCoaster(): Coaster | null;
+  /**
+   * Sets the next 1-based closure id used by the next circuit closure.
+   * Valid positive integers only; invalid input is a no-op returning false.
+   * Added for the multi-coaster fleet so ids stay unique across builders.
+   */
+  setNextCoasterId(id: number): boolean;
   /** Expected next tile/heading/y for an open non-empty chain; null when empty or closed. */
   getNextPlacement(): TrackPlacementHint | null;
   /** First failing rule for a candidate (see TrackPlacementError), or null when placeable. */
@@ -4588,6 +4594,15 @@ export interface StaffManager extends ParkManagementView {
     coaster: BreakdownCoasterOperations | null,
     flatRides: BreakdownFlatRideManager | null,
   ): boolean;
+  /**
+   * Multi-coaster extension: replaces the bound coaster-operations list while
+   * preserving the current `flatRides` binding. Live rebinding is allowed even
+   * while breakdown statuses or repair assignments exist (statuses for rides
+   * no longer present reconcile away on the next tick). Returns false with no
+   * mutation when `coasters` is neither null nor an array of non-null object
+   * entries.
+   */
+  bindCoasterRides(coasters: readonly BreakdownCoasterOperations[] | null): boolean;
   /** Hires a staff member at `tile` (default park entrance); null on failure. */
   hireStaff(type: StaffType, tile?: GridPos): StaffEntity | null;
   /** Fires/removes the staff member; false when id unknown. */
@@ -5392,6 +5407,15 @@ export interface ScenarioRuntime {
    * campaign survives a new/restarted scenario.
    */
   readonly marketing?: MarketingManager;
+  /**
+   * Multi-coaster fleet (optional additive runtime view). When present,
+   * `startScenario` calls `coasterFleet.resetAll()` in place of
+   * `operations.reset()` (and skips direct `builder.clear()` /
+   * `physics.setCoaster(null)`), and objective metrics aggregate closed fleet
+   * coasters and summed rider/completed-ride stats across all units. When
+   * omitted, legacy single-coaster behaviour is unchanged.
+   */
+  readonly coasterFleet?: CoasterFleet;
   readonly clock?: ParkClock;
 }
 
@@ -5818,6 +5842,25 @@ export interface CoasterOperationsSnapshot {
   readonly stats: RideStats;
 }
 
+/** One serialized coaster unit in a multi-coaster fleet snapshot. */
+export interface CoasterFleetUnitSnapshot {
+  readonly unitId: number;
+  readonly builder: CoasterBuilderSnapshot;
+  readonly operations: CoasterOperationsSnapshot;
+}
+
+/**
+ * Serializable multi-coaster fleet state. `units` are in creation order;
+ * `activeUnitId` must match one unit; `nextUnitId` is strictly greater than
+ * every unit id. Global coaster ids are derived from each builder snapshot's
+ * closed `coasterId`/`nextCoasterId` on import.
+ */
+export interface CoasterFleetSnapshot {
+  readonly units: readonly CoasterFleetUnitSnapshot[];
+  readonly activeUnitId: number;
+  readonly nextUnitId: number;
+}
+
 /** One serialized flat-ride entity (footprint/access derived from x,z + rotation). */
 export interface SerializedFlatRide {
   readonly id: number;
@@ -5935,6 +5978,12 @@ export interface SerializedSaveGame {
    */
   readonly finance?: FinanceSnapshot;
   readonly marketing?: MarketingSnapshot;
+  /**
+   * Multi-coaster fleet additive section. Legacy M7–M10 version-1 saves omit
+   * this key and stay valid (they restore as a single-coaster fleet);
+   * `SAVE_GAME_VERSION` stays 1.
+   */
+  readonly coasters?: CoasterFleetSnapshot;
   readonly parkElapsedSeconds: number;
 }
 
@@ -6014,6 +6063,8 @@ export interface SaveableEconomyManager extends EconomyManager {
 
 /** M7 snapshot/hydration extension implemented by `CoasterBuilder` in T7.1. */
 export interface SaveableCoasterBuilder extends CoasterBuilder {
+  /** Sets the next 1-based closure id (positive integer; false on invalid input). */
+  setNextCoasterId(id: number): boolean;
   exportCoasterSnapshot(): CoasterBuilderSnapshot;
   /**
    * Validates the chain against the current map and replaces builder state;
@@ -6063,6 +6114,100 @@ export interface SaveableStaffManager extends StaffManager {
 }
 
 // -----------------------------------------------------------------------------
+// Multi-coaster fleet contract (additive; implemented by CoasterFleet)
+// -----------------------------------------------------------------------------
+
+/**
+ * Stable fleet unit: one independent coaster with its own builder, physics and
+ * operations sharing the park map/economy/guests. Object identity is stable for
+ * the lifetime of the unit; `label` is `Coaster ${unitId}`.
+ */
+export interface CoasterFleetUnit {
+  readonly unitId: number;
+  readonly label: string;
+  readonly builder: SaveableCoasterBuilder;
+  readonly physics: CoasterPhysics;
+  readonly operations: SaveableCoasterOperations;
+}
+
+/**
+ * Multi-coaster fleet contract implemented by
+ * `src/core/coaster/CoasterFleet.ts`. A fleet always contains at least one
+ * unit (initially an empty draft `Coaster 1`). All units share the same
+ * `RideMap`, economy and guests, while each unit's builder/physics/operations
+ * are independent. Coaster ids are globally unique across the fleet.
+ */
+export interface CoasterFleet {
+  /** Live read-only units in creation order. */
+  getUnits(): readonly CoasterFleetUnit[];
+  /** Currently selected/edited unit (always exists). */
+  getActiveUnit(): CoasterFleetUnit;
+  getActiveUnitId(): number;
+  /** Selects an existing unit; false with no mutation for unknown ids. */
+  selectUnit(unitId: number): boolean;
+  /**
+   * Returns the active unit when it is an empty draft (0 nodes, not closed);
+   * otherwise selects and returns the first existing empty draft; otherwise
+   * creates, binds guests to, selects and returns a fresh empty unit.
+   */
+  newDraft(): CoasterFleetUnit;
+  /**
+   * Safely clears ONLY the active coaster (guest release, active booths,
+   * track tiles, physics). Keeps the same unit identity as an empty draft.
+   * Returns false when already empty with no ride/booths.
+   */
+  clearActive(): boolean;
+  /**
+   * Safely resets the whole fleet to one fresh empty `Coaster 1` unit,
+   * releasing/clearing every unit's operations, booths and track tiles and
+   * resetting aggregate event baselines. Preserves the stored guest binding.
+   */
+  resetAll(): void;
+  /**
+   * Stores and binds guests on all current unit operations (future units
+   * auto-bind). Invalid guest input or a unit with live queue/batches returns
+   * false with no mutation.
+   */
+  bindGuests(guests: RideGuestManager | null): boolean;
+  /** Ticks every unit's operations exactly once, rotating the starting unit. */
+  tickOperations(dt: number): void;
+  /** Ticks every unit's physics exactly once in creation order. */
+  tickPhysics(dt: number): void;
+  /**
+   * Assigns the next global coaster id to the target (default active) unit's
+   * builder before a piece/blueprint placement.
+   */
+  beforePlacement(unit?: CoasterFleetUnit): void;
+  /** Observes closed builders and advances the global next coaster id. */
+  afterPlacement(): void;
+  getNextCoasterId(): number;
+  /** Unit whose closed builder has `coaster.id === rideId`, else null. */
+  findUnitByRideId(rideId: number): CoasterFleetUnit | null;
+  /** Unit whose track node or booth occupies (x, z); booths/closed first. */
+  findUnitByTile(x: number, z: number): CoasterFleetUnit | null;
+  /** Sum of every unit's `operations.openEventId`. */
+  getOpenEventId(): number;
+  /** Ride id of the most recent open event across units, or null. */
+  getOpenedRideId(): number | null;
+  /** Sum of rider/completed/revenue stats across all units. */
+  getRiderStatsTotals(): { ridersCompleted: number; completedRides: number; revenue: number };
+  /** Convenience list of closed `Coaster` snapshots across all units. */
+  getClosedCoasters(): readonly Coaster[];
+}
+
+/** M7-style save hook extension implemented by `CoasterFleet`. */
+export interface SaveableCoasterFleet extends CoasterFleet {
+  exportCoasterFleetSnapshot(): CoasterFleetSnapshot;
+  /**
+   * Validates the whole snapshot before mutating; false with no mutation on
+   * invalid input. Assumes `world.importWorldSnapshot` already restored map
+   * booths/terrain and that old fleet track tiles were cleared (e.g. resetAll);
+   * never clears the freshly imported map booths.
+   */
+  importCoasterFleetSnapshot(snapshot: CoasterFleetSnapshot): boolean;
+}
+
+// -----------------------------------------------------------------------------
 // M7 SAVE/LOAD MANAGER CONTRACT (validated, bounded, atomic)
 // -----------------------------------------------------------------------------
 
@@ -6090,6 +6235,15 @@ export interface SaveLoadContext {
    * `capture()` omits `marketing` and `applySave()` skips marketing hydration.
    */
   readonly marketing?: SaveableMarketingManager;
+  /**
+   * Optional multi-coaster fleet persistence source. When present,
+   * `capture()` adds `coasters: coasterFleet.exportCoasterFleetSnapshot()`
+   * alongside the legacy builder/operations fields and `applySave()` restores
+   * all fleet units via `importCoasterFleetSnapshot` (legacy saves without
+   * `coasters` restore as a single-unit fleet). When omitted, `capture()`
+   * omits `coasters` and legacy single-coaster saves keep their exact shape.
+   */
+  readonly coasterFleet?: SaveableCoasterFleet;
   readonly clock: ParkClock;
 }
 
@@ -6110,7 +6264,10 @@ export interface SaveLoadManagerOptions {
  * `capture()` (pure read, no mutation): builds a fresh, independent
  * `SerializedSaveGame` from the live context: scenario snapshot, world, builder,
  * operations stats, flat rides, staff, economy, research state, park clock.
- * Mutating the returned object cannot affect live state. `serialize()` calls
+ * When `context.coasterFleet` is present, the additive `coasters` fleet snapshot
+ * is included alongside the legacy builder/operations fields; contexts without
+ * a fleet keep the exact legacy payload shape. Mutating the returned object
+ * cannot affect live state. `serialize()` calls
  * `capture()`, `JSON.stringify`s it compactly, and returns `{ ok: true, json,
  * error: null, message: '' }` when the UTF-8 byte length is <= maxBytes; else
  * `{ ok: false, json: null, error: 'too_large', message }` (no partial output).
@@ -6157,6 +6314,17 @@ export interface SaveLoadManagerOptions {
  *      • operations stats: counts/revenue non-negative integers <= money/stat
  *        bound; lastRideDurationSeconds finite >= 0; lastRideStats null or four
  *        finite non-negative numbers.
+ *      • coasters (optional additive fleet section): exact keys
+ *        units/activeUnitId/nextUnitId; units is a non-empty bounded array (<=
+ *        SAVE_GAME_MAX_FLEET_UNITS) of entries with exact keys
+ *        unitId/builder/operations; each builder/operations obeys the same
+ *        schema and semantic rules as the legacy fields; unitIds are positive
+ *        unique integers; activeUnitId matches a unit; nextUnitId is positive
+ *        and strictly greater than every unitId; no two fleet units share a
+ *        track tile or closed coasterId. Flat-ride footprints are checked
+ *        against the coalition of legacy + fleet track nodes; legacy builder
+ *        fields may duplicate one fleet unit (duplicate tiles between legacy
+ *        fields and fleet entries are allowed).
  *      • staff: ids positive unique ascending <= nextStaffId-1; roster length
  *        <= STAFF_MAX_COUNT; type in STAFF_TYPES; tiles in-bounds walkable and
  *        connected to the entrance; stats counts/wages non-negative whole
@@ -6210,6 +6378,19 @@ export interface SaveLoadManagerOptions {
  *   13. `scenario.importScenarioSnapshot(save.scenario)`;
  *   14. `economy.importEconomySnapshot(save.economy)`;
  *   15. `clock.setElapsedSeconds(save.parkElapsedSeconds)`.
+ * When `context.coasterFleet` is present, hydration uses the fleet path:
+ *   1. `coasterFleet.resetAll()` in place of `operations.reset()` (also clears
+ *      all fleet track tiles/booths and leaves one fresh empty unit);
+ *   2-4. same flatRides/staff/guests reset order;
+ *   5. skip direct `builder.clear()`/`physics.setCoaster(null)` (fleet reset
+ *      already cleared every unit);
+ *   6. `world.importWorldSnapshot(save.world)`;
+ *   7-10. restore ALL units with `coasterFleet.importCoasterFleetSnapshot(
+ *      save.coasters ?? { units: [{ unitId: 1, builder: save.builder,
+ *      operations: save.operations }], activeUnitId: 1, nextUnitId: 2 })`
+ *      (restores tracks, booths-backed operations, parked idle physics, stats
+ *      and active unit; legacy builder/physics/operations imports are skipped);
+ *   11-15. staff/research/scenario/economy/finance/marketing/clock as above.
  * Returns `{ ok: true, save: <deep copy>, error: null, message: '' }` on
  * success. `loadJson(json)` = `parseJson` then `applySave` (atomic; invalid JSON
  * never mutates live state); returns the `SaveLoadResult`.

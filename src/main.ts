@@ -116,9 +116,8 @@ import { EconomyManager } from './core/economy/EconomyManager';
 import { GuestManager } from './core/guests/GuestManager';
 import { computeReachable, tileFromIndex } from './core/guests/Pathfinder';
 import { nextAccessPathTile } from './core/grid/GuidedPath';
-import { CoasterBuilder } from './core/coaster/CoasterBuilder';
-import { CoasterOperations } from './core/coaster/CoasterOperations';
-import { CoasterPhysics, sampleTrackTelemetry } from './core/coaster/CoasterPhysics';
+import { CoasterFleet } from './core/coaster/CoasterFleet';
+import { sampleTrackTelemetry } from './core/coaster/CoasterPhysics';
 import { FlatRideManager } from './core/rides/FlatRideManager';
 import { StaffManager } from './core/staff/StaffManager';
 import { ResearchManager } from './core/economy/ResearchManager';
@@ -128,6 +127,7 @@ import { ScenarioManager } from './core/scenarios/ScenarioManager';
 import { SaveLoadManager } from './core/sim/SaveLoadManager';
 import { SimulationEngine } from './core/sim/SimulationEngine';
 import { SceneManager } from './render/SceneManager';
+import type { CoasterRenderView } from './render/meshes/CoasterRenderer';
 import { SoundEngine, WIND_FULL_SPEED } from './audio/SoundEngine';
 import {
   BUILD_ROTATIONS,
@@ -162,6 +162,7 @@ import type {
   BlueprintPlacementPreview,
   BuildRotation,
   Coaster,
+  CoasterFleetUnit,
   CoasterView,
   ElevatedPathMap,
   ExpansionBuildToolMode,
@@ -175,6 +176,7 @@ import type {
   ResearchCategory,
   ResearchFundingLevel,
   RideKind,
+  RideParticleView,
   RidePhase,
   ScenarioId,
   ScenarioLoseReason,
@@ -361,7 +363,9 @@ interface CoasterSceneView
     Omit<BlueprintGhostView, keyof CoasterView> {
   /** Current builder chain in travel order (live, read-only). */
   getNodes(): readonly TrackNode[];
-  getPlacementHint(): ReturnType<CoasterBuilder['getNextPlacement']>;
+  getPlacementHint(): ReturnType<CoasterFleetUnit['builder']['getNextPlacement']>;
+  /** Stable render views for the non-active coexisting coasters. */
+  getAdditionalCoasterViews(): readonly CoasterRenderView[];
 }
 
 function requireElement<T extends HTMLElement>(selector: string): T {
@@ -434,9 +438,14 @@ function bootstrap(): void {
   guests.bindMarketing(marketing);
   guests.bindFinance(economy);
 
-  // --- M3: coaster builder + deterministic 1D physics -----------------------
-  const builder = new CoasterBuilder(park);
-  const physics = new CoasterPhysics();
+  // --- M3: coaster fleet + deterministic 1D physics --------------------------
+  // Each coaster owns an independent builder/physics/operations unit sharing
+  // the park map, economy and guests. The active unit is mirrored into these
+  // mutable references so the existing builder/inspector wiring stays intact.
+  const fleet = new CoasterFleet(park, economy, guests);
+  let builder = fleet.getActiveUnit().builder;
+  let physics = fleet.getActiveUnit().physics;
+  let operations = fleet.getActiveUnit().operations;
 
   // --- M9 T9.1: blueprint catalog (stateless — safe to construct anywhere) ----
   // Holds only the immutable four-blueprint data table; `preview`/`place` take
@@ -444,12 +453,8 @@ function bootstrap(): void {
   // keep no mutable state.
   const blueprints = new BlueprintCatalog();
 
-  // --- M4: ride operations controller (T4.3 wiring) --------------------------
-  // Locked contract: `new CoasterOperations(park, economy, physics)` followed
-  // by the one-way `bindGuests(guests)` binding (operations → guests only;
-  // the guest manager never points back).
-  const operations = new CoasterOperations(park, economy, physics);
-  operations.bindGuests(guests);
+  // M4: each fleet unit already binds its operations one-way to guests (the
+  // guest manager never points back).
 
   // --- M5: flat-ride manager (T5.3 wiring) -----------------------------------
   // Locked contract: `new FlatRideManager(park, economy)` followed by the
@@ -468,6 +473,7 @@ function bootstrap(): void {
   const staff = new StaffManager(park, economy, { seed: 11 });
   staff.bindGuests(guests);
   staff.bindRides(operations, flatRides);
+  staff.bindCoasterRides(fleet.getUnits().map((unit) => unit.operations));
 
   // --- M7: R&D research manager (T7.3 wiring) ----------------------------------
   // Locked contract: `new ResearchManager(economy)`. The default state keeps
@@ -597,9 +603,18 @@ function bootstrap(): void {
     map: world,
     economy,
     guests,
-    builder,
-    physics,
-    operations,
+    // Read through dynamic getters so every fleet switch/new draft/load is
+    // reflected immediately by the single-coaster-facing ScenarioManager.
+    get builder() {
+      return fleet.getActiveUnit().builder;
+    },
+    get physics() {
+      return fleet.getActiveUnit().physics;
+    },
+    get operations() {
+      return fleet.getActiveUnit().operations;
+    },
+    coasterFleet: fleet,
     flatRides,
     staff,
     research,
@@ -620,9 +635,16 @@ function bootstrap(): void {
     scenario,
     world,
     economy,
-    builder,
-    physics,
-    operations,
+    get builder() {
+      return fleet.getActiveUnit().builder;
+    },
+    get physics() {
+      return fleet.getActiveUnit().physics;
+    },
+    get operations() {
+      return fleet.getActiveUnit().operations;
+    },
+    coasterFleet: fleet,
     flatRides,
     staff,
     guests,
@@ -651,9 +673,16 @@ function bootstrap(): void {
     map: world,
     economy,
     guests,
-    builder,
-    physics,
-    operations,
+    get builder() {
+      return fleet.getActiveUnit().builder;
+    },
+    get physics() {
+      return fleet.getActiveUnit().physics;
+    },
+    get operations() {
+      return fleet.getActiveUnit().operations;
+    },
+    coasterFleet: fleet,
     flatRides,
     staff,
     research,
@@ -786,10 +815,48 @@ function bootstrap(): void {
     };
   }
 
+  // Stable read-only render views for non-active fleet units so each closed
+  // coaster and train keeps rendering while another unit is being built.
+  const extraCoasterViews = new WeakMap<CoasterFleetUnit, CoasterRenderView>();
+  const extraCoasterViewFor = (unit: CoasterFleetUnit): CoasterRenderView => {
+    let view = extraCoasterViews.get(unit);
+    if (view === undefined) {
+      view = {
+        getCoaster: () => unit.builder.getCoaster(),
+        getPreview: () => null,
+        getTrain: () => unit.physics.train,
+        getNodes: () => unit.builder.getNodes(),
+      };
+      extraCoasterViews.set(unit, view);
+    }
+    return view;
+  };
+
+  // Aggregate read-only particle/booth view across the fleet. Any unit's
+  // operations returns every placed booth pair on the shared map, while the
+  // open-event counters are summed so confetti fires for every coaster.
+  const rideParticleView: RideParticleView = {
+    get openEventId(): number {
+      return fleet.getOpenEventId();
+    },
+    get openedRideId(): number | null {
+      return fleet.getOpenedRideId();
+    },
+    getFacilityPositions: () =>
+      fleet.getActiveUnit().operations.getFacilityPositions(),
+  };
+
   const coasterView: CoasterSceneView = {
     getCoaster: () => builder.getCoaster(),
     getPlacementHint: () => selection.coasterActive && !isBlueprintMode()
       ? builder.getNextPlacement() : null,
+    getAdditionalCoasterViews: () => {
+      const active = fleet.getActiveUnit();
+      return fleet
+        .getUnits()
+        .filter((unit) => unit !== active)
+        .map((unit) => extraCoasterViewFor(unit));
+    },
     // Locked contract: while blueprint mode is active the single-piece ghost
     // is suppressed (null), and vice versa the blueprint ghost is null.
     getPreview: () =>
@@ -853,7 +920,7 @@ function bootstrap(): void {
     park,
     guests,
     coasterView,
-    operations,
+    rideParticleView,
     flatRides,
     staff,
     scenario,
@@ -2353,9 +2420,13 @@ function bootstrap(): void {
         // inspector card to its pill while it is open so neither hides the other.
         if (active) {
           inspector.collapse();
-          // Start with a ready-made circuit in an empty park. Reopening an
-          // existing build keeps the manual tools and never replaces track.
-          selection.builderTab = builder.getNodes().length === 0 ? 'blueprints' : 'pieces';
+          // Start with a ready-made circuit in an empty park; reopening a
+          // finished coaster offers blueprints for another or the closed-ride
+          // guide. An open manual chain resumes on the pieces tab.
+          selection.builderTab =
+            builder.getNodes().length === 0 || builder.isClosed()
+              ? 'blueprints'
+              : 'pieces';
         }
         if (booth.active) exitBoothMode();
         if (!active) {
@@ -2396,8 +2467,19 @@ function bootstrap(): void {
       onPieceSelected: (piece) => {
         selection.coasterPiece = piece;
       },
-      // --- M9 T9.3: builder tabs + blueprint catalog controls -------------------
+      // --- M9/Multi-coaster: builder tabs + blueprint catalog controls ---------
       onBuilderTabSelected: (tab) => {
+        // Blueprints on a finished circuit mean "build another coaster":
+        // open a fresh draft while keeping every existing coaster intact.
+        if (tab === 'blueprints' && builder.isClosed()) {
+          startNewCoasterDraft();
+          selection.builderTab = 'blueprints';
+          hoverPreview = null;
+          coasterIssue = null;
+          blueprintAnchor = null;
+          blueprintPreview = null;
+          return;
+        }
         if (selection.builderTab === tab) return;
         selection.builderTab = tab;
         if (tab === 'pieces') {
@@ -2414,7 +2496,16 @@ function bootstrap(): void {
         }
       },
       onBlueprintSelected: (id) => {
-        if (selection.activeBlueprintId === id) return;
+        if (builder.isClosed()) {
+          startNewCoasterDraft();
+          selection.builderTab = 'blueprints';
+          blueprintAnchor = null;
+          blueprintPreview = null;
+        }
+        if (selection.activeBlueprintId === id) {
+          refreshBlueprintPreview();
+          return;
+        }
         selection.activeBlueprintId = id;
         // Re-preview immediately at the current anchor (if any) so the ghost
         // updates without waiting for the next pointer move.
@@ -2422,6 +2513,19 @@ function bootstrap(): void {
       },
       onBlueprintRotateRequested: () => {
         cycleBlueprintRotation();
+      },
+      onCoasterSelected: (unitId) => {
+        if (unitId === fleet.getActiveUnitId()) return;
+        selectCoasterUnit(unitId);
+      },
+      onNewCoasterRequested: () => {
+        const beforeId = fleet.getActiveUnitId();
+        const unit = startNewCoasterDraft();
+        if (unit.unitId === beforeId && builder.getNodes().length === 0) {
+          hud.announce(
+            'Already on a new coaster — choose a blueprint or place a station to begin.',
+          );
+        }
       },
       onStaffPanelToggled: (open) => {
         setStaffPanelOpen(open);
@@ -2499,6 +2603,15 @@ function bootstrap(): void {
   // The theme palette is repainted explicitly once (the scene also re-themes
   // itself from the scenario view every frame).
   scenario.startScenario(DEFAULT_SCENARIO_ID);
+  // Scenario reset re-creates the fleet's initial empty unit (resetAll), so
+  // re-point the legacy active-unit refs and staff bindings at that unit
+  // before the first frame / engine baseline seed. (Inline rather than
+  // resyncFleetRuntime(): the later-declared transition trackers are not
+  // initialized yet at startup.)
+  staff.bindCoasterRides(fleet.getUnits().map((unit) => unit.operations));
+  builder = fleet.getActiveUnit().builder;
+  physics = fleet.getActiveUnit().physics;
+  operations = fleet.getActiveUnit().operations;
   // QA-01: seed the Path deck from the starting entrance elevation (the
   // preset rebuilt the terrain above, so the deck must follow it).
   syncPathDeckToEntrance();
@@ -3020,6 +3133,10 @@ function bootstrap(): void {
    * (only on success), announcement-tracker resync (no phantom transitions
    * or test trains) and outcome-overlay suppression for restored terminals. */
   function afterParkLoaded(): void {
+    // Multi-coaster: the save restored the fleet's units (new builders,
+    // physics, operations), so rebind staff and point the active refs at the
+    // restored active unit before resetting UI state or seeding the engine.
+    resyncFleetRuntime();
     // M8 T8.1: the save was hydrated into the live managers — re-seed the
     // engine's detection baselines BEFORE the next frame so no historical
     // placement/sale/open/breakdown/win events replay.
@@ -3029,8 +3146,7 @@ function bootstrap(): void {
     // the previous park).
     syncPathDeckToEntrance();
     scene.setThemePalette(scenario.themePalette);
-    selection.selectedFlatRideId = null;
-    if (booth.active) exitBoothMode();
+    clearActiveCoasterInteractionState();
     // UX-3: the previous park's guided-build state never leaks in.
     resetBuildFlowState();
     selection.coasterActive = false;
@@ -3071,6 +3187,9 @@ function bootstrap(): void {
 
   /** Shared post-reset UI sync (scenario start / retry). */
   function afterScenarioReset(): void {
+    // Multi-coaster: startScenario resets the whole fleet to one empty draft;
+    // rebind staff and refresh the active references before UI resync.
+    resyncFleetRuntime();
     // M8 T8.1: the scenario rebuilt the park — re-seed the engine's
     // detection baselines BEFORE the next frame/tick (clears any stale
     // queued events; nothing historical replays).
@@ -3081,8 +3200,7 @@ function bootstrap(): void {
     scene.setThemePalette(scenario.themePalette);
     // The park was rebuilt: clear stale transient selections (only here, on
     // success — a failed start mutates nothing and keeps the player's state).
-    selection.selectedFlatRideId = null;
-    if (booth.active) exitBoothMode();
+    clearActiveCoasterInteractionState();
     // UX-3: the park was rebuilt — drop any guided-build cursor/staging/notes.
     resetBuildFlowState();
     selection.coasterActive = false;
@@ -3113,6 +3231,87 @@ function bootstrap(): void {
   /** True for the four research-gated track specials (M5 pieces). */
   function isTrackSpecialPiece(kind: TrackPieceKind): kind is TrackSpecialType {
     return (TRACK_SPECIAL_TYPES as readonly string[]).includes(kind);
+  }
+
+  /** Short state label for the builder's active-coaster switcher. */
+  function coasterUnitStatus(unit: CoasterFleetUnit): string {
+    if (!unit.builder.isClosed()) {
+      return unit.builder.getNodes().length > 0 ? 'Building' : 'Empty';
+    }
+    const rideId = unit.builder.getCoaster()?.id ?? null;
+    if (rideId !== null) {
+      const breakdown = staff.getBreakdownStatus('coaster', rideId);
+      if (breakdown !== null) {
+        return breakdown.state === 'repairing' ? 'Repairing' : 'Broken';
+      }
+    }
+    if (unit.operations.phase === 'open') return 'Open';
+    if (unit.operations.phase === 'stalled') return 'Stalled';
+    if (unit.operations.entranceExit === null) return 'Booths needed';
+    return unit.operations.openedRideId === rideId ? 'Closed' : 'Ready to open';
+  }
+
+  /** Point the legacy single-coaster references at the fleet's active unit. */
+  function syncActiveCoasterRefs(): void {
+    const unit = fleet.getActiveUnit();
+    builder = unit.builder;
+    physics = unit.physics;
+    operations = unit.operations;
+    boundCoasterId = builder.getCoaster()?.id ?? null;
+    lastRidePhase = operations.phase;
+    lastTrainState = physics.train !== null ? physics.train.state : null;
+  }
+
+  /** Drop transient build/booth state that belonged to the previous unit. */
+  function clearActiveCoasterInteractionState(): void {
+    hoverPreview = null;
+    coasterIssue = null;
+    blueprintAnchor = null;
+    blueprintPreview = null;
+    boothPathDetour = null;
+    stallPathTarget = null;
+    if (booth.active) exitBoothMode();
+    selection.selectedFlatRideId = null;
+    selection.selectedGuestId = null;
+  }
+
+  /** Rebind staff after the fleet gains/replaces units, then sync active refs. */
+  function resyncFleetRuntime(): void {
+    staff.bindCoasterRides(fleet.getUnits().map((unit) => unit.operations));
+    syncActiveCoasterRefs();
+  }
+
+  /** Switch the builder/inspector to an existing coaster unit. */
+  function selectCoasterUnit(unitId: number, revealInspector = false): boolean {
+    if (!fleet.selectUnit(unitId)) return false;
+    clearActiveCoasterInteractionState();
+    resetBlueprintState();
+    syncActiveCoasterRefs();
+    // Match the builder tab to the newly active circuit: open chains resume
+    // the Track pieces palette (with the next-square hint); empty or closed
+    // circuits open the Blueprint catalog.
+    selection.builderTab =
+      builder.getNodes().length === 0 || builder.isClosed() ? 'blueprints' : 'pieces';
+    if (revealInspector) inspector.reveal();
+    announceAfterHud(`Switched to ${fleet.getActiveUnit().label}.`);
+    return true;
+  }
+
+  /** Start/select a fresh empty draft without clearing the other coasters. */
+  function startNewCoasterDraft(): CoasterFleetUnit {
+    const beforeId = fleet.getActiveUnitId();
+    const unit = fleet.newDraft();
+    if (unit.unitId !== beforeId) {
+      resyncFleetRuntime();
+      clearActiveCoasterInteractionState();
+      announceAfterHud(
+        `Started ${unit.label} — ${fleet.getUnits().length - 1} existing ` +
+          `${fleet.getUnits().length - 1 === 1 ? 'coaster stays' : 'coasters stay'} in the park.`,
+      );
+    } else {
+      syncActiveCoasterRefs();
+    }
+    return unit;
   }
 
   // --- Coaster chain ↔ physics binding ---------------------------------------
@@ -3162,11 +3361,13 @@ function bootstrap(): void {
 
   function handleUndo(): void {
     releaseRideBeforeTrackRemoval();
+    fleet.beforePlacement();
     const removed = builder.undo();
     if (removed === null) {
       hud.announce('Nothing to undo.');
       return;
     }
+    fleet.afterPlacement();
     coasterIssue = null;
     syncCoasterToPhysics();
     hud.announce(
@@ -3179,11 +3380,17 @@ function bootstrap(): void {
       hud.announce('No track to clear.');
       return;
     }
-    releaseRideBeforeTrackRemoval();
-    builder.clear();
+    fleet.clearActive();
     coasterIssue = null;
-    syncCoasterToPhysics();
-    hud.announce('Coaster cleared.');
+    hoverPreview = null;
+    blueprintAnchor = null;
+    blueprintPreview = null;
+    boothPathDetour = null;
+    stallPathTarget = null;
+    if (booth.active) exitBoothMode();
+    // clearActive keeps the same unit refs as an empty reusable draft.
+    syncActiveCoasterRefs();
+    hud.announce('Coaster cleared — the other coasters are unchanged.');
   }
 
   // --- Tool dispatch: affordability → placement → charge ----------------------
@@ -3511,6 +3718,21 @@ function bootstrap(): void {
     selection.selectedGuestId = null;
     const ride = flatRides.getFlatRideAt(x, z);
     if (ride === null) {
+      // Multi-coaster: an Inspect click on any coaster's track or booth tile
+      // selects that coaster unit so its inspector and controls are active.
+      const unit = fleet.findUnitByTile(x, z);
+      if (unit !== null) {
+        if (unit.unitId !== fleet.getActiveUnitId()) {
+          selectCoasterUnit(unit.unitId, true);
+        } else {
+          selection.selectedGuestId = null;
+          selection.selectedFlatRideId = null;
+          inspector.reveal();
+        }
+        // M8 T8.3: focus the camera on the selected coaster ride.
+        focusRideOnCoaster(x, z);
+        return;
+      }
       // M8 T8.3: with no flat ride there, an Inspect click on the coaster
       // (track or booth tile) focuses the camera on the ride instead —
       // focusRide is a pure camera transition, the park is never mutated.
@@ -3646,6 +3868,7 @@ function bootstrap(): void {
       return;
     }
     const anchor: GridPos = { x, z };
+    fleet.beforePlacement();
     const result = blueprints.place(
       selection.activeBlueprintId,
       anchor,
@@ -3660,6 +3883,7 @@ function bootstrap(): void {
       );
       return;
     }
+    fleet.afterPlacement();
     // Success: every node stamped, circuit closed, exact cost debited once.
     // Sync the physics train the same way manual closure does.
     coasterIssue = null;
@@ -3698,6 +3922,7 @@ function bootstrap(): void {
     }
     const heading = candidateHeading();
     const type = selection.coasterPiece;
+    fleet.beforePlacement();
     const node = builder.placePiece(x, z, type, heading);
     if (node === null) {
       const error = builder.getPlacementError(x, z, type, heading);
@@ -3709,6 +3934,7 @@ function bootstrap(): void {
       );
       return;
     }
+    fleet.afterPlacement();
     coasterIssue = null;
     hoverPreview = null;
     hud.announce(
@@ -4513,6 +4739,12 @@ function bootstrap(): void {
         heading: selection.buildRotation,
       },
       coasterNodeCount,
+      coasterFleet: fleet.getUnits().map((unit) => ({
+        unitId: unit.unitId,
+        label: unit.label,
+        status: coasterUnitStatus(unit),
+        active: unit.unitId === fleet.getActiveUnitId(),
+      })),
       coasterClosed: builder.isClosed(),
       coasterRatings: coaster !== null ? coaster.ratings : null,
       trainState: train !== null ? train.state : null,
