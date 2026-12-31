@@ -439,8 +439,18 @@ body {
   background: rgba(56, 189, 248, 0.14);
 }
 
-.hud-coaster-info {
-  gap: 10px;
+.hud-coaster-instructions > p + p:not([hidden]),
+.hud-coaster-instructions > p + p[data-reserve] {
+  margin-top: 3px;
+}
+
+.hud-coaster-instructions > [data-reserve] {
+  min-height: 2lh;
+}
+
+.hud-coaster-instructions > [data-reserve][hidden] {
+  display: block;
+  visibility: hidden;
 }
 
 .hud-coaster-guide {
@@ -455,6 +465,10 @@ body {
 /* Invalid-placement status: warm warning tint, still readable on glass. */
 .hud-coaster-guide[data-state='error'] {
   color: #fda4af;
+}
+
+.hud-coaster-guide[data-state='ready'] {
+  color: #86efac;
 }
 
 .hud-coaster-chips {
@@ -565,9 +579,6 @@ body {
     min-width: 0;
     padding-inline: 6px;
     white-space: nowrap;
-  }
-  .hud-coaster-info {
-    gap: 4px;
   }
   .hud-blueprint-row > button {
     padding-block: 2px;

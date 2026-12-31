@@ -971,6 +971,41 @@ const LOOP_PASS_PLACEMENTS: readonly SpecialPlacement[] = (() => {
   return list;
 })();
 
+it('builds a single custom circuit with all 11 piece kinds and runs a full lap', () => {
+  const map = new WorldMap();
+  const builder = new CoasterBuilder(map);
+  // An S-bend exercises both turn directions. The long lift and descent give
+  // the train enough speed for the loop; brakes go after it, not before.
+  const pieces: readonly TrackPieceType[] = [
+    'slope_up', 'bank_left', 'bank_right',
+    'turn_left', 'turn_right', 'flat', 'turn_right', 'turn_left', 'flat',
+    ...Array<TrackPieceType>(18).fill('chain_lift'),
+    'turn_right', 'turn_right',
+    ...Array<TrackPieceType>(19).fill('slope_down'),
+    'vertical_loop', 'brakes', ...Array<TrackPieceType>(5).fill('flat'),
+    'turn_right', 'turn_right',
+  ];
+  expect(builder.placePiece(3, 10, 'station', 90)).not.toBeNull();
+  for (const piece of pieces) {
+    const hint = builder.getNextPlacement();
+    expect(hint, `expected another placement for ${piece}`).not.toBeNull();
+    const { x, z, heading } = hint!;
+    expect(builder.getPlacementError(x, z, piece, heading), `${piece} at (${x},${z})`).toBeNull();
+    expect(builder.placePiece(x, z, piece, heading)).not.toBeNull();
+  }
+  const coaster = builder.getCoaster();
+  expect(coaster).not.toBeNull();
+  expect(new Set(coaster!.nodes.map((node) => node.type))).toEqual(new Set(TRACK_PIECE_KINDS));
+
+  const physics = new CoasterPhysics();
+  physics.setCoaster(coaster);
+  for (let i = 0; i < 120 / PHYSICS_DT && physics.train?.state === 'running'; i++) {
+    physics.tick(PHYSICS_DT);
+  }
+  expect(physics.train?.state).toBe('completed');
+  expect(physics.train?.laps).toBe(1);
+});
+
 function placeSpecial(defs: readonly SpecialPlacement[]): { map: WorldMap; builder: CoasterBuilder } {
   return placeAll(defs);
 }

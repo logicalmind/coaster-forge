@@ -45,9 +45,12 @@
  *    ties, supports, ghost and 3-car train via `CoasterRenderer`. The view
  *    OPTIONALLY exposes `getPlacementHint?: () => TrackPlacementHint | null`
  *    (builder `getNextPlacement()`, Lane 3 gating): when present, a
- *    persistent next-track tile marker (white high-contrast tile frame +
- *    raised amber heading arrow, hover-free and motion-free, never
- *    pickable) follows the hint and clears when it is null.
+ *    persistent next-track GROUND target (terrain-conforming white tile
+ *    outline + amber fill + white in-tile heading arrow, hover-free and
+ *    motion-free, never pickable) follows the hint and clears when it is
+ *    null. The view may also expose `getPlacementHintReady?: () => boolean`
+ *    (default false) to switch the marker into its shape-encoded READY
+ *    treatment (solid fill + centre diamond + inner corner wedges).
  *    Multi-coaster: the ACTIVE `coasterView` OPTIONALLY exposes
  *    `getAdditionalCoasterViews?: () => readonly CoasterRenderView[]` (Lane 3
  *    supplies it). Each returned stable read-only view (for every OTHER

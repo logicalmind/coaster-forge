@@ -120,9 +120,8 @@ export interface HudCoasterFleetItem {
 /**
  * Lane-3 HUD input state: the locked M3 `CoasterParkState` widened for M5 —
  * `toolMode` uses the closed `ExpansionBuildToolMode` union (T5.3 dock) and
- * the coaster picker uses the closed `TrackPieceKind` union — plus the two
- * live builder facts the guidance row renders (next-tile hint and the current
- * invalid-placement reason). Every other `CoasterParkState` field keeps its
+ * the coaster picker uses the closed `TrackPieceKind` union — plus next-tile
+ * guidance and placement feedback. Every other `CoasterParkState` field keeps its
  * original meaning.
  */
 export interface HudCoasterState
@@ -133,6 +132,8 @@ export interface HudCoasterState
   coaster: HudCoasterPickerState;
   /** Expected next placement for an open non-empty chain; null when empty/closed. */
   readonly placementHint: TrackPlacementHint | null;
+  /** True while a valid piece is previewed on the marked square. */
+  readonly placementReady: boolean;
   /** Contextual instructions for the free path tool, separate from detours. */
   readonly pathCoach: string | null;
   /** Current invalid-placement reason (hover preview or last refused click), or null. */
@@ -392,7 +393,7 @@ export const PLACEMENT_ERROR_MESSAGES: Readonly<Record<TrackPlacementError, stri
   'already-closed': 'Circuit is already closed — undo a piece to edit it',
   'out-of-bounds': 'That spot is outside the park',
   'must-start-with-station': 'Start the circuit with a station piece',
-  'not-next-tile': 'Track must extend from the highlighted next tile',
+  'not-next-tile': 'Wrong square. Click inside the outlined square on the ground.',
   'heading-mismatch': 'Heading must match the end of the track',
   'station-not-contiguous': 'Station pieces only extend the start of the circuit',
   'tile-occupied': 'That tile is already occupied',
@@ -632,6 +633,7 @@ export class HudOverlay {
     HTMLButtonElement
   >;
   private readonly guideValue: HTMLElement;
+  private readonly placementFeedback: HTMLElement;
   private readonly piecesChip: HTMLElement;
   private readonly ratingsChip: HTMLElement;
   private readonly trainChip: HTMLElement;
@@ -767,6 +769,7 @@ export class HudOverlay {
     this.coasterPanel = panel.panel;
     this.pieceButtons = panel.pieceButtons;
     this.guideValue = panel.guideValue;
+    this.placementFeedback = panel.placementFeedback;
     this.piecesChip = panel.piecesChip;
     this.ratingsChip = panel.ratingsChip;
     this.trainChip = panel.trainChip;
@@ -1465,6 +1468,7 @@ export class HudOverlay {
     panel: HTMLElement;
     pieceButtons: Map<TrackPieceKind, HTMLButtonElement>;
     guideValue: HTMLElement;
+    placementFeedback: HTMLElement;
     piecesChip: HTMLElement;
     ratingsChip: HTMLElement;
     trainChip: HTMLElement;
@@ -1666,7 +1670,15 @@ export class HudOverlay {
     // Cost + train are short and share the first wrapped row; the ratings
     // chip takes its own row when wide, keeping the desktop card compact.
     chips.append(piecesChip, trainChip, ratingsChip);
-    info.append(guide, chips);
+    const instructions = document.createElement('div');
+    instructions.className = 'hud-coaster-instructions';
+    const placementFeedback = document.createElement('p');
+    placementFeedback.className = 'hud-coaster-guide';
+    placementFeedback.dataset.hud = 'coaster-placement-feedback';
+    placementFeedback.hidden = true;
+    // Only committed rejections are announced, via the existing HUD status.
+    instructions.append(guide, placementFeedback);
+    info.append(chips);
 
     // Actions row: Undo / Clear / Run-test.
     const actions = document.createElement('div');
@@ -1726,7 +1738,7 @@ export class HudOverlay {
     );
     actions.append(undo, clear, runTest, rideControls);
 
-    panel.append(tabsRow, fleetRow, palette, blueprintRow, info, actions);
+    panel.append(tabsRow, fleetRow, instructions, palette, blueprintRow, info, actions);
     // Fixed overlay out of flow so opening the builder never stretches the
     // footer. On narrow layouts CSS floats it above the dock; on desktop it
     // docks right under the top bar, opposite guided building, so the park
@@ -1752,6 +1764,7 @@ export class HudOverlay {
       panel,
       pieceButtons,
       guideValue: guide,
+      placementFeedback,
       piecesChip,
       ratingsChip,
       trainChip,
@@ -2009,9 +2022,8 @@ export class HudOverlay {
 
     if (coasterActive) {
       const blueprintTab = state.builderTab === 'blueprints';
-      // Guidance row: in blueprint mode the live preview verdict wins; in
-      // piece mode invalid-placement status wins, then closure, then the
-      // next-tile/heading hint, then the start instruction.
+      // Blueprint guidance includes its preview verdict. Manual placement
+      // keeps the next-tile instruction visible above any feedback.
       let guideText: string;
       let guideState: 'info' | 'error';
       if (blueprintTab) {
@@ -2037,9 +2049,6 @@ export class HudOverlay {
           guideText = `Ready to place — $${status.cost.toLocaleString('en-US')}, facing ${face.compass} ${status.rotation}°. Click a tile to build.`;
           guideState = 'info';
         }
-      } else if (state.placementError !== null && !state.coasterClosed) {
-        guideText = describePlacementError(state.placementError);
-        guideState = 'error';
       } else if (state.coasterClosed) {
         guideText = state.rideOpen
           ? 'Circuit closed — ride operations run the trains while the ride is open.'
@@ -2050,7 +2059,7 @@ export class HudOverlay {
       } else if (state.placementHint !== null) {
         const hint = state.placementHint;
         const face = ROTATION_FACES[hint.heading];
-        guideText = `Place the next piece on the marked square (${hint.x}, ${hint.z}) · facing ${face.compass} · height ${hint.y.toFixed(1)}`;
+        guideText = `Click inside the marked square (${hint.x}, ${hint.z}) on the ground · facing ${face.compass} · height ${hint.y.toFixed(1)}`;
         guideState = 'info';
       } else {
         guideText = 'Choose a heading with R, then click a tile to place the first station piece.';
@@ -2062,6 +2071,18 @@ export class HudOverlay {
         this.guideValue.textContent = guideText;
         this.guideValue.dataset.state = guideState;
       }
+      const feedbackState = state.placementError !== null ? 'error' : 'ready';
+      const feedbackText = blueprintTab || state.coasterClosed ? ''
+        : state.placementError !== null ? describePlacementError(state.placementError)
+        : state.placementReady ? `Ready — click to place ${PIECE_LABELS[state.coaster.pieceType]}.` : '';
+      if (this.placementFeedback.textContent !== feedbackText) {
+        this.placementFeedback.textContent = feedbackText;
+        this.placementFeedback.dataset.state = feedbackState;
+        this.placementFeedback.hidden = feedbackText === '';
+      }
+      // Reserve the feedback line during a chain so the piece buttons don't
+      // move when the pointer leaves the map to choose one.
+      this.placementFeedback.toggleAttribute('data-reserve', !blueprintTab && state.placementHint !== null);
 
       // Undo/Clear stay driven by the chain length on both tabs.
       if (state.coasterNodeCount !== this.lastNodeCount) {

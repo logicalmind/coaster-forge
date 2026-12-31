@@ -71,13 +71,22 @@
  *    `getPlacementHint?: () => TrackPlacementHint | null` (structurally
  *    `CoasterBuilder.getNextPlacement()`, gated by Lane 3 however it likes);
  *    the renderer narrows at runtime via `typeof view.getPlacementHint ===
- *    'function'` and draws a STANDALONE persistent marker on the hinted tile
- *    via `NextPlacementMarkerMesh`: white high-contrast tile frame + amber
- *    fill + a raised amber arrow along the required entry heading. No hover
- *    dependence, no animation — legible in a frozen frame and independent of
- *    the transient green/red ghost. Cleared the frame the hint goes null
- *    (empty/closed chain or Lane 3 gate off); a view without the getter is
- *    byte-identical to M3–M9 rendering.
+ *    'function'` and draws a STANDALONE persistent GROUND target on the
+ *    hinted tile via `NextPlacementMarkerMesh`: a terrain-conforming white
+ *    tile outline + amber inner fill + a white heading arrow painted INSIDE
+ *    the tile (same NW–SE triangle convention as `TerrainMesh`, so slopes
+ *    never make it read as a floating square). No hover dependence, no
+ *    animation, nothing raised above the ground — legible in a frozen frame
+ *    and independent of the transient green/red ghost. Cleared the frame the
+ *    hint goes null (empty/closed chain or Lane 3 gate off); a view without
+ *    the getter is byte-identical to M3–M9 rendering.
+ *  - `CoasterRenderView` OPTIONALLY also gains
+ *    `getPlacementHintReady?: () => boolean` (Lane 3: true only while the
+ *    cursor previews a LEGAL placement on the hinted tile). The renderer
+ *    narrows structurally and defaults to false when absent; true swaps in
+ *    the marker's READY treatment — solid amber fill plus a white centre
+ *    diamond and four inner corner wedges (shape/contrast, never colour
+ *    alone).
  *
  * Resource hygiene: track geometry is rebuilt only when the chain, circuit or
  * terrain revision changes; the blueprint ghost is rebuilt only when its
@@ -137,10 +146,20 @@ export interface CoasterRenderView
   /**
    * OPTIONAL read-only next-placement hint (structurally
    * `CoasterBuilder.getNextPlacement()`; Lane 3 owns any mode gating). Drives
-   * the persistent next-track tile marker (white frame + raised heading
-   * arrow, `NextPlacementMarkerMesh`); absent getter = no marker at all.
+   * the persistent next-track GROUND target (terrain-conforming white tile
+   * outline + amber fill + in-tile heading arrow, `NextPlacementMarkerMesh`);
+   * absent getter = no marker at all.
    */
   getPlacementHint?: () => TrackPlacementHint | null;
+  /**
+   * OPTIONAL read-only "cursor previews a LEGAL placement on the hinted
+   * tile" flag (renderer-local; Lane 3 owns the computation, typically
+   * validity of the live next-tile ghost). Drives the marker's READY
+   * treatment (solid fill + centre diamond + inner corner wedges — shape
+   * and contrast, not colour alone). Narrowed structurally; an absent
+   * getter (or a throw-free non-boolean) is treated as false.
+   */
+  getPlacementHintReady?: () => boolean;
   /**
    * OPTIONAL multi-coaster surface (renderer-local; supplied on the ACTIVE
    * builder view by Lane 3). Returns stable read-only views for every OTHER
@@ -543,10 +562,12 @@ export class CoasterRenderer {
   // ---------------------------------------------------------------------------
 
   /**
-   * Keep the standalone persistent next-tile marker in sync. Dormant (never
-   * even allocated) for views without the optional getter; strictly
+   * Keep the standalone persistent next-tile ground target in sync. Dormant
+   * (never even allocated) for views without the optional getter; strictly
    * read-only over the hint, hover-free and motion-free; cleared as soon as
-   * the hint resolves to null.
+   * the hint resolves to null. The optional `getPlacementHintReady` flag
+   * (default false when absent) selects the distinct legal-placement READY
+   * treatment inside the same marker.
    */
   private refreshPlacementHint(
     view: CoasterRenderView,
@@ -561,7 +582,11 @@ export class CoasterRenderer {
       this.nextHintMarker = new NextPlacementMarkerMesh();
       this.group.add(this.nextHintMarker.group);
     }
-    this.nextHintMarker.refresh(hint, map);
+    const ready =
+      typeof view.getPlacementHintReady === 'function'
+        ? view.getPlacementHintReady() === true
+        : false;
+    this.nextHintMarker.refresh(hint, map, ready);
   }
 
   // ---------------------------------------------------------------------------

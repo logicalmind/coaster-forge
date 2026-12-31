@@ -364,6 +364,7 @@ interface CoasterSceneView
   /** Current builder chain in travel order (live, read-only). */
   getNodes(): readonly TrackNode[];
   getPlacementHint(): ReturnType<CoasterFleetUnit['builder']['getNextPlacement']>;
+  getPlacementHintReady(): boolean;
   /** Stable render views for the non-active coexisting coasters. */
   getAdditionalCoasterViews(): readonly CoasterRenderView[];
 }
@@ -850,6 +851,7 @@ function bootstrap(): void {
     getCoaster: () => builder.getCoaster(),
     getPlacementHint: () => selection.coasterActive && !isBlueprintMode()
       ? builder.getNextPlacement() : null,
+    getPlacementHintReady: () => isMarkedTrackTileReady(),
     getAdditionalCoasterViews: () => {
       const active = fleet.getActiveUnit();
       return fleet
@@ -2466,6 +2468,8 @@ function bootstrap(): void {
       },
       onPieceSelected: (piece) => {
         selection.coasterPiece = piece;
+        coasterIssue = null;
+        hoverPreview = null;
       },
       // --- M9/Multi-coaster: builder tabs + blueprint catalog controls ---------
       onBuilderTabSelected: (tab) => {
@@ -3369,6 +3373,7 @@ function bootstrap(): void {
     }
     fleet.afterPlacement();
     coasterIssue = null;
+    hoverPreview = null;
     syncCoasterToPhysics();
     hud.announce(
       `Removed ${describePieceLabel(removed.type)} at ${removed.x}, ${removed.z}.`,
@@ -3926,8 +3931,9 @@ function bootstrap(): void {
     const node = builder.placePiece(x, z, type, heading);
     if (node === null) {
       const error = builder.getPlacementError(x, z, type, heading);
+      hoverPreview = null;
       coasterIssue = error;
-      hud.announce(
+      announceAfterHud(
         error !== null
           ? describePlacementError(error)
           : 'Could not place that track piece there.',
@@ -3943,7 +3949,17 @@ function bootstrap(): void {
     syncCoasterToPhysics();
   }
 
-  /** Hover ghost preview + invalid-placement status for the guidance row. */
+  /** A legal manual-piece preview on the marked square, not just a tile hit. */
+  function isMarkedTrackTileReady(): boolean {
+    if (!selection.coasterActive || isBlueprintMode() || !hoverPreview?.valid) return false;
+    const hint = builder.getNextPlacement();
+    const node = hoverPreview.node;
+    const piece = selection.coasterPiece;
+    return hint !== null && node !== null && node.x === hint.x && node.z === hint.z &&
+      node.type === piece && (!isTrackSpecialPiece(piece) || research.isTrackSpecialUnlocked(piece));
+  }
+
+  /** Update the manual-piece ghost independently of the last rejected click. */
   function updateHoverPreview(clientX: number, clientY: number): void {
     if (!selection.coasterActive || builder.isClosed()) {
       hoverPreview = null;
@@ -3972,8 +3988,10 @@ function bootstrap(): void {
       selection.coasterPiece,
       candidateHeading(),
     );
-    hoverPreview = preview;
-    coasterIssue = preview.valid ? null : preview.error;
+    // Hover elsewhere is not a failed placement. Avoid drawing a competing
+    // ghost there; keep the marked square and any rejected-click feedback.
+    hoverPreview = preview.error === 'not-next-tile' ? null : preview;
+    if (preview.valid) coasterIssue = null;
   }
 
   function dispatchToolAt(x: number, z: number): void {
@@ -4453,6 +4471,12 @@ function bootstrap(): void {
     }
     const tile = scene.pickTile(event.clientX, event.clientY);
     if (!tile) {
+      if (selection.coasterActive && !isBlueprintMode() && !builder.isClosed()) {
+        hoverPreview = null;
+        coasterIssue = builder.getNextPlacement() === null ? 'out-of-bounds' : 'not-next-tile';
+        announceAfterHud(describePlacementError(coasterIssue));
+        return;
+      }
       if (stallFlowActive()) {
         stallFeedback = { kind: 'blocked', text: MISS_TAP_NOTE };
         announceAfterHud(MISS_TAP_NOTE);
@@ -4750,8 +4774,10 @@ function bootstrap(): void {
       trainState: train !== null ? train.state : null,
       trainSpeed: train !== null ? train.speed : 0,
       placementHint: builder.getNextPlacement(),
-      placementError:
-        selection.coasterActive && !builder.isClosed() ? coasterIssue : null,
+      placementReady: isMarkedTrackTileReady(),
+      placementError: selection.coasterActive && !builder.isClosed()
+        ? coasterIssue ?? hoverPreview?.error ?? null
+        : null,
       rideOpen: operations.phase !== 'closed',
       // M6 T6.3: rating badge is plain visible text (change-cached by the
       // HUD, never a live region); the drawer disclosure state drives the

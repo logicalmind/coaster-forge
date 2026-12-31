@@ -339,6 +339,33 @@ test('manual track is available and resumes on the marked next square', async ({
   await expect(guide).toContainText('marked square (10, 2)');
 });
 
+test('manual track keeps the ground target visible in the guide after a wrong click', async ({ page }) => {
+  await boot(page);
+  await page.locator('button[data-action="coaster"]').click();
+  await page.locator('button[data-tab="pieces"]').click();
+  await clickTile(page, 10, 4);
+  await page.getByRole('button', { name: 'Flat', exact: true }).click();
+
+  const guide = page.locator('[data-hud="coaster-guide"]');
+  const feedback = page.locator('[data-hud="coaster-placement-feedback"]');
+  await hoverTile(page, 11, 3);
+  await expect(feedback).toBeHidden(); // moving across the park is not a rejection
+  await clickTile(page, 11, 3);
+  await expect(feedback).toHaveAttribute('data-state', 'error');
+  await expect(feedback).toContainText('Wrong square');
+  await expect(page.locator('#hud-status')).toContainText('Wrong square');
+  await expect(guide).toContainText('marked square (10, 3) on the ground');
+  await expect(guide).toBeInViewport({ ratio: 1 });
+  await expect(feedback).toBeInViewport({ ratio: 1 });
+
+  await hoverTile(page, 10, 3);
+  await expect(feedback).toHaveAttribute('data-state', 'ready');
+  await expect(feedback).toContainText('Ready — click to place Flat');
+  await clickTile(page, 10, 3);
+  await expect(guide).toContainText('marked square (10, 2)');
+  await expect(feedback).toBeHidden();
+});
+
 // --- Coaster checklist / staged opening flow (mouse) -------------------------
 
 test.describe('UX-3 coaster opening checklist', () => {
