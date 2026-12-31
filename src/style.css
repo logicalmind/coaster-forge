@@ -556,6 +556,16 @@ body {
   .hud .hud-coaster .hud-coaster-select {
     min-height: 38px;
   }
+  .hud-coaster-tabs,
+  .hud-coaster-actions {
+    flex-wrap: nowrap;
+  }
+  .hud-coaster-tabs button,
+  .hud-coaster-actions > button {
+    min-width: 0;
+    padding-inline: 6px;
+    white-space: nowrap;
+  }
   .hud-coaster-info {
     gap: 4px;
   }

@@ -1961,7 +1961,12 @@ export class HudOverlay {
     if (this.paletteRow.hidden !== !showPalette) {
       this.paletteRow.hidden = !showPalette;
     }
-    const showBlueprints = coasterActive && state.builderTab === 'blueprints';
+    // On a finished circuit the catalog is not actionable (selecting a
+    // blueprint starts a new coaster via New coaster / the Blueprints tab),
+    // so hide it to keep the compact side card clear of the dock on every
+    // font metric.
+    const showBlueprints =
+      coasterActive && state.builderTab === 'blueprints' && !state.coasterClosed;
     if (this.blueprintRow.hidden !== !showBlueprints) {
       this.blueprintRow.hidden = !showBlueprints;
     }
