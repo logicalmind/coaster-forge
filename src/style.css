@@ -467,6 +467,10 @@ body {
   color: #fda4af;
 }
 
+.hud-coaster-guide[data-state='warning'] {
+  color: #fde68a;
+}
+
 .hud-coaster-guide[data-state='ready'] {
   color: #86efac;
 }

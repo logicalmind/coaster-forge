@@ -48,6 +48,31 @@ async function projectTile(
   );
 }
 
+/** Count violet selection pixels near a track tile in the actual rendered frame. */
+async function violetNearTrack(page: Page, x: number, z: number): Promise<number> {
+  const point = await projectTile(page, x, z, 0.5);
+  if (point === null) return 0;
+  return page.locator('canvas').evaluate((canvas: HTMLCanvasElement, { x, y }) => {
+    const sample = document.createElement('canvas');
+    sample.width = 48;
+    sample.height = 40;
+    const ctx = sample.getContext('2d');
+    if (ctx === null) throw new Error('2D sampling unavailable');
+    const rect = canvas.getBoundingClientRect();
+    const sx = canvas.width / rect.width;
+    const sy = canvas.height / rect.height;
+    ctx.drawImage(canvas, (x - rect.left - 24) * sx, (y - rect.top - 20) * sy,
+      48 * sx, 40 * sy, 0, 0, 48, 40);
+    const { data } = ctx.getImageData(0, 0, 48, 40);
+    let count = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i], g = data[i + 1], b = data[i + 2];
+      if (r > 120 && b > 155 && r - g > 22 && b - r > 20) count++;
+    }
+    return count;
+  }, point);
+}
+
 async function boot(page: Page): Promise<void> {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto('/?e2e');
@@ -172,7 +197,19 @@ test('places a second coaster beside the first, switches between them, and Inspe
   await page.mouse.click(point!.x, point!.y);
   await settle(page);
   await expect(page.locator('#hud-status')).toHaveText('Switched to Coaster 2.');
-  await expect(page.getByRole('region', { name: 'Ride inspector' })).toBeVisible();
+  const inspector = page.getByRole('region', { name: 'Ride inspector' });
+  await expect(inspector).toBeVisible();
+
+  // The park itself identifies the selected circuit, not just the dropdown.
+  await page.getByRole('button', { name: 'Pause simulation', exact: true }).click();
+  const x = Number(match![1]);
+  const z = Number(match![2]);
+  await settle(page, 24);
+  const highlighted = await violetNearTrack(page, x, z);
+  await inspector.getByRole('button', { name: 'Hide', exact: true }).click();
+  await settle(page);
+  const unhighlighted = await violetNearTrack(page, x, z);
+  expect(highlighted - unhighlighted).toBeGreaterThan(5);
 
   // Reopening the builder shows the switcher on Coaster 2 with both circuits.
   await page.locator('button[data-action="coaster"]').click();

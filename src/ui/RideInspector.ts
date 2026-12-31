@@ -752,6 +752,11 @@ export class RideInspector {
 
   // --- Public API ---------------------------------------------------------------
 
+  /** Whether the ride card (not the collapsed pill) is visible. */
+  get visible(): boolean {
+    return !this.card.hidden;
+  }
+
   /**
    * Post-M10 QA: collapse the card to its pill without moving focus. main.ts
    * uses this while the coaster builder is open so the floating builder panel

@@ -367,6 +367,54 @@ test('manual track keeps the ground target visible in the guide after a wrong cl
   await expect(feedback).toBeHidden();
 });
 
+test('a slow loop warns during the build, blocks closure, and can be fixed with Undo', async ({ page }) => {
+  await boot(page);
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  await page.locator('button[data-action="coaster"]').click();
+  await page.locator('button[data-tab="pieces"]').click();
+  await page.keyboard.press('r'); // station faces east
+  const choose = (type: string) => page.locator(`button[data-piece="${type}"]`).click();
+  const feedback = page.locator('[data-hud="coaster-placement-feedback"]');
+  const guide = page.locator('[data-hud="coaster-guide"]');
+  const status = page.locator('#hud-status');
+  const undo = page.getByRole('button', { name: 'Undo', exact: true });
+
+  await clickTile(page, 11, 10); // Station
+  await choose('turn_right');
+  await clickTile(page, 12, 10);
+  await clickTile(page, 12, 11);
+  await choose('vertical_loop');
+  await clickTile(page, 11, 11);
+  await expect(guide).toContainText('marked square (10, 11)'); // advisory, not rejected
+  await choose('turn_right');
+  await clickTile(page, 10, 11);
+  await expect(feedback).toHaveAttribute('data-state', 'warning');
+  await expect(feedback).toContainText('Loop (11, 11)');
+  await expect(feedback).toContainText('needs 11 m/s');
+
+  await hoverTile(page, 10, 10);
+  await expect(feedback).toContainText('Can’t close');
+  await expect(feedback).toHaveAttribute('data-state', 'error');
+  await clickTile(page, 10, 10);
+  await expect(status).toContainText('Add a longer drop before it.');
+  await expect(guide).toContainText('marked square (10, 10)');
+  await undo.hover();
+  await expect(feedback).toContainText('Can’t close'); // persists after leaving the map
+  await expect(page.getByRole('button', { name: 'Ride controls', exact: true })).toBeHidden();
+
+  await undo.click();
+  await undo.click();
+  await expect(guide).toContainText('marked square (11, 11)');
+  await expect(feedback).not.toContainText('Loop');
+  await choose('flat');
+  await clickTile(page, 11, 11);
+  await choose('turn_right');
+  await clickTile(page, 10, 11);
+  await clickTile(page, 10, 10);
+  await expect(guide).toContainText('Circuit closed');
+  await expect(page.getByRole('button', { name: 'Ride controls', exact: true })).toBeVisible();
+});
+
 test('every scenery tool draws a distinct hover preview and clears it on leaving', async ({ page }) => {
   await boot(page);
   await page.getByRole('button', { name: 'Pause simulation', exact: true }).click();

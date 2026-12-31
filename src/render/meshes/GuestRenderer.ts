@@ -48,6 +48,7 @@
 import * as THREE from 'three';
 import type { GuestView } from '../../core/types.ts';
 import { GRID_SIZE, GUEST_MAX_COUNT } from '../../core/types.ts';
+import type { GuestRenderPose } from './InspectorSelectionMesh.ts';
 
 /** Head sphere center height above the guest's ground Y (unscaled). */
 const HEAD_Y = 0.46;
@@ -84,6 +85,13 @@ export class GuestRenderer {
   /** Guest id currently drawn in each instance slot (-1 = empty slot).
    * Backs `pickGuest`: only slots written by the latest `refresh` resolve. */
   private readonly slotGuestIds: Int32Array;
+
+  /** Feet-space world position painted into each instance slot by the LAST
+   * completed `refresh` (queue spread included, bob EXCLUDED). Backs
+   * `getRenderedPose` for the inspector selection ring. */
+  private readonly slotPoseX: Float32Array;
+  private readonly slotPoseY: Float32Array;
+  private readonly slotPoseZ: Float32Array;
 
   /** Animation clock (sim seconds); drives bob/waddle phase. */
   private clock = 0;
@@ -126,6 +134,9 @@ export class GuestRenderer {
     for (let i = 0; i < slots; i++) this.bodies.setColorAt(i, this.scratchColor.setHex(SKIN_COLOR));
     this.paintedIds = new Int32Array(slots).fill(-1);
     this.slotGuestIds = new Int32Array(slots).fill(-1);
+    this.slotPoseX = new Float32Array(slots);
+    this.slotPoseY = new Float32Array(slots);
+    this.slotPoseZ = new Float32Array(slots);
 
     // M10 picking: a fixed, generous bounding sphere over the whole diorama
     // keeps `InstancedMesh.raycast` working as guests roam (the auto-computed
@@ -207,6 +218,9 @@ export class GuestRenderer {
       this.heads.setMatrixAt(slot, this.dummy.matrix);
 
       this.slotGuestIds[slot] = guest.id;
+      this.slotPoseX[slot] = x;
+      this.slotPoseY[slot] = y;
+      this.slotPoseZ[slot] = z;
       if (this.paintedIds[slot] !== guest.id) {
         this.paintedIds[slot] = guest.id;
         // Golden-ratio hue spread keeps neighbours visually distinct.
@@ -245,6 +259,30 @@ export class GuestRenderer {
       if (instanceId === undefined || instanceId === null) continue;
       const guestId = this.slotGuestIds[instanceId] ?? -1;
       if (guestId >= 0) return guestId;
+    }
+    return null;
+  }
+
+  /**
+   * Last RENDERED pose of a guest (lane-2 helper behind the inspector
+   * selection ring): returns the feet position painted into the instance
+   * matrix during the LATEST `refresh` — queue/boarding spread included,
+   * bob excluded. `null` when the guest was NOT drawn in the latest frame
+   * ('riding' guests are hidden, removed guests have no slot, and compacted
+   * stale slots are masked by `slotGuestIds`), so callers can never highlight
+   * a stale or invisible guest. Pure READ of renderer-local bookkeeping;
+   * core state is untouched.
+   */
+  getRenderedPose(guestId: number): GuestRenderPose | null {
+    const count = this.bodies.count;
+    for (let slot = 0; slot < count; slot++) {
+      if (this.slotGuestIds[slot] === guestId) {
+        return {
+          x: this.slotPoseX[slot],
+          y: this.slotPoseY[slot],
+          z: this.slotPoseZ[slot],
+        };
+      }
     }
     return null;
   }

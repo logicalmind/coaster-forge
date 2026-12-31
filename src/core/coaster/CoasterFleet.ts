@@ -52,6 +52,16 @@ interface EventTracker {
 }
 
 /**
+ * Local concrete fleet unit: the locked `CoasterFleetUnit` contract types its
+ * builder as `SaveableCoasterBuilder`, while the live fleet always stores the
+ * concrete `CoasterBuilder` so manual rideability APIs remain available to
+ * internal and app consumers without editing the locked shared contract.
+ */
+export interface ManagedCoasterFleetUnit extends CoasterFleetUnit {
+  readonly builder: CoasterBuilder;
+}
+
+/**
  * Multi-coaster fleet implementing `SaveableCoasterFleet`.
  * Construct with `new CoasterFleet(map, economy, guests?)`.
  */
@@ -60,7 +70,7 @@ export class CoasterFleet implements SaveableCoasterFleet {
   private readonly economy: EconomyManagerContract;
   private guests: RideGuestManagerContract | null;
 
-  private readonly units: CoasterFleetUnit[] = [];
+  private readonly units: ManagedCoasterFleetUnit[] = [];
   private activeUnitId = 1;
   private nextUnitId = 2;
   private nextCoasterId = 1;
@@ -93,11 +103,11 @@ export class CoasterFleet implements SaveableCoasterFleet {
   // Unit management
   // ---------------------------------------------------------------------------
 
-  getUnits(): readonly CoasterFleetUnit[] {
+  getUnits(): readonly ManagedCoasterFleetUnit[] {
     return this.units;
   }
 
-  getActiveUnit(): CoasterFleetUnit {
+  getActiveUnit(): ManagedCoasterFleetUnit {
     return this.findUnitById(this.activeUnitId) ?? this.units[0];
   }
 
@@ -113,7 +123,7 @@ export class CoasterFleet implements SaveableCoasterFleet {
     return true;
   }
 
-  newDraft(): CoasterFleetUnit {
+  newDraft(): ManagedCoasterFleetUnit {
     const active = this.getActiveUnit();
     if (this.isEmptyDraft(active)) {
       this.refreshNextCoasterIdFromUnits();
@@ -224,7 +234,14 @@ export class CoasterFleet implements SaveableCoasterFleet {
 
   beforePlacement(unit?: CoasterFleetUnit): void {
     let target = this.getActiveUnit();
-    if (unit !== undefined && this.units.includes(unit)) target = unit;
+    if (unit !== undefined) {
+      for (const candidate of this.units) {
+        if (candidate === unit) {
+          target = candidate;
+          break;
+        }
+      }
+    }
     this.refreshNextCoasterIdFromUnits();
     target.builder.setNextCoasterId(this.nextCoasterId);
   }
@@ -241,7 +258,7 @@ export class CoasterFleet implements SaveableCoasterFleet {
   // Lookups & aggregate views
   // ---------------------------------------------------------------------------
 
-  findUnitByRideId(rideId: number): CoasterFleetUnit | null {
+  findUnitByRideId(rideId: number): ManagedCoasterFleetUnit | null {
     if (!isPositiveInt(rideId)) return null;
     for (const unit of this.units) {
       if (unit.builder.getCoaster()?.id === rideId) return unit;
@@ -249,7 +266,7 @@ export class CoasterFleet implements SaveableCoasterFleet {
     return null;
   }
 
-  findUnitByTile(x: number, z: number): CoasterFleetUnit | null {
+  findUnitByTile(x: number, z: number): ManagedCoasterFleetUnit | null {
     if (!Number.isInteger(x) || !Number.isInteger(z)) return null;
 
     // 1. Booths (prioritize closed/loaded coasters).
@@ -395,11 +412,11 @@ export class CoasterFleet implements SaveableCoasterFleet {
       }
     }
 
-    const newUnits: CoasterFleetUnit[] = [];
+    const newUnits: ManagedCoasterFleetUnit[] = [];
     for (let i = 0; i < snap.units.length; i++) {
       const unitSnap = snap.units[i];
       const resource = created[i];
-      const unit: CoasterFleetUnit = Object.freeze({
+      const unit: ManagedCoasterFleetUnit = Object.freeze({
         unitId: unitSnap.unitId,
         label: labelFor(unitSnap.unitId),
         builder: resource.builder,
@@ -440,7 +457,7 @@ export class CoasterFleet implements SaveableCoasterFleet {
   // Internal helpers
   // ---------------------------------------------------------------------------
 
-  private findUnitById(unitId: number): CoasterFleetUnit | null {
+  private findUnitById(unitId: number): ManagedCoasterFleetUnit | null {
     for (const unit of this.units) {
       if (unit.unitId === unitId) return unit;
     }
@@ -451,14 +468,14 @@ export class CoasterFleet implements SaveableCoasterFleet {
     return unit.builder.getNodes().length === 0 && !unit.builder.isClosed();
   }
 
-  private createUnit(unitId: number): CoasterFleetUnit {
+  private createUnit(unitId: number): ManagedCoasterFleetUnit {
     const builder = new CoasterBuilder(this.map);
     builder.setNextCoasterId(this.nextCoasterId);
     const physics = new CoasterPhysics();
     const operations = new CoasterOperations(this.map, this.economy, physics);
     if (this.guests !== null) operations.bindGuests(this.guests);
 
-    const unit: CoasterFleetUnit = Object.freeze({
+    const unit: ManagedCoasterFleetUnit = Object.freeze({
       unitId,
       label: labelFor(unitId),
       builder,

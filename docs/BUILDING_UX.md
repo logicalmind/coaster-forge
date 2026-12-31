@@ -27,6 +27,14 @@ Flat-ride rejection currently goes to a visually hidden screen-reader status reg
 
 Raise and Lower are terrain edits rather than placeable objects; they show the terrain brush footprint. Inspect places nothing.
 
+### Custom coaster rideability
+
+During hand-building, a predicted stall is an advisory, not a placement ban. The builder marks the trouble spot and explains whether a loop needs a faster approach, an uphill stretch needs a chain lift, or the train simply runs out of speed. When the player tries to place the closing piece, the builder checks the complete track with the same fixed-step physics as the test train. If the train cannot finish, the chain stays open and the final piece is not placed. The rejection remains visible beside the next-square instruction, so the player can use Undo to edit the approach. This rule applies to new manual closures; it does not rewrite existing saves or change the blueprint catalog.
+
+### Inspector selection
+
+In Inspect mode, the visible inspector has a matching in-world violet selection marker. A ride highlights its own footprint or circuit; a selected guest gets a marker that follows them while they are visible. Hiding the inspector or switching to a build tool removes the highlight. Selection marks are distinct from build targets and never intercept map clicks.
+
 ## Implementation tickets and lane ownership
 
 ### UX-1 — Worker 1: Placement facts and deterministic validation

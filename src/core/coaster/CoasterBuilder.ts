@@ -21,6 +21,7 @@ import {
   type Coaster,
   type CoasterBuilderSnapshot,
   type CoasterMap,
+  type GridPos,
   type TrackNode,
   type TrackPieceType,
   type TrackPlacementError,
@@ -31,7 +32,26 @@ import {
 } from '../types.ts';
 import { makeLiveMapContext, validateBuilderSnapshot } from '../sim/SaveValidation.ts';
 import { buildCoasterPath } from './CoasterPath.ts';
-import { calibrateRatings } from './CoasterPhysics.ts';
+import { calibrateRatings, evaluateRideability, type RideabilityFailure } from './CoasterPhysics.ts';
+
+/**
+ * Why a manual coaster piece/closure fails the deterministic rideability
+ * check. `loop-too-slow` reports the actual below-gate speed tested when the
+ * vertical loop was entered (never the zeroed apex speed); the other kinds
+ * describe a stalled dispatch run or a run that did not complete within the
+ * bounded test window. `tile` is the piece tile owning the failure.
+ */
+export type CoasterRideabilityIssue =
+  | { readonly kind: 'loop-too-slow'; readonly tile: GridPos; readonly entrySpeed: number }
+  | { readonly kind: 'uphill-stall' | 'train-stall' | 'test-timeout'; readonly tile: GridPos };
+
+/** Track preview enriched with the guarded closure rideability verdict. */
+export interface RideablePiecePreview extends TrackPreview {
+  readonly rideabilityIssue: CoasterRideabilityIssue | null;
+}
+
+/** Bound on cached closed-path rideability verdicts per builder revision. */
+const RIDEABILITY_CACHE_LIMIT = 32;
 
 /** Cardinal exit/entry tile offset for each heading (north = −Z). */
 function headingVector(heading: BuildRotation): { readonly dx: number; readonly dz: number } {
@@ -125,6 +145,13 @@ export class CoasterBuilder implements SaveableCoasterBuilder {
   private rev = 0;
   private nextCoasterId = 1;
 
+  // Rideability caches are keyed by builder revision so per-frame hover and
+  // post-placement HUD reads never repeat the fixed-step dispatch simulation.
+  private closureCacheRevision = -1;
+  private readonly closureIssueCache = new Map<string, CoasterRideabilityIssue | null>();
+  private draftWarningRevision = -1;
+  private draftWarningValue: CoasterRideabilityIssue | null = null;
+
   constructor(map: CoasterMap) {
     this.map = map;
   }
@@ -185,28 +212,7 @@ export class CoasterBuilder implements SaveableCoasterBuilder {
 
   /** Pure validation + ghost preview for a candidate piece (no mutation). */
   previewPiece(x: number, z: number, type: TrackPieceType, heading: BuildRotation): TrackPreview {
-    const result = this.validateCandidate(x, z, type, heading);
-
-    const points: WorldPoint[] = [];
-    if (result.node !== null) {
-      const candidateCentre = nodeCentre(result.node.x, result.node.y, result.node.z);
-      if (this.nodes.length === 0) {
-        points.push(candidateCentre);
-      } else {
-        const previous = this.nodes[this.nodes.length - 1];
-        points.push(nodeCentre(previous.x, previous.y, previous.z));
-        points.push(candidateCentre);
-      }
-    }
-
-    return Object.freeze({
-      valid: result.error === null,
-      error: result.error,
-      node: result.node,
-      closesCircuit: result.closesCircuit,
-      points: Object.freeze(points),
-      clearance: result.clearance,
-    });
+    return this.buildPreview(this.validateCandidate(x, z, type, heading));
   }
 
   /** Validates and appends a piece; returns the placed node or null. */
@@ -223,6 +229,96 @@ export class CoasterBuilder implements SaveableCoasterBuilder {
       this.closeCircuit();
     }
     return result.node;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rideability-aware manual building (advisory drafts + guarded closure)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Advisory warning for the current unfinished (open) chain, or null when
+   * empty/closed/not yet failing. Best-effort deterministic fixed-step run over
+   * the real placed prefix only (virtual-wrap/seam failures ignored; drafts
+   * never report timeouts). Never mutates builder/map/physics/money state and
+   * never blocks open pieces.
+   */
+  getRideabilityWarning(): CoasterRideabilityIssue | null {
+    if (this.coaster !== null || this.nodes.length < 2) return null;
+    if (this.draftWarningRevision === this.rev) return this.draftWarningValue;
+
+    let warning: CoasterRideabilityIssue | null = null;
+    const path = buildCoasterPath(this.nodes);
+    const lastIndex = this.nodes.length - 1;
+    const wrapLength = path.segmentLengths[lastIndex];
+    if (Number.isFinite(wrapLength)) {
+      const prefixEnd = path.length - wrapLength;
+      if (Number.isFinite(prefixEnd) && prefixEnd > 0) {
+        const failure = evaluateRideability(path, { prefixEnd });
+        if (failure !== null && failure.kind !== 'test-timeout') {
+          warning = this.issueFromFailure(failure, this.nodes);
+        }
+      }
+    }
+
+    this.draftWarningRevision = this.rev;
+    this.draftWarningValue = warning;
+    return warning;
+  }
+
+  /**
+   * Pure rideability-aware preview. Identical to `previewPiece` for open or
+   * ordinarily-invalid candidates; when the candidate would close the circuit
+   * and the exact closed-path fixed-step test run cannot complete, returns
+   * `valid: false`, `closesCircuit: false`, `error: null`, intact ghost
+   * geometry, and the blocking `rideabilityIssue`. Never mutates live state.
+   */
+  previewRideablePiece(
+    x: number,
+    z: number,
+    type: TrackPieceType,
+    heading: BuildRotation,
+  ): RideablePiecePreview {
+    const { base, rideabilityIssue } = this.validateRideableCandidate(x, z, type, heading);
+    const preview = this.buildPreview(base);
+    if (rideabilityIssue === null || base.error !== null || !base.closesCircuit) {
+      return Object.freeze({ ...preview, rideabilityIssue });
+    }
+    return Object.freeze({
+      valid: false,
+      error: preview.error,
+      node: preview.node,
+      closesCircuit: false,
+      points: preview.points,
+      clearance: preview.clearance,
+      rideabilityIssue,
+    });
+  }
+
+  /**
+   * Validates and appends a manual piece using the same guarded closure check
+   * as `previewRideablePiece`. Open pieces are never blocked; a closing piece
+   * whose exact fixed-step test run cannot complete returns null with zero
+   * builder/map/physics/economy mutation.
+   */
+  placeRideablePiece(
+    x: number,
+    z: number,
+    type: TrackPieceType,
+    heading: BuildRotation,
+  ): TrackNode | null {
+    const { base, rideabilityIssue } = this.validateRideableCandidate(x, z, type, heading);
+    if (base.error !== null || base.node === null) return null;
+    if (rideabilityIssue !== null) return null;
+
+    if (!this.map.placeTrackTile(x, z)) return null;
+
+    this.nodes.push(base.node);
+    this.rev += 1;
+
+    if (base.closesCircuit) {
+      this.closeCircuit();
+    }
+    return base.node;
   }
 
   /** Removes the most recently placed node (reopening a closed circuit). */
@@ -324,6 +420,93 @@ export class CoasterBuilder implements SaveableCoasterBuilder {
   // ---------------------------------------------------------------------------
   // Validation & closure internals
   // ---------------------------------------------------------------------------
+
+  /** Builds the immutable preview from one validation result (pure). */
+  private buildPreview(result: ValidationResult): TrackPreview {
+    const points: WorldPoint[] = [];
+    if (result.node !== null) {
+      const candidateCentre = nodeCentre(result.node.x, result.node.y, result.node.z);
+      if (this.nodes.length === 0) {
+        points.push(candidateCentre);
+      } else {
+        const previous = this.nodes[this.nodes.length - 1];
+        points.push(nodeCentre(previous.x, previous.y, previous.z));
+        points.push(candidateCentre);
+      }
+    }
+
+    return Object.freeze({
+      valid: result.error === null,
+      error: result.error,
+      node: result.node,
+      closesCircuit: result.closesCircuit,
+      points: Object.freeze(points),
+      clearance: result.clearance,
+    });
+  }
+
+  /**
+   * Shared guarded validation for previewRideablePiece/placeRideablePiece.
+   * Only a candidate that already passes ordinary validation AND closes the
+   * circuit triggers the exact closed-path rideability run.
+   */
+  private validateRideableCandidate(
+    x: number,
+    z: number,
+    type: TrackPieceType,
+    heading: BuildRotation,
+  ): { readonly base: ValidationResult; readonly rideabilityIssue: CoasterRideabilityIssue | null } {
+    const base = this.validateCandidate(x, z, type, heading);
+    if (base.error !== null || !base.closesCircuit || base.node === null) {
+      return { base, rideabilityIssue: null };
+    }
+    return { base, rideabilityIssue: this.evaluateClosureRideability(base.node) };
+  }
+
+  /** Cached exact closed-path rideability verdict for one candidate node. */
+  private evaluateClosureRideability(candidate: TrackNode): CoasterRideabilityIssue | null {
+    if (this.closureCacheRevision !== this.rev) {
+      this.closureCacheRevision = this.rev;
+      this.closureIssueCache.clear();
+    }
+    const key = `${candidate.x}|${candidate.z}|${candidate.y}|${candidate.type}|${candidate.heading}`;
+    if (this.closureIssueCache.has(key)) {
+      return this.closureIssueCache.get(key) ?? null;
+    }
+
+    const candidateNodes = [...this.nodes, candidate];
+    const path = buildCoasterPath(candidateNodes);
+    const failure = evaluateRideability(path);
+    const issue = failure === null ? null : this.issueFromFailure(failure, candidateNodes);
+
+    if (this.closureIssueCache.size >= RIDEABILITY_CACHE_LIMIT) {
+      const oldest = this.closureIssueCache.keys().next().value;
+      if (oldest !== undefined) this.closureIssueCache.delete(oldest);
+    }
+    this.closureIssueCache.set(key, issue);
+    return issue;
+  }
+
+  /** Maps an internal rideability failure to the public tile-based issue. */
+  private issueFromFailure(
+    failure: RideabilityFailure,
+    nodes: readonly TrackNode[],
+  ): CoasterRideabilityIssue {
+    const index =
+      Number.isInteger(failure.nodeIndex) && failure.nodeIndex >= 0 && failure.nodeIndex < nodes.length
+        ? failure.nodeIndex
+        : nodes.length - 1;
+    const node = nodes[index] ?? nodes[nodes.length - 1] ?? { x: 0, z: 0 };
+    const tile: GridPos = Object.freeze({ x: node.x, z: node.z });
+    if (failure.kind === 'loop-too-slow') {
+      return Object.freeze({
+        kind: 'loop-too-slow',
+        tile,
+        entrySpeed: failure.entrySpeed ?? 0,
+      });
+    }
+    return Object.freeze({ kind: failure.kind, tile });
+  }
 
   private validateCandidate(
     x: number,

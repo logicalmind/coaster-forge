@@ -192,10 +192,35 @@ function createDispatchedState(path: CoasterPath): SimState {
 }
 
 /**
+ * One failure observed while stepping the real fixed-step 1D simulation.
+ * `atDistance` is the arc length at which the failure occurred (the loop
+ * piece start for a below-gate loop entry, or the lead-car distance for a
+ * stall) and is used only to bound draft-prefix warnings.
+ */
+interface StepFailureEvent {
+  readonly kind: 'loop-too-slow' | 'uphill-stall' | 'train-stall';
+  readonly nodeIndex: number;
+  readonly entrySpeed: number | null;
+  readonly atDistance: number;
+}
+
+interface StepObserver {
+  onFailure(event: StepFailureEvent): void;
+}
+
+/**
  * Advances the train by one fixed physics tick of `dt` seconds. Mutates `sim`
  * in place; callers only pass positive finite `dt` (validated by `tick`).
+ * The optional observer is purely diagnostic and never changes simulation
+ * state or arithmetic.
  */
-function stepSimulation(sim: SimState, path: CoasterPath, dt: number, info: PathInfo): void {
+function stepSimulation(
+  sim: SimState,
+  path: CoasterPath,
+  dt: number,
+  info: PathInfo,
+  observer?: StepObserver,
+): void {
   const length = path.length;
   const sample = path.sampleAtDistance(sim.distance);
 
@@ -222,7 +247,17 @@ function stepSimulation(sim: SimState, path: CoasterPath, dt: number, info: Path
   let state: TrainState = 'running';
   if (speed <= 0) {
     speed = 0;
-    state = onStation && sim.laps >= 1 ? 'completed' : 'stalled';
+    if (onStation && sim.laps >= 1) {
+      state = 'completed';
+    } else {
+      state = 'stalled';
+      observer?.onFailure({
+        kind: sample.slopeAngle > 1e-6 ? 'uphill-stall' : 'train-stall',
+        nodeIndex: sample.nodeIndex,
+        entrySpeed: null,
+        atDistance: sim.distance,
+      });
+    }
   }
 
   let distance = sim.distance;
@@ -237,6 +272,12 @@ function stepSimulation(sim: SimState, path: CoasterPath, dt: number, info: Path
   ) {
     if (speed < VERTICAL_LOOP_MIN_ENTRY_SPEED) {
       const loop = info.loopByNode.get(sample.nodeIndex);
+      observer?.onFailure({
+        kind: 'loop-too-slow',
+        nodeIndex: sample.nodeIndex,
+        entrySpeed: speed,
+        atDistance: loop !== undefined ? loop.start : sim.distance,
+      });
       distance = loop !== undefined ? wrapDistance(loop.apex, length) : sim.distance;
       speed = 0;
       sim.acceleration = 0;
@@ -270,6 +311,12 @@ function stepSimulation(sim: SimState, path: CoasterPath, dt: number, info: Path
         }
       }
       if (enteredLoop !== null && speed < VERTICAL_LOOP_MIN_ENTRY_SPEED) {
+        observer?.onFailure({
+          kind: 'loop-too-slow',
+          nodeIndex: enteredLoop.nodeIndex,
+          entrySpeed: speed,
+          atDistance: enteredLoop.start,
+        });
         distance = wrapDistance(enteredLoop.apex, length);
         speed = 0;
         sim.acceleration = 0;
@@ -372,6 +419,121 @@ export function calibrateRatings(path: CoasterPath): CoasterRatings {
     airtimeSeconds: sim.airtimeSeconds,
     maxLateralG: sim.maxLateralG,
   });
+}
+
+// -----------------------------------------------------------------------------
+// Deterministic rideability checks (manual builder closure/advisory warnings)
+// -----------------------------------------------------------------------------
+
+/** Failure classification for one exact fixed-step dispatch run. */
+export type RideabilityFailureKind =
+  | 'loop-too-slow'
+  | 'uphill-stall'
+  | 'train-stall'
+  | 'test-timeout';
+
+/** Failure returned by `evaluateRideability` (null when the run completes). */
+export interface RideabilityFailure {
+  readonly kind: RideabilityFailureKind;
+  /** Owning node index of the failing piece/stall/timeout tile. */
+  readonly nodeIndex: number;
+  /** Actual speed tested by the vertical-loop entry gate (loop-too-slow only). */
+  readonly entrySpeed: number | null;
+}
+
+/** Options for `evaluateRideability`. */
+export interface RideabilityRunOptions {
+  /**
+   * Draft-prefix bound in arc length: stop once the lead car reaches this
+   * distance and ignore failures at/after it outside the real prefix segments.
+   * Omit for exact closed-circuit enforcement.
+   */
+  readonly prefixEnd?: number;
+}
+
+/**
+ * Runs the exact same deterministic fixed-step dispatch run used by
+ * `calibrateRatings` and reports the first rideability failure (or null when
+ * the circuit completes / a bounded draft prefix ends cleanly). Pure and
+ * bounded by `RATINGS_SIM_MAX_SECONDS / PHYSICS_DT`; never touches live
+ * physics, money or map state. Draft checks never report `test-timeout`.
+ */
+export function evaluateRideability(
+  path: CoasterPath,
+  options?: RideabilityRunOptions,
+): RideabilityFailure | null {
+  const prefixEnd = options?.prefixEnd;
+  const isDraft = prefixEnd !== undefined;
+  if (isDraft && (!Number.isFinite(prefixEnd) || prefixEnd <= 0)) return null;
+  if (
+    path === null ||
+    typeof path !== 'object' ||
+    !Number.isFinite(path.length) ||
+    path.length <= 0 ||
+    !Array.isArray(path.segmentLengths) ||
+    !Array.isArray(path.stationRanges)
+  ) {
+    return null;
+  }
+
+  const stopLimit = isDraft ? prefixEnd : Number.POSITIVE_INFINITY;
+  const epsilon = 1e-9;
+  const info = buildPathInfo(path);
+  const sim = createDispatchedState(path);
+  // Exact closed-circuit checks use a deterministic generous length-scaled
+  // budget (base 120 s + 1 s per metre of track) so long viable 32x32 circuits
+  // are not falsely timed out; draft prefix checks stay bounded by the base
+  // rating window and never report timeouts.
+  const maxTicks = isDraft
+    ? Math.floor(RATINGS_SIM_MAX_SECONDS / PHYSICS_DT)
+    : Math.floor((RATINGS_SIM_MAX_SECONDS + path.length) / PHYSICS_DT);
+  const captured: StepFailureEvent[] = [];
+  const observer: StepObserver = {
+    onFailure(event) {
+      if (captured.length === 0) captured.push(event);
+    },
+  };
+
+  for (let tick = 0; tick < maxTicks && sim.state === 'running'; tick++) {
+    if (isDraft && sim.distance >= stopLimit - epsilon) break;
+    captured.length = 0;
+    stepSimulation(sim, path, PHYSICS_DT, info, observer);
+
+    if (captured.length > 0) {
+      const failure = captured[0];
+      if (!isDraft) {
+        return {
+          kind: failure.kind,
+          nodeIndex: failure.nodeIndex,
+          entrySpeed: failure.entrySpeed,
+        };
+      }
+      // Drafts only surface failures that belong to the real placed prefix;
+      // failures in the virtual wrap/seam beyond it are ignored.
+      if (failure.atDistance <= stopLimit + epsilon) {
+        return {
+          kind: failure.kind,
+          nodeIndex: failure.nodeIndex,
+          entrySpeed: failure.entrySpeed,
+        };
+      }
+      return null;
+    }
+
+    if (isDraft) {
+      if (sim.state !== 'running') return null;
+      if (sim.distance >= stopLimit - epsilon || sim.laps > 0) return null;
+    }
+  }
+
+  if (!isDraft && sim.state === 'running') {
+    return {
+      kind: 'test-timeout',
+      nodeIndex: path.nodeIndexAtDistance(sim.distance),
+      entrySpeed: null,
+    };
+  }
+  return null;
 }
 
 // -----------------------------------------------------------------------------

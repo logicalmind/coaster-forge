@@ -109,6 +109,28 @@
  *    diamond and four inner corner wedges (shape/contrast, never colour
  *    alone).
  *
+ * UX rideability-stall warning (`getRideabilityProblem`, renderer-local
+ * extension):
+ *  - `CoasterRenderView` OPTIONALLY gains a read-only
+ *    `getRideabilityProblem?: () => GridPos | null` (Lane 3 supplies it on
+ *    the ACTIVE builder view only — the manual rideability/physics check
+ *    names the tile where a ride would stall; absent getter = no marker, so
+ *    additional coaster views are byte-identical to prior rendering). The
+ *    renderer narrows structurally and paints a STANDALONE red-with-white-
+ *    keyline warning (corner BRACKETS + centre X,
+ *    `RideabilityProblemMarkerMesh`) — a shape/contrast vocabulary
+ *    completely distinct from the amber next-target marker. It is static
+ *    (no animation), non-pickable and terrain-conforming in ground mode.
+ *  - Anchoring: the renderer resolves a rail-top Y for the problem tile
+ *    from (in order) a placed chain/circuit node, the live candidate
+ *    `preview.node`, or the placement hint's required node height; when
+ *    that rail stands clearly above the terrain the marker switches to a
+ *    FLAT plate just above rail height (visible at overview on elevated
+ *    track instead of buried underneath it). When the problem tile SHARES
+ *    the next-hint tile on the ground, the warning is HEIGHT-LIFTED and its
+ *    perimeter-bracket + small-X glyph leaves the amber frame/fill/arrow
+ *    readable underneath — the two markers never occlude each other.
+ *
  * Resource hygiene: track geometry is rebuilt only when the chain, circuit or
  * terrain revision changes; the blueprint ghost is rebuilt only when its
  * blueprint/rotation/anchor/validity/bounds/footprint or the terrain revision
@@ -124,6 +146,7 @@ import type {
   CoasterPath,
   CoasterTrain,
   CoasterView,
+  GridPos,
   TrackNode,
   TrackPreview,
   TrackSample,
@@ -132,6 +155,7 @@ import type {
   WorldMap as WorldMapContract,
 } from '../../core/types.ts';
 import { NextPlacementMarkerMesh } from './NextPlacementMarkerMesh.ts';
+import { RideabilityProblemMarkerMesh } from './RideabilityProblemMarkerMesh.ts';
 import {
   ELEVATION_UNIT,
   TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE,
@@ -183,6 +207,15 @@ export interface CoasterRenderView
    * getter (or a throw-free non-boolean) is treated as false.
    */
   getPlacementHintReady?: () => boolean;
+  /**
+   * OPTIONAL read-only "a ride would STALL on this tile" position from a
+   * manual rideability/physics check (renderer-local; Lane 3 computes it
+   * and supplies it on the ACTIVE builder view only — other views do not).
+   * Drives the standalone red bracket+X stall warning
+   * (`RideabilityProblemMarkerMesh`), independent of the amber next-target
+   * marker; an absent getter paints nothing at all.
+   */
+  getRideabilityProblem?: () => GridPos | null;
   /**
    * OPTIONAL multi-coaster surface (renderer-local; supplied on the ACTIVE
    * builder view by Lane 3). Returns stable read-only views for every OTHER
@@ -388,6 +421,12 @@ export class CoasterRenderer {
    * empty/closed chains) never allocate it.
    */
   private nextHintMarker: NextPlacementMarkerMesh | null = null;
+  /**
+   * Persistent rideability-stall warning marker; lazy-inits on the first
+   * frame the view actually exposes a problem tile, so views without
+   * `getRideabilityProblem` never allocate it.
+   */
+  private rideabilityMarker: RideabilityProblemMarkerMesh | null = null;
   /** Ghost pulse clock (visual only; never affects simulation). */
   private clock = 0;
 
@@ -595,7 +634,8 @@ export class CoasterRenderer {
     const blueprintGhostActive = this.blueprintSignature !== '';
     this.refreshGhost(blueprintGhostActive ? null : view.getPreview());
     this.refreshTrain(view.getTrain());
-    this.refreshPlacementHint(view, map);
+    const placementHint = this.refreshPlacementHint(view, map);
+    this.refreshRideabilityProblem(view, map, nodes, placementHint);
     return rebuilt;
   }
 
@@ -610,16 +650,17 @@ export class CoasterRenderer {
    * the hint resolves to null. The optional `getPlacementHintReady` flag
    * (default false when absent) selects the distinct legal-placement READY
    * treatment inside the same marker.
+   * @returns the current hint (needed for same-tile overlap handling).
    */
   private refreshPlacementHint(
     view: CoasterRenderView,
     map: WorldMapContract,
-  ): void {
+  ): TrackPlacementHint | null {
     const hint =
       typeof view.getPlacementHint === 'function'
         ? view.getPlacementHint()
         : null;
-    if (!hint && this.nextHintMarker === null) return;
+    if (!hint && this.nextHintMarker === null) return hint;
     if (!this.nextHintMarker) {
       this.nextHintMarker = new NextPlacementMarkerMesh();
       this.group.add(this.nextHintMarker.group);
@@ -629,6 +670,71 @@ export class CoasterRenderer {
         ? view.getPlacementHintReady() === true
         : false;
     this.nextHintMarker.refresh(hint, map, ready);
+    return hint;
+  }
+
+  // ---------------------------------------------------------------------------
+  // UX rideability-stall warning (optional `getRideabilityProblem` surface)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Keep the standalone persistent stall-warning marker in sync. Dormant
+   * (never even allocated) for views without the optional getter — in
+   * practice only the ACTIVE builder view supplies it. The rail-top anchor
+   * for the problem tile is resolved read-only from the current chain
+   * nodes, else the live candidate `preview.node`, else the placement
+   * hint's required node height (same tile only); with no rail the marker
+   * falls back to a terrain-grounded plate. When the problem tile
+   * coincides with the next-placement hint tile the warning is height-
+   * lifted (or rides the elevated rail plate) so the amber target
+   * underneath stays visible. Strictly read-only, hover-free, motion-free;
+   * cleared the frame the problem resolves to null.
+   */
+  private refreshRideabilityProblem(
+    view: CoasterRenderView,
+    map: WorldMapContract,
+    nodes: readonly TrackNode[],
+    hint: TrackPlacementHint | null,
+  ): void {
+    const problem =
+      typeof view.getRideabilityProblem === 'function'
+        ? view.getRideabilityProblem()
+        : null;
+    if (!problem && this.rideabilityMarker === null) return;
+    if (!this.rideabilityMarker) {
+      this.rideabilityMarker = new RideabilityProblemMarkerMesh();
+      this.group.add(this.rideabilityMarker.group);
+    }
+    if (!problem) {
+      this.rideabilityMarker.refresh(null, map);
+      return;
+    }
+    // Rail-top world Y for the flagged tile (rail-top centreline
+    // convention of TrackNode.y): placed chain first, then the hovered
+    // candidate, then the hint's required height when it names the same
+    // tile.
+    let railY: number | null = null;
+    for (const node of nodes) {
+      if (node.x === problem.x && node.z === problem.z) {
+        railY = node.y;
+        break;
+      }
+    }
+    if (railY === null) {
+      const candidate = view.getPreview()?.node ?? null;
+      if (candidate && candidate.x === problem.x && candidate.z === problem.z) {
+        railY = candidate.y;
+      }
+    }
+    if (railY === null && hint && hint.x === problem.x && hint.z === problem.z) {
+      railY = hint.y;
+    }
+    this.rideabilityMarker.refresh(
+      problem,
+      map,
+      railY,
+      hint !== null && hint.x === problem.x && hint.z === problem.z,
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -1366,6 +1472,11 @@ export class CoasterRenderer {
       this.group.remove(this.nextHintMarker.group);
       this.nextHintMarker.dispose();
       this.nextHintMarker = null;
+    }
+    if (this.rideabilityMarker) {
+      this.group.remove(this.rideabilityMarker.group);
+      this.rideabilityMarker.dispose();
+      this.rideabilityMarker = null;
     }
     this.group.clear();
     for (const geometry of this.geometries) geometry.dispose();

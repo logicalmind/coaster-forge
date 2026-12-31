@@ -63,7 +63,9 @@ import {
   TERRAIN_BRUSH_DEFAULT_SIZE,
   TERRAIN_BRUSH_SIZES,
   TERRAIN_EDIT_COST,
+  VERTICAL_LOOP_MIN_ENTRY_SPEED,
 } from '../core/types';
+import type { CoasterRideabilityIssue } from '../core/coaster/CoasterBuilder';
 import type {
   AudioEvent,
   BlueprintId,
@@ -134,6 +136,11 @@ export interface HudCoasterState
   readonly placementHint: TrackPlacementHint | null;
   /** True while a valid piece is previewed on the marked square. */
   readonly placementReady: boolean;
+  /** A provisional draft warning or a failed full-circuit test. */
+  readonly rideabilityFeedback: {
+    readonly issue: CoasterRideabilityIssue;
+    readonly blocking: boolean;
+  } | null;
   /** Contextual instructions for the free path tool, separate from detours. */
   readonly pathCoach: string | null;
   /** Current invalid-placement reason (hover preview or last refused click), or null. */
@@ -406,6 +413,25 @@ export const PLACEMENT_ERROR_MESSAGES: Readonly<Record<TrackPlacementError, stri
 /** Map a locked placement error to its spoken/visible description. */
 export function describePlacementError(error: TrackPlacementError): string {
   return PLACEMENT_ERROR_MESSAGES[error];
+}
+
+/** The same actionable text is shown in the builder and spoken on rejection. */
+export function describeRideabilityIssue(issue: CoasterRideabilityIssue, blocking: boolean): string {
+  const prefix = blocking ? 'Can’t close:' : 'Early warning:';
+  const tile = `(${issue.tile.x}, ${issue.tile.z})`;
+  switch (issue.kind) {
+    case 'loop-too-slow': {
+      // Avoid displaying a rounded 11.0 for an entry speed just below 11.
+      const speed = (Math.floor(issue.entrySpeed * 10) / 10).toFixed(1);
+      return `${prefix} Loop ${tile} gets ${speed} m/s, needs ${VERTICAL_LOOP_MIN_ENTRY_SPEED} m/s. Add a longer drop before it.`;
+    }
+    case 'uphill-stall':
+      return `${prefix} Train stalls uphill at ${tile}. Replace that climb with a chain lift or add a drop before it.`;
+    case 'train-stall':
+      return `${prefix} Train stops at ${tile}. Add a lift and drop before it, or move any nearby brakes later.`;
+    case 'test-timeout':
+      return `${prefix} The test train took too long near ${tile}. Try shortening the circuit or adding speed.`;
+  }
 }
 
 /**
@@ -2071,10 +2097,25 @@ export class HudOverlay {
         this.guideValue.textContent = guideText;
         this.guideValue.dataset.state = guideState;
       }
-      const feedbackState = state.placementError !== null ? 'error' : 'ready';
-      const feedbackText = blueprintTab || state.coasterClosed ? ''
-        : state.placementError !== null ? describePlacementError(state.placementError)
-        : state.placementReady ? `Ready — click to place ${PIECE_LABELS[state.coaster.pieceType]}.` : '';
+      let feedbackState = 'ready';
+      let feedbackText = '';
+      if (!blueprintTab && !state.coasterClosed) {
+        const rideability = state.rideabilityFeedback;
+        if (rideability?.blocking) {
+          feedbackState = 'error';
+          feedbackText = describeRideabilityIssue(rideability.issue, true);
+        } else if (state.placementError !== null) {
+          feedbackState = 'error';
+          feedbackText = describePlacementError(state.placementError);
+        } else if (rideability !== null) {
+          feedbackState = 'warning';
+          feedbackText = describeRideabilityIssue(rideability.issue, false);
+        } else if (state.placementReady) {
+          const piece = state.coaster.pieceType;
+          feedbackText = `Ready — click to place ${PIECE_LABELS[piece]}.`;
+          if (piece === 'vertical_loop') feedbackText += ` Needs ${VERTICAL_LOOP_MIN_ENTRY_SPEED} m/s on entry.`;
+        }
+      }
       if (this.placementFeedback.textContent !== feedbackText) {
         this.placementFeedback.textContent = feedbackText;
         this.placementFeedback.dataset.state = feedbackState;

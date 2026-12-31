@@ -16,6 +16,13 @@
  *   setPlacementPreview(view: PlacementPreviewView | null): void  // UX-2
  *     (null clears; ghost silhouette + footprint + access markers + ready/
  *     blocked state + staged booth + suggestion pins; never pickable)
+ *   setInspectorSelection(target: InspectorSelectionTarget | null): void
+ *     (null clears; in-world INSPECT highlight with its own violet +
+ *     footprint-frame vocabulary: coaster = full selected circuit footprint
+ *     frames + booth diamonds + start arrow + AABB corner brackets, flat =
+ *     footprint frames + brackets, guest = ring/brackets glued to the LAST
+ *     RENDERED guest pose (never a stale/invisible guest); static, fully
+ *     pick-through, geometry never rebuilds per frame)
  *   pickTile(clientX, clientY): TileCoord | null
  *   pickGuest(clientX, clientY): number | null   // M10 (visible instances only)
  *   pickFlatRide(clientX, clientY): number | null // direct flat-ride model pick
@@ -120,6 +127,8 @@ import { CoasterRenderer } from './meshes/CoasterRenderer.ts';
 import type { CoasterRenderView } from './meshes/CoasterRenderer.ts';
 import { FlatRideRenderer } from './meshes/FlatRideRenderer.ts';
 import { GuestRenderer } from './meshes/GuestRenderer.ts';
+import { InspectorSelectionMesh } from './meshes/InspectorSelectionMesh.ts';
+import type { InspectorSelectionTarget } from './meshes/InspectorSelectionMesh.ts';
 import { ParkPropsMesh } from './meshes/ParkPropsMesh.ts';
 import { PlacementPreviewMesh } from './meshes/PlacementPreviewMesh.ts';
 import type { PlacementPreviewView } from './meshes/PlacementPreviewMesh.ts';
@@ -142,6 +151,9 @@ const EMPTY_COASTER_VIEWS: readonly CoasterRenderView[] = Object.freeze([]);
 // Locked UX-2 integration contract (docs/BUILDING_UX.md): Lane 3 imports the
 // preview view type from this module; the shape lives with its renderer.
 export type { PlacementPreviewView } from './meshes/PlacementPreviewMesh.ts';
+// Inspector selection contract (renderer-local; Lane 3 pushes the inspected
+// card's facts through `SceneManager.setInspectorSelection`).
+export type { InspectorSelectionTarget } from './meshes/InspectorSelectionMesh.ts';
 
 /**
  * Structural narrowing for the M2 `ParkMap` surface: the M1 `WorldMap` class
@@ -261,6 +273,14 @@ export class SceneManager {
    */
   private placementPreview: PlacementPreviewView | null = null;
   private placementPreviewMesh: PlacementPreviewMesh | null = null;
+  /**
+   * In-world INSPECT selection highlight (renderer-local contract). Lane 3
+   * pushes the open inspector card's facts through `setInspectorSelection`;
+   * the mesh lazy-inits on first use. Distinct violet + footprint-frame
+   * vocabulary from the cyan/white build previews; static, pick-through.
+   */
+  private inspectorSelection: InspectorSelectionTarget | null = null;
+  private inspectorSelectionMesh: InspectorSelectionMesh | null = null;
   /** Cached `map.revision` used to re-seed steam emitters when stalls change. */
   private lastPropRevision = -1;
   /**
@@ -524,6 +544,18 @@ export class SceneManager {
     if (this.placementPreviewMesh) {
       this.placementPreviewMesh.refresh(this.placementPreview, this.map);
     }
+    // Inspector selection highlight: ride footprints are signature-deduped
+    // (static geometry); the guest ring only TRANSLATES to the guest's last
+    // RENDERED pose, and hides itself when that guest is not drawn (riding /
+    // removed), so a stale or invisible guest is never highlighted.
+    if (this.inspectorSelectionMesh) {
+      const target = this.inspectorSelection;
+      const guestPose =
+        target && target.kind === 'guest' && this.guestRenderer
+          ? this.guestRenderer.getRenderedPose(target.guestId)
+          : null;
+      this.inspectorSelectionMesh.refresh(target, this.map, guestPose);
+    }
     this.terrain.animate(dt, this.reducedMotion);
     this.camera.update(dt);
     this.renderer.render(this.scene, this.camera.perspective);
@@ -682,6 +714,41 @@ export class SceneManager {
   }
 
   // ---------------------------------------------------------------------------
+  // Inspector selection highlight
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Show (or clear with `null`) the in-world INSPECT selection highlight for
+   * the currently-open inspector card. Renderer-local contract (see
+   * `InspectorSelectionMesh`): coaster targets name the FULL selected
+   * circuit (nodes deduplicated to a ground footprint + optional booth tiles
+   * + a white START arrow + macro AABB brackets, so two inspected coasters
+   * are always distinguishable and never globally highlight all rides);
+   * flat targets name the ride footprint; guest targets name a guest id and
+   * the ring follows that guest's LAST RENDERED pose (hidden whenever the
+   * guest is not drawn — no stale/invisible highlight). Idempotent — the
+   * ride geometry rebuilds only on a cheap signature change, the guest part
+   * is position-only, nothing animates, and the whole group raycasts as
+   * empty (pick-through). Reads core state only.
+   */
+  setInspectorSelection(target: InspectorSelectionTarget | null): void {
+    if (this.disposed || target === this.inspectorSelection) return;
+    this.inspectorSelection = target;
+    if (!this.inspectorSelectionMesh) {
+      this.inspectorSelectionMesh = new InspectorSelectionMesh();
+      this.scene.add(this.inspectorSelectionMesh.group);
+    }
+    // Immediate refresh so the highlight appears even between rendered
+    // frames (signature-deduped; the update() call keeps it glued to the
+    // guest's rendered pose and to map edits).
+    const guestPose =
+      target && target.kind === 'guest' && this.guestRenderer
+        ? this.guestRenderer.getRenderedPose(target.guestId)
+        : null;
+    this.inspectorSelectionMesh.refresh(target, this.map, guestPose);
+  }
+
+  // ---------------------------------------------------------------------------
   // Teardown
   // ---------------------------------------------------------------------------
 
@@ -701,6 +768,7 @@ export class SceneManager {
     if (this.staffRenderer) this.staffRenderer.dispose();
     if (this.particles) this.particles.dispose();
     if (this.placementPreviewMesh) this.placementPreviewMesh.dispose();
+    if (this.inspectorSelectionMesh) this.inspectorSelectionMesh.dispose();
     // Release the sun's 2048² shadow render target explicitly (Claude review
     // note): scene.clear() drops the light but not its GPU-side shadow map.
     this.sun.shadow.map?.dispose();

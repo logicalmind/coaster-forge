@@ -192,16 +192,17 @@ import type {
   TrackNode,
   TrackPieceKind,
   TrackPlacementError,
-  TrackPreview,
   TrackSpecialType,
   TrackTelemetrySample,
   TrainState,
   WorldPoint,
 } from './core/types';
+import type { CoasterBuilder, CoasterRideabilityIssue } from './core/coaster/CoasterBuilder';
 import {
   HudOverlay,
   describeBlueprintPlacementError,
   describePlacementError,
+  describeRideabilityIssue,
   describePieceLabel,
   FLAT_RIDE_LABELS,
   PIECE_LABELS,
@@ -240,7 +241,7 @@ import {
   checkStallPlacement,
 } from './core/grid/PlacementFeedback';
 import type { PlacementCheck, PlacementBlock } from './core/grid/PlacementFeedback';
-import type { PlacementPreviewView } from './render/SceneManager';
+import type { InspectorSelectionTarget, PlacementPreviewView } from './render/SceneManager';
 import {
   BuildGuidance,
   describePlacementBlock,
@@ -366,6 +367,7 @@ interface CoasterSceneView
   getNodes(): readonly TrackNode[];
   getPlacementHint(): ReturnType<CoasterFleetUnit['builder']['getNextPlacement']>;
   getPlacementHintReady(): boolean;
+  getRideabilityProblem(): GridPos | null;
   /** Stable render views for the non-active coexisting coasters. */
   getAdditionalCoasterViews(): readonly CoasterRenderView[];
 }
@@ -707,7 +709,10 @@ function bootstrap(): void {
   const sound = new SoundEngine();
 
   /** Latest hover ghost preview (null when nothing is hovered / inactive). */
-  let hoverPreview: TrackPreview | null = null;
+  let hoverPreview: ReturnType<CoasterBuilder['previewRideablePiece']> | null = null;
+  let blockedRideability: {
+    builder: CoasterBuilder; revision: number; issue: CoasterRideabilityIssue;
+  } | null = null;
 
   // --- M9 T9.3: blueprint ghost mode state ------------------------------------
   // The catalog preview is stateless; these two variables cache the current
@@ -853,6 +858,7 @@ function bootstrap(): void {
     getPlacementHint: () => selection.coasterActive && !isBlueprintMode()
       ? builder.getNextPlacement() : null,
     getPlacementHintReady: () => isMarkedTrackTileReady(),
+    getRideabilityProblem: () => currentRideabilityFeedback()?.issue.tile ?? null,
     getAdditionalCoasterViews: () => {
       const active = fleet.getActiveUnit();
       return fleet
@@ -931,6 +937,8 @@ function bootstrap(): void {
   );
   const camera = scene.camera;
   const canvas = scene.canvas;
+  // Keep the renderer's target stable while only the inspector stats change.
+  let inspectorTarget: InspectorSelectionTarget | null = null;
 
   // --- M8 T8.3: Ride POV camera (renderer-local, T8.2) ------------------------
   // The locked contract keeps the POV camera renderer-local: Lane 2 adds
@@ -2499,6 +2507,7 @@ function bootstrap(): void {
         announceAfterHud(nextStep);
       },
       onPieceSelected: (piece) => {
+        if (selection.coasterPiece !== piece) blockedRideability = null;
         selection.coasterPiece = piece;
         coasterIssue = null;
         hoverPreview = null;
@@ -3290,6 +3299,7 @@ function bootstrap(): void {
   /** Point the legacy single-coaster references at the fleet's active unit. */
   function syncActiveCoasterRefs(): void {
     const unit = fleet.getActiveUnit();
+    blockedRideability = null;
     builder = unit.builder;
     physics = unit.physics;
     operations = unit.operations;
@@ -3765,6 +3775,7 @@ function bootstrap(): void {
           selection.selectedGuestId = null;
           selection.selectedFlatRideId = null;
           inspector.reveal();
+          announceAfterHud(`Inspecting ${unit.label}.`);
         }
         // M8 T8.3: focus the camera on the selected coaster ride.
         focusRideOnCoaster(x, z);
@@ -3959,8 +3970,18 @@ function bootstrap(): void {
     }
     const heading = candidateHeading();
     const type = selection.coasterPiece;
+    const preview = builder.previewRideablePiece(x, z, type, heading);
+    if (!preview.valid && preview.rideabilityIssue !== null) {
+      const issue = preview.rideabilityIssue;
+      blockedRideability = { builder, revision: builder.revision, issue };
+      hoverPreview = preview;
+      coasterIssue = null;
+      announceAfterHud(describeRideabilityIssue(issue, true));
+      return;
+    }
+    const previousWarning = preview.valid ? builder.getRideabilityWarning() : null;
     fleet.beforePlacement();
-    const node = builder.placePiece(x, z, type, heading);
+    const node = builder.placeRideablePiece(x, z, type, heading);
     if (node === null) {
       const error = builder.getPlacementError(x, z, type, heading);
       hoverPreview = null;
@@ -3975,10 +3996,28 @@ function bootstrap(): void {
     fleet.afterPlacement();
     coasterIssue = null;
     hoverPreview = null;
-    hud.announce(
-      `${PIECE_LABELS[type]} placed at ${node.x}, ${node.z} facing ${FACING_NAMES[heading]}.`,
-    );
+    blockedRideability = null;
+    const warning = builder.getRideabilityWarning();
+    const newWarning = warning !== null && (warning.kind !== previousWarning?.kind ||
+      warning.tile.x !== previousWarning.tile.x || warning.tile.z !== previousWarning.tile.z);
+    const placedMessage = `${PIECE_LABELS[type]} placed at ${node.x}, ${node.z} facing ${FACING_NAMES[heading]}.`;
+    if (newWarning) announceAfterHud(`${placedMessage} ${describeRideabilityIssue(warning, false)}`);
+    else hud.announce(placedMessage);
     syncCoasterToPhysics();
+  }
+
+  /** Exact closure feedback wins over the unfinished-chain advisory. */
+  function currentRideabilityFeedback(): HudCoasterState['rideabilityFeedback'] {
+    if (!selection.coasterActive || isBlueprintMode() || builder.isClosed() || isRidePovActive()) return null;
+    if (hoverPreview?.closesCircuit) return null;
+    if (hoverPreview && !hoverPreview.valid && hoverPreview.rideabilityIssue !== null) {
+      return { issue: hoverPreview.rideabilityIssue, blocking: true };
+    }
+    if (blockedRideability?.builder === builder && blockedRideability.revision === builder.revision) {
+      return { issue: blockedRideability.issue, blocking: true };
+    }
+    const issue = builder.getRideabilityWarning();
+    return issue === null ? null : { issue, blocking: false };
   }
 
   /** A legal manual-piece preview on the marked square, not just a tile hit. */
@@ -4014,7 +4053,7 @@ function bootstrap(): void {
       refreshBlueprintPreview();
       return;
     }
-    const preview = builder.previewPiece(
+    const preview = builder.previewRideablePiece(
       tile.x,
       tile.z,
       selection.coasterPiece,
@@ -4807,6 +4846,7 @@ function bootstrap(): void {
       trainSpeed: train !== null ? train.speed : 0,
       placementHint: builder.getNextPlacement(),
       placementReady: isMarkedTrackTileReady(),
+      rideabilityFeedback: currentRideabilityFeedback(),
       placementError: selection.coasterActive && !builder.isClosed()
         ? coasterIssue ?? hoverPreview?.error ?? null
         : null,
@@ -4926,6 +4966,34 @@ function bootstrap(): void {
       }
     }
     guestInspector.update({ guest: selectedGuest });
+
+    // Highlight only the object shown by the visible inspector. A guest card
+    // takes priority over the ride card; previews and ride POV use no marker.
+    const inspecting = selection.toolMode === 'inspect' && !selection.coasterActive &&
+      !booth.active && !isRidePovActive();
+    if (!inspecting) {
+      inspectorTarget = null;
+    } else if (selectedGuest !== null) {
+      if (inspectorTarget?.kind !== 'guest' || inspectorTarget.guestId !== selectedGuest.id) {
+        inspectorTarget = { kind: 'guest', guestId: selectedGuest.id };
+      }
+    } else if (!inspector.visible) {
+      inspectorTarget = null;
+    } else if (selectedFlatRide !== null) {
+      if (inspectorTarget?.kind !== 'flat' || inspectorTarget.footprint !== selectedFlatRide.footprint) {
+        inspectorTarget = { kind: 'flat', footprint: selectedFlatRide.footprint };
+      }
+    } else if (coasterNodeCount > 0) {
+      const nodes = coaster?.nodes ?? builder.getNodes();
+      const pair = operations.entranceExit;
+      if (inspectorTarget?.kind !== 'coaster' || inspectorTarget.nodes !== nodes ||
+        inspectorTarget.boothTiles?.[0] !== pair?.entrance.pos || inspectorTarget.boothTiles?.[1] !== pair?.exit.pos) {
+        inspectorTarget = { kind: 'coaster', nodes, boothTiles: pair ? [pair.entrance.pos, pair.exit.pos] : undefined };
+      }
+    } else {
+      inspectorTarget = null;
+    }
+    scene.setInspectorSelection(inspectorTarget);
     // M6 T6.3: staff drawer reads the live ParkManagementView (no-op while
     // hidden; change-cached DOM writes while open).
     staffPanel.update(staff);
