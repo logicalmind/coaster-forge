@@ -41,11 +41,19 @@ import type {
   BuildRotation,
   FlatRideType,
   GridPos,
+  SceneryType,
   StallType,
   WorldMap as WorldMapContract,
 } from '../../core/types.ts';
-import { ELEVATION_UNIT, STALL_TYPES } from '../../core/types.ts';
+import { ELEVATION_UNIT, SCENERY_TYPES, STALL_TYPES } from '../../core/types.ts';
 import type { PlacementCheck } from '../../core/grid/PlacementFeedback.ts';
+import { createStallRoofGeometries, STALL_ROOF_HEIGHT } from './StallRoofs.ts';
+import {
+  buildSceneryModel,
+  createSceneryPartGeometries,
+  type SceneryPartGeometries,
+  type SceneryPartMaterials,
+} from './SceneryRenderer.ts';
 
 // -----------------------------------------------------------------------------
 // Locked UX-2 integration contract (docs/BUILDING_UX.md "Locked integration
@@ -55,8 +63,8 @@ import type { PlacementCheck } from '../../core/grid/PlacementFeedback.ts';
 /** One candidate + optional staging/suggestions for the in-world preview. */
 export interface PlacementPreviewView {
   readonly candidate: {
-    /** Flat rides, coaster booths, and (blind-retest) raw `StallType` IDs. */
-    readonly kind: FlatRideType | 'entrance-booth' | 'exit-booth' | StallType;
+    /** Flat rides, coaster booths, raw `StallType` IDs, and scenery kinds. */
+    readonly kind: FlatRideType | 'entrance-booth' | 'exit-booth' | StallType | SceneryType;
     readonly anchor: GridPos;
     readonly rotation: BuildRotation;
     readonly check: PlacementCheck;
@@ -83,12 +91,14 @@ const GLIFT_CLEARANCE = 0.45;
 /** Ground-fighting epsilon for outlines/tiles so they read over terrain. */
 const SURFACE_EPSILON = 0.02;
 
-/** Candidate silhouette kinds: flat rides, the two booths, and stall kinds. */
-type PreviewKind = FlatRideType | 'entrance-booth' | 'exit-booth' | StallType;
+/** Candidate silhouette kinds: flat rides, booths, stalls, and scenery. */
+type PreviewKind =
+  FlatRideType | 'entrance-booth' | 'exit-booth' | StallType | SceneryType;
 
 type BoothKind = 'entrance-booth' | 'exit-booth';
 
 const STALL_KINDS: ReadonlySet<string> = new Set<string>(STALL_TYPES);
+const SCENERY_KINDS: ReadonlySet<string> = new Set<string>(SCENERY_TYPES);
 
 /** True for the raw `StallType` candidate IDs (1×1 kiosks). */
 function isStallKind(kind: PreviewKind): kind is StallType {
@@ -100,9 +110,14 @@ function isBoothKind(kind: PreviewKind): kind is BoothKind {
   return kind === 'entrance-booth' || kind === 'exit-booth';
 }
 
-/** True for the 2×2 flat-ride kinds (booths and stalls are 1×1). */
+/** True for the raw `SceneryType` candidate IDs (1×1 scenery). */
+function isSceneryKind(kind: PreviewKind): kind is SceneryType {
+  return SCENERY_KINDS.has(kind);
+}
+
+/** True for the 2×2 flat-ride kinds (booths, stalls, scenery are 1×1). */
 function isFlatRideKind(kind: PreviewKind): kind is FlatRideType {
-  return !isBoothKind(kind) && !isStallKind(kind);
+  return !isBoothKind(kind) && !isStallKind(kind) && !isSceneryKind(kind);
 }
 
 /** Silhouette top height (above base) per kind, for glyph float height. */
@@ -112,9 +127,15 @@ const SILHOUETTE_TOP: Readonly<Record<string, number>> = {
   drop_tower: 3.15,
   'entrance-booth': 1.25,
   'exit-booth': 1.25,
-  burger: 0.92,
-  drinks: 0.92,
-  restroom: 0.92,
+  burger: 0.5 + STALL_ROOF_HEIGHT.burger,
+  drinks: 0.5 + STALL_ROOF_HEIGHT.drinks,
+  restroom: 0.5 + STALL_ROOF_HEIGHT.restroom,
+  // Scenery tops mirror the shared `buildSceneryModel` part heights.
+  tree_pine: 1.2,
+  tree_oak: 1.2,
+  fountain: 0.7,
+  bench: 0.6,
+  lamp: 1.1,
 };
 
 export class PlacementPreviewMesh {
@@ -156,12 +177,16 @@ export class PlacementPreviewMesh {
   private readonly carouselDiscGeometry: THREE.CylinderGeometry;
   private readonly carouselPoleGeometry: THREE.CylinderGeometry;
   private readonly boothRoofGeometry: THREE.ConeGeometry;
+  private readonly stallRoofGeometries = createStallRoofGeometries();
   private readonly discGeometry: THREE.CylinderGeometry;
   private readonly accessFrameBarGeometry: THREE.BoxGeometry;
   private readonly accessDotGeometry: THREE.BoxGeometry;
   private readonly badgePoleGeometry: THREE.CylinderGeometry;
   private readonly badgeHeadGeometry: THREE.OctahedronGeometry;
   private readonly badgeRingGeometry: THREE.TorusGeometry;
+
+  /** Scenery part geometries shared by every scenery placement ghost. */
+  private readonly sceneryGeometries: SceneryPartGeometries;
 
   private signature: string | null = null;
 
@@ -201,15 +226,21 @@ export class PlacementPreviewMesh {
     this.badgeRingGeometry = new THREE.TorusGeometry(0.17, 0.055, 8, 20);
     this.badgeRingGeometry.rotateX(-Math.PI / 2); // flat ring, readable top-down
 
+    // Fresh instances from the SAME factory `SceneryRenderer` uses (placed
+    // scenery and its ghost therefore share identical shapes). Disposed
+    // independently via `this.geometries` below.
+    this.sceneryGeometries = createSceneryPartGeometries();
+
     this.geometries = [
       this.tileQuadGeometry, this.boxGeometry, this.arrowGeometry,
       this.downConeGeometry, this.ringGeometry, this.shaftGeometry,
       this.pinHeadGeometry, this.beamGeometry, this.ferrisRingGeometry,
       this.ferrisHubGeometry, this.carouselRoofGeometry,
       this.carouselDiscGeometry, this.carouselPoleGeometry,
-      this.boothRoofGeometry, this.discGeometry,
+      this.boothRoofGeometry, this.discGeometry, ...Object.values(this.stallRoofGeometries),
       this.accessFrameBarGeometry, this.accessDotGeometry,
       this.badgePoleGeometry, this.badgeHeadGeometry, this.badgeRingGeometry,
+      ...Object.values(this.sceneryGeometries),
     ];
 
     // --- Materials (translucent ghosts; no lighting response needed) ---------
@@ -330,7 +361,9 @@ export class PlacementPreviewMesh {
       ? this.buildFlatRideSilhouette(kind)
       : isStallKind(kind)
         ? this.buildStallSilhouette(kind)
-        : this.buildBoothSilhouette(kind);
+        : isSceneryKind(kind)
+          ? this.buildScenerySilhouette(kind)
+          : this.buildBoothSilhouette(kind);
     silhouette.position.set(center.x, baseY, center.z);
     silhouette.rotation.y = -THREE.MathUtils.degToRad(candidate.rotation);
     this.addNoPick(silhouette);
@@ -754,8 +787,7 @@ export class PlacementPreviewMesh {
   /**
    * Translucent 1×1 stall-kiosk ghost (authored facing north, −Z; the −Z
    * counter/front side is the service-tile side, mirroring `ParkPropsMesh`
-   * kiosks). All `StallType` kinds share the same silhouette geometry — the
-   * roof + front counter + front arrow read as a service kiosk at a glance.
+   * kiosks). Use each stall's actual roof shape above the shared kiosk body.
    */
   private buildStallSilhouette(kind: StallType): THREE.Group {
     const model = new THREE.Group();
@@ -766,9 +798,8 @@ export class PlacementPreviewMesh {
     const trim = new THREE.Mesh(this.boxGeometry, this.ghostMaterial);
     trim.scale.set(0.7, 0.12, 0.7);
     trim.position.y = 0.44;
-    const roof = new THREE.Mesh(this.boothRoofGeometry, this.ghostMaterial);
-    roof.position.y = 0.68; // cone base sits on the 0.5-tall body
-    roof.rotation.y = Math.PI / 4;
+    const roof = new THREE.Mesh(this.stallRoofGeometries[kind], this.ghostMaterial);
+    roof.position.y = 0.5 + STALL_ROOF_HEIGHT[kind] / 2;
     const counter = new THREE.Mesh(this.boxGeometry, this.ghostMaterial);
     counter.scale.set(0.46, 0.28, 0.12);
     counter.position.set(0, 0.16, -0.38); // front (−Z) = service-tile side
@@ -777,6 +808,32 @@ export class PlacementPreviewMesh {
     arrow.lookAt(0, 0.18, -1.6); // front (−Z) = access/service side
     model.add(body, trim, roof, counter, arrow);
     return model;
+  }
+
+  /**
+   * Translucent 1×1 scenery ghost. Reuses `SceneryRenderer`'s shared
+   * `buildSceneryModel` composition so every kind (pine/oak/fountain/bench/
+   * lamp) matches the placed silhouette exactly, with one flat ghost
+   * material, no jet animation, and no shadows. Constant `hash` picks the
+   * midpoint of the id-derived size variety (previews have no entity id);
+   * yaw/grounding match placed items via the shared rebuild path (bench
+   * front = `rotation`, single-tile footprint elevation).
+   */
+  private buildScenerySilhouette(kind: SceneryType): THREE.Group {
+    const materials: SceneryPartMaterials = {
+      trunk: this.ghostMaterial, pine: this.ghostMaterial,
+      oak: this.ghostMaterial, water: this.ghostMaterial,
+      stone: this.ghostMaterial, wood: this.ghostMaterial,
+      lampPost: this.ghostMaterial, lampHead: this.ghostMaterial,
+    };
+    const { group } = buildSceneryModel(
+      kind,
+      this.sceneryGeometries,
+      materials,
+      () => 0.5,
+    );
+    group.name = `placementPreview.silhouette.${kind}`;
+    return group;
   }
 
   /** Translucent 1×1 booth ghost; entrance/exit differ in massing + topper. */

@@ -147,6 +147,7 @@ import {
   PHYSICS_DT,
   RESEARCH_FUNDING_LABELS,
   SCENERY_BUILD_COSTS,
+  SCENERY_TYPES,
   STAFF_MAX_COUNT,
   STAFF_WAGES,
   TERRAIN_BRUSH_DEFAULT_SIZE,
@@ -2099,13 +2100,37 @@ function bootstrap(): void {
     buildGuidance.update(state);
   }
 
+  function isSceneryTool(tool: ExpansionBuildToolMode): tool is SceneryType {
+    return SCENERY_TYPES.some((type) => type === tool);
+  }
+
+  // Bench placement can check path connectivity. Redo the check only when
+  // the candidate, rotation, or map changes (affordability is checked live).
+  let sceneryCheckCache: { key: string; check: PlacementCheck } | null = null;
+
+  function sceneryPlacementCheck(anchor: GridPos, type: SceneryType, rotation: BuildRotation): PlacementCheck {
+    const { x, z } = anchor;
+    const key = `${x},${z}:${type}:${rotation}:${world.revision}`;
+    if (sceneryCheckCache?.key === key) return sceneryCheckCache.check;
+    const tile = world.getTile(x, z);
+    const reason: PlacementBlock | null = park.canPlaceScenery(x, z, type, rotation)
+      ? null
+      : tile === null ? 'outside-park' : tile.occupancy !== 'empty' ? 'occupied'
+        : tile.surface === 'water' ? 'water' : 'unavailable';
+    const check: PlacementCheck = {
+      reason, footprint: [anchor], blockedTile: reason === null ? null : anchor,
+      entranceAccess: null, exitAccess: null,
+    };
+    sceneryCheckCache = { key, check };
+    return check;
+  }
+
   /** Signature of the last pushed preview ghost (skip identical frames). */
   let previewSignature: string | null = null;
 
   /**
    * Build the renderer's preview view for the current flow (null clears).
-   * The SAME `PlacementCheck` objects the commit path uses — preview and
-   * commit can never disagree.
+   * Reuse the commit path's placement rules; rendering never mutates the map.
    */
   function currentPlacementPreview(): PlacementPreviewView | null {
     if (isRidePovActive()) return null;
@@ -2148,6 +2173,13 @@ function bootstrap(): void {
       const check = checkStallPlacement(world, anchor.x, anchor.z, tool, rotation);
       return { candidate: { kind: tool, anchor, rotation, check,
         valid: check.reason === null && economy.canAfford(BUILD_TOOL_COSTS[tool]) } };
+    }
+    if (!selection.coasterActive && !booth.active && isSceneryTool(tool) && hoverTile !== null) {
+      const anchor = hoverTile;
+      const rotation = selection.buildRotation;
+      const check = sceneryPlacementCheck(anchor, tool, rotation);
+      return { candidate: { kind: tool, anchor, rotation, check,
+        valid: check.reason === null && economy.canAfford(SCENERY_BUILD_COSTS[tool]) } };
     }
     if (booth.active) {
       const candidate = buildFlow.cursor ?? booth.hoverTile;
@@ -4355,12 +4387,12 @@ function bootstrap(): void {
         return;
       }
     }
-    // M10 T10.3: brush / path-deck preview anchor — only the three tools that
-    // show a footprint preview need the hover tile (one raycast per move).
+    // Shared hover anchor for terrain, paths, stalls, and scenery.
     if (
       selection.toolMode === 'raise' ||
       selection.toolMode === 'lower' ||
       selection.toolMode === 'path' ||
+      isSceneryTool(selection.toolMode) ||
       stallFlowActive()
     ) {
       hoverTile = scene.pickTile(event.clientX, event.clientY);

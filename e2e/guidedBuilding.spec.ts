@@ -17,6 +17,7 @@
  */
 
 import { test, expect, type Page } from '@playwright/test';
+import { SCENERY_TYPES } from '../src/core/types';
 
 // --- Helpers ----------------------------------------------------------------
 
@@ -364,6 +365,56 @@ test('manual track keeps the ground target visible in the guide after a wrong cl
   await clickTile(page, 10, 3);
   await expect(guide).toContainText('marked square (10, 2)');
   await expect(feedback).toBeHidden();
+});
+
+test('every scenery tool draws a distinct hover preview and clears it on leaving', async ({ page }) => {
+  await boot(page);
+  await page.getByRole('button', { name: 'Pause simulation', exact: true }).click();
+  const x = 15;
+  const z = 7;
+  const base = await projectTile(page, x, z);
+  await expectOnCanvas(page, base, 'scenery preview tile');
+  if (base === null) throw new Error('Scenery preview tile is offscreen');
+
+  // Read a small part of the rendered WebGL frame, not a state flag or DOM
+  // overlay. The crop includes the model, footprint and validity glyph.
+  async function crop(point: { x: number; y: number }): Promise<string> {
+    return page.locator('canvas').evaluate((canvas: HTMLCanvasElement, { x, y }) => {
+      const sample = document.createElement('canvas');
+      sample.width = 56;
+      sample.height = 70;
+      const ctx = sample.getContext('2d');
+      if (ctx === null) throw new Error('2D sampling unavailable');
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = canvas.width / rect.width;
+      const scaleY = canvas.height / rect.height;
+      ctx.drawImage(canvas, (x - rect.left - 28) * scaleX, (y - rect.top - 55) * scaleY,
+        56 * scaleX, 70 * scaleY, 0, 0, 56, 70);
+      return sample.toDataURL();
+    }, point);
+  }
+
+  await settle(page);
+  const bareGround = await crop(base);
+  const previews = new Set<string>();
+  for (const kind of SCENERY_TYPES) {
+    const button = page.locator(`button[data-tool="${kind}"]`);
+    await button.click();
+    await hoverTile(page, x, z);
+    const previewFrame = await crop(base);
+    expect(previewFrame, `${kind} did not render a preview`).not.toBe(bareGround);
+    expect(previews.has(previewFrame), `${kind} rendered the same preview as another prop`).toBe(false);
+    previews.add(previewFrame);
+    await button.hover();
+    await settle(page);
+    expect(await crop(base), `${kind} left its preview behind`).toBe(bareGround);
+  }
+
+  // Ghosts are pick-through. A normal click commits the hovered prop.
+  await page.locator('button[data-tool="tree_pine"]').click();
+  await hoverTile(page, x, z);
+  await clickTile(page, x, z);
+  await expect(page.locator('#hud-status')).toContainText('Pine tree placed at 15, 7');
 });
 
 // --- Coaster checklist / staged opening flow (mouse) -------------------------

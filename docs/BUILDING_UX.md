@@ -13,6 +13,20 @@ Flat-ride rejection currently goes to a visually hidden screen-reader status reg
 3. **Open a coaster.** For finished track, show **1. Add entrance → 2. Add exit → 3. Open ride**. Highlight a few legal positions near the coaster; show a ghost booth with an arrow pointing toward its serving path. Pick a legal facing when possible and keep manual Rotate. Keep the first booth visible as a staged preview while choosing the second. If no suggestions exist, offer **Build a path**. Keep the gate visible, mark the first legal path square beside it, and offer a priced confirmation. When that path is connected, show **Back to coaster setup**; prefer booth spots near the track, but suggest legal spots along the connected path if needed. Leave the straight extension from the starter path clear when other booth spots are available. Once both booths are placed, make **Open ride** the primary action. Keep the pair atomic and free under existing rules.
 4. **Make it readable and forgiving.** Use plain language, text alongside icons, large labeled targets, and a persistent nonmodal guidance row. Use the existing polite announcement channel for discrete outcomes, not every hovered tile. Make Rotate, Cancel, and the map placement flow usable without a mouse. Later, extend the same pattern to shops, scenery, paths, and track; do not expand this milestone's scope to those tools.
 
+## Placement preview coverage (follow-up audit)
+
+| Build tools | In-world preview |
+| --- | --- |
+| Scenery: pine, oak, fountain, bench, lamp | Each prop’s own translucent shape, footprint, and ready/blocked marker. The bench’s check includes connected path access. There is no player-placeable bush in the current catalog. |
+| Food, drinks, restroom | Kiosk silhouette with the actual shop-specific roof shape and path-facing marker. |
+| Ferris wheel, swing carousel, drop tower | Ride silhouette, footprint, and entrance/exit markers. |
+| Coaster entrance and exit booths | Booth silhouettes with access markers and a staged entrance. |
+| Manual coaster track (11 piece kinds) | Selected piece shape, plus the persistent ground target for an open chain. |
+| Coaster blueprints (4 layouts) | Full-layout rail and footprint ghost. |
+| Paths, including elevated paths | Ghost slab at the selected deck height. |
+
+Raise and Lower are terrain edits rather than placeable objects; they show the terrain brush footprint. Inspect places nothing.
+
 ## Implementation tickets and lane ownership
 
 ### UX-1 — Worker 1: Placement facts and deterministic validation

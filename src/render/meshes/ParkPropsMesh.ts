@@ -84,6 +84,7 @@ import {
   LITTER_MAX_COUNT,
   PATH_RAMP_STEP,
 } from '../../core/types.ts';
+import { createStallRoofGeometries, STALL_ROOF_HEIGHT } from './StallRoofs.ts';
 
 // Palette (AGENTS.md §3) -------------------------------------------------------
 const COLOR_CURB = 0xcbd5e1;
@@ -240,7 +241,6 @@ export class ParkPropsMesh {
 
   /** Per-type kiosk parts, resolved from stall.kind at build time. */
   private readonly stallRoofGeometry: Readonly<Record<StallType, THREE.BufferGeometry>>;
-  private readonly stallRoofHeight: Readonly<Record<StallType, number>>;
   private readonly stallTrimMaterial: Readonly<Record<StallType, THREE.Material>>;
   private readonly stallRoofMaterial: Readonly<Record<StallType, THREE.Material>>;
 
@@ -277,11 +277,7 @@ export class ParkPropsMesh {
     const stallTrim = new THREE.BoxGeometry(0.68, 0.12, 0.68);
     const stallCounter = new THREE.BoxGeometry(0.46, 0.3, 0.14);
     // Distinct roof silhouettes: flat awning box / round cone / pyramid.
-    const burgerRoof = new THREE.BoxGeometry(0.82, 0.1, 0.82);
-    const drinksRoof = new THREE.ConeGeometry(0.5, 0.34, 12);
-    const restroomRoof = new THREE.ConeGeometry(0.46, 0.42, 4);
-    this.stallRoofGeometry = { burger: burgerRoof, drinks: drinksRoof, restroom: restroomRoof };
-    this.stallRoofHeight = { burger: 0.1, drinks: 0.34, restroom: 0.42 };
+    this.stallRoofGeometry = createStallRoofGeometries();
     // M6 litter decals: a small crumpled crumb + a flat splat disc.
     const trashCrumb = new THREE.BoxGeometry(0.14, 0.05, 0.1);
     const vomitSplat = new THREE.CircleGeometry(0.17, 9);
@@ -289,7 +285,7 @@ export class ParkPropsMesh {
     this.geometries = [
       curbBox, pillar, lintel, sign,
       stallBody, stallTrim, stallCounter,
-      burgerRoof, drinksRoof, restroomRoof,
+      ...Object.values(this.stallRoofGeometry),
       trashCrumb, vomitSplat,
     ];
 
@@ -901,7 +897,7 @@ export class ParkPropsMesh {
       const trim = new THREE.Mesh(this.stallTrimGeometry, this.stallTrimMaterial[stall.type]);
       trim.position.y = 0.4;
 
-      const roofHeight = this.stallRoofHeight[stall.type];
+      const roofHeight = STALL_ROOF_HEIGHT[stall.type];
       const roof = new THREE.Mesh(
         this.stallRoofGeometry[stall.type],
         this.stallRoofMaterial[stall.type],

@@ -26,7 +26,8 @@
  *  - supports: InstancedMesh columns dropped vertically to the bilinear
  *    terrain height under each sample's (x, z);
  *  - ghost: translucent pad + guide line from `getPreview()`, green when
- *    valid / red when invalid / accent-blue when it closes the circuit;
+ *    valid / red when invalid / accent-blue when it closes the circuit, PLUS
+ *    a piece-shaped ghost per candidate (see "piece-shaped ghost" below);
  *  - train: three oriented cars driven by the `CoasterTrain` snapshot.
  *
  * M5 special pieces (bank_left / bank_right / brakes / vertical_loop):
@@ -42,6 +43,26 @@
  *  - the ghost preview visualises specials: bank pads tilt by the locked
  *    bank angle around the heading, `vertical_loop` shows a translucent loop
  *    ring with the locked radius, and `brakes` adds a dashed bar on the pad.
+ *
+ * Piece-shaped ghost (all 11 kinds, commit-decoupled):
+ *  - every candidate node renders a translucent SHAPE built lazily per piece
+ *    type and cached (`ghostShapeCache`, shared `ghostMaterial`, non-pickable
+ *    `raycast = noop`, geometries disposed in `dispose()`); it visualises the
+ *    piece WITHOUT touching builder state, purely from `preview.node`;
+ *  - the shared spine is a cubic Bézier rail segment whose exit heading and
+ *    exit height come from the AUTHORITATIVE `TRACK_EXIT_HEADING_DELTA` and
+ *    `TRACK_HEIGHT_DELTA` tables (never a renderer-local copy): straight
+ *    pieces shoot forward, `turn_left`/`turn_right` draw the ∓90° arc, and
+ *    `slope_up`/`chain_lift`/`slope_down` rise/fall by the locked slope rise
+ *    toward the NEXT node centre, capped with an arrowhead tilted by the
+ *    height delta so the outgoing heading/grade reads at a glance;
+ *  - recognizable per-kind accents on top of the spine: `station` gets twin
+ *    side platforms, `flat` a track deck slab, `chain_lift` chain crossbars
+ *    marching up the rising spine; the existing bank pad tilt, brake bar and
+ *    loop-ring gestures are PRESERVED and complement the spine;
+ *  - shapes share the ghost material, so the invalid-red / valid-green /
+ *    closes-circuit-blue colour and opacity pulse apply unchanged; the
+ *    grounded next-square `NextPlacementMarkerMesh` guidance is untouched.
  *
  * M9 blueprint ghost (T9.2, `BlueprintGhostView`):
  *  - `CoasterRenderView` OPTIONALLY extends
@@ -115,6 +136,8 @@ import {
   ELEVATION_UNIT,
   TRACK_ARC_LENGTH_DIVISIONS_PER_PIECE,
   TRACK_BANK_ANGLE,
+  TRACK_EXIT_HEADING_DELTA,
+  TRACK_HEIGHT_DELTA,
   TRACK_CURVE_TENSION,
   TRACK_CURVE_TYPE,
   TRACK_GAUGE,
@@ -188,6 +211,12 @@ const COLOR_GHOST_VALID = 0x4ade80;
 const COLOR_GHOST_INVALID = 0xef4444;
 const COLOR_GHOST_CLOSES = 0x38bdf8;
 const COLOR_BLUEPRINT_BOUNDS = 0xf8fafc;
+
+/** Centreline tube radius of the piece-shaped ghost spine (world units). */
+const GHOST_SPINE_RADIUS = 0.06;
+/** Ghost spine arrowhead dimensions (world units). */
+const GHOST_ARROW_RADIUS = 0.11;
+const GHOST_ARROW_HEIGHT = 0.26;
 
 // Dimensions -------------------------------------------------------------------
 /** Rail tube radius (world units). */
@@ -452,7 +481,13 @@ export class CoasterRenderer {
     this.ghostBrakeBar.visible = false;
     this.ghostPad.add(this.ghostBrakeBar);
 
-    this.group.add(this.ghostPad, this.ghostLine, this.ghostLoop);
+    // Piece-shaped ghost (all 11 kinds): persistent container; per-type shape
+    // groups lazy-build on first preview and stay cached until dispose().
+    this.ghostShapeGroup.name = `${namePrefix}.ghost.shape`;
+    this.ghostShapeGroup.visible = false;
+    this.ghostShapeGroup.raycast = () => {};
+
+    this.group.add(this.ghostPad, this.ghostLine, this.ghostLoop, this.ghostShapeGroup);
 
     // --- M9 blueprint ghost (persistent group; meshes rebuilt on change) -----
     this.blueprintGroup.name = `${namePrefix}.blueprint-ghost`;
@@ -505,6 +540,13 @@ export class CoasterRenderer {
   private readonly ghostLineMaterial: THREE.LineBasicMaterial;
   private readonly ghostLoop: THREE.Mesh;
   private readonly ghostBrakeBar: THREE.Mesh;
+  /**
+   * Piece-shaped ghost container: one lazily-built, cached, non-pickable
+   * shape group per piece type ever previewed (shared `ghostMaterial`, so
+   * the valid/invalid/closes-circuit colour and pulse apply automatically).
+   */
+  private readonly ghostShapeGroup = new THREE.Group();
+  private readonly ghostShapeCache = new Map<string, THREE.Group>();
   private readonly blueprintRailMaterial: THREE.MeshStandardMaterial;
   private readonly blueprintPadMaterial: THREE.MeshStandardMaterial;
   private readonly blueprintBoundsMaterial: THREE.LineBasicMaterial;
@@ -1056,7 +1098,13 @@ export class CoasterRenderer {
   // Ghost preview
   // ---------------------------------------------------------------------------
 
-  /** Translucent candidate pad + centreline guide; green valid / red invalid. */
+  /**
+   * Translucent candidate pad + piece-shaped ghost + centreline guide;
+   * green valid / red invalid / blue closes-circuit. The shape is derived
+   * purely from the read-only preview node's type/heading/position plus the
+   * authoritative exit-state delta tables — never from builder internals —
+   * so the preview stays fully decoupled from commit.
+   */
   private refreshGhost(preview: TrackPreview | null): void {
     const node = preview?.node ?? null;
     if (!preview || !node) {
@@ -1065,6 +1113,7 @@ export class CoasterRenderer {
         this.ghostLine.visible = false;
         this.ghostLoop.visible = false;
         this.ghostBrakeBar.visible = false;
+        this.ghostShapeGroup.visible = false;
         this.ghostSignature = 'none';
       }
       return;
@@ -1101,6 +1150,16 @@ export class CoasterRenderer {
       } else {
         this.ghostPad.quaternion.identity();
       }
+      // Piece-shaped candidate ghost (lazy per-type cache, shared material).
+      const shape = this.getGhostPieceShape(node.type);
+      for (const cached of this.ghostShapeCache.values()) cached.visible = false;
+      shape.visible = true;
+      shape.position.set(node.x + 0.5, node.y, node.z + 0.5);
+      // Shapes author with entry heading north (−Z); the compass convention
+      // (clockwise from above) maps to a NEGATIVE yaw about +Y.
+      shape.rotation.set(0, (-node.heading * Math.PI) / 180, 0);
+      this.ghostShapeGroup.visible = true;
+
       this.ghostLoop.visible = node.type === 'vertical_loop';
       if (node.type === 'vertical_loop') {
         // Ring lies in the vertical plane spanned by the heading and world up
@@ -1148,6 +1207,118 @@ export class CoasterRenderer {
     this.ghostLineMaterial.opacity = Math.min(1, pulse + 0.35);
   }
 
+  /** Return the cached piece-shaped ghost for `type`, building it on demand. */
+  private getGhostPieceShape(type: string): THREE.Group {
+    const cached = this.ghostShapeCache.get(type);
+    if (cached) return cached;
+    const shape = this.buildGhostPieceShape(type);
+    this.ghostShapeCache.set(type, shape);
+    this.ghostShapeGroup.add(shape);
+    return shape;
+  }
+
+  /**
+   * Build one translucent piece-shaped ghost group. LOCAL SPACE CONTRACT:
+   * origin at the candidate node centre (rail-top height), entry heading
+   * north (−Z); `refreshGhost` positions/rotates the group per node.
+   *
+   * The spine's exit heading/height are looked up in the AUTHORITATIVE
+   * `TRACK_EXIT_HEADING_DELTA` / `TRACK_HEIGHT_DELTA` tables, so the preview
+   * can never drift from the core exit-state contract. Unknown (non-11)
+   * open-union `TrackPieceType` strings degrade to the flat-piece deltas
+   * (0°/0), same fallback as `SaveValidation`/`CoasterBuilder`.
+   */
+  private buildGhostPieceShape(type: string): THREE.Group {
+    const shape = new THREE.Group();
+    shape.name = `${this.namePrefix}.ghost.shape.${type}`;
+    shape.visible = false;
+
+    // Exit state from the authoritative tables (renderer never re-derives).
+    const headingDelta = TRACK_EXIT_HEADING_DELTA[type] ?? 0;
+    const heightDelta = TRACK_HEIGHT_DELTA[type] ?? 0;
+    const exitHeading = ((headingDelta % 360) + 360) % 360;
+    const exit = headingVector(exitHeading);
+    const entryDir = new THREE.Vector3(0, 0, -1);
+    const exitDir = new THREE.Vector3(exit.x, 0, exit.z);
+
+    // Spine: enters half a tile behind the node centre travelling along the
+    // entry heading, exits AT the next node's centre (exitDir × 1 tile, raised
+    // by heightDelta) travelling along the exit heading — a cubic Bézier whose
+    // end tangents are exactly those headings, matching how the placed spline
+    // will run through the node centres.
+    const start = new THREE.Vector3(0, 0, 0.5);
+    const end = new THREE.Vector3(exitDir.x, heightDelta, exitDir.z);
+    const controlIn = start.clone().addScaledVector(entryDir, 0.6);
+    const controlOut = end.clone().addScaledVector(exitDir, -0.6);
+    const curve = new THREE.CubicBezierCurve3(start, controlIn, controlOut, end);
+    shape.add(
+      new THREE.Mesh(
+        new THREE.TubeGeometry(curve, 24, GHOST_SPINE_RADIUS, 6, false),
+        this.ghostMaterial,
+      ),
+    );
+
+    // Arrowhead at the NEXT node centre, tilted by the height delta so rises
+    // point up and drops point down. The chord from 60% along the spine to
+    // the end carries the full vertical component (the exact end tangent is
+    // the horizontal exit heading), and is never vertical for a 0.5 rise.
+    const arrowDirection = end.clone().sub(curve.getPointAt(0.6)).normalize();
+    const arrow = new THREE.ConeGeometry(GHOST_ARROW_RADIUS, GHOST_ARROW_HEIGHT, 10);
+    arrow.applyQuaternion(
+      new THREE.Quaternion().setFromUnitVectors(Y_AXIS, arrowDirection),
+    );
+    arrow.translate(end.x, end.y, end.z);
+    shape.add(new THREE.Mesh(arrow, this.ghostMaterial));
+
+    // Recognizable per-kind accents (bank tilt / brake bar / loop ring live
+    // on the persistent pad+ring and are unchanged).
+    switch (type) {
+      case 'station': {
+        // Twin side platforms flanking the straight spine.
+        for (const side of [-1, 1] as const) {
+          const platform = new THREE.BoxGeometry(0.26, 0.14, 1.5);
+          platform.translate(side * 0.45, -0.08, -0.25);
+          shape.add(new THREE.Mesh(platform, this.ghostMaterial));
+        }
+        break;
+      }
+      case 'flat': {
+        const deck = new THREE.BoxGeometry(0.7, 0.05, 1.4);
+        deck.translate(0, -0.07, -0.2);
+        shape.add(new THREE.Mesh(deck, this.ghostMaterial));
+        break;
+      }
+      case 'chain_lift': {
+        // Chain crossbars marching up the rising spine (lift-hill tell).
+        const linkCount = 6;
+        for (let i = 0; i < linkCount; i++) {
+          const t = 0.12 + (i * 0.72) / (linkCount - 1);
+          const point = curve.getPointAt(t);
+          const tangent = curve.getTangentAt(t).normalize();
+          const right = new THREE.Vector3().crossVectors(tangent, Y_AXIS);
+          if (right.lengthSq() < 1e-10) continue;
+          right.normalize();
+          const up = new THREE.Vector3().crossVectors(right, tangent).normalize();
+          const link = new THREE.BoxGeometry(0.3, 0.05, 0.07);
+          const mesh = new THREE.Mesh(link, this.ghostMaterial);
+          mesh.matrixAutoUpdate = false;
+          mesh.matrix.makeBasis(right, up, tangent.clone().negate()).setPosition(point);
+          shape.add(mesh);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+
+    // Non-pickable belt-and-braces (same convention as NextPlacementMarkerMesh;
+    // `SceneManager.pickTile` only ever raycasts its explicit target list).
+    shape.traverse((object) => {
+      object.raycast = () => {};
+    });
+    return shape;
+  }
+
   // ---------------------------------------------------------------------------
   // Spline train
   // ---------------------------------------------------------------------------
@@ -1184,6 +1355,11 @@ export class CoasterRenderer {
   dispose(): void {
     this.disposeTrackBuild();
     this.disposeBlueprintGhostBuild();
+    // Piece-shaped ghost cache: every shape mesh owns a unique geometry.
+    this.ghostShapeGroup.traverse((object) => {
+      if (object instanceof THREE.Mesh) object.geometry.dispose();
+    });
+    this.ghostShapeCache.clear();
     this.blueprintSignature = '';
     this.blueprintSourceMap = null;
     if (this.nextHintMarker) {
