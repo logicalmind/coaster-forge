@@ -33,7 +33,7 @@ import {
   type TrackPieceType,
   type WorldMapSnapshot,
 } from '../src/core/types.ts';
-import { WorldMap } from '../src/core/grid/WorldMap.ts';
+import { WorldMap, type TerrainBrushBlock } from '../src/core/grid/WorldMap.ts';
 import {
   Pathfinder,
   computeReachable,
@@ -492,6 +492,189 @@ describe('WorldMap — multi-tile terrain brushes (1x1, 2x2, 3x3)', () => {
     expectTrue(top.applyTerrainBrush(5, 5, 3, 'lower'));
     expect(top.revision).toBe(topRev + 1);
     expect(top.getCornerHeight(5, 5)).toBe(11);
+  });
+});
+
+// -----------------------------------------------------------------------------
+// Terrain brush dry-run block diagnostics (getTerrainBrushBlock)
+// -----------------------------------------------------------------------------
+
+describe('WorldMap — getTerrainBrushBlock dry-run diagnostics', () => {
+  /** Builds a flat level-3 lattice with one corner overridden to `level`. */
+  function flatLatticeWithCorner(cornerX: number, cornerZ: number, level: number): number[] {
+    const size = GRID_SIZE + 1;
+    const heights = new Array<number>(size * size).fill(3);
+    heights[cornerZ * size + cornerX] = level;
+    return heights;
+  }
+
+  it('returns null for allowed full-size brushes and matches the committing apply', () => {
+    const map = new WorldMap();
+    const rev = map.revision;
+    const corners = map.getCornerHeights();
+    const surfaces = map.getTiles().map((t) => t.surface);
+
+    // All sizes are allowed on open flat ground, including a clipped full-size
+    // footprint anchored on the south-east map edge.
+    for (const size of [1, 2, 3] as const) {
+      expect(map.getTerrainBrushBlock(10, 10, size, 'raise')).toBeNull();
+      expect(map.getTerrainBrushBlock(10, 10, size, 'lower')).toBeNull();
+    }
+    expect(map.getTerrainBrushBlock(30, 31, 3, 'raise')).toBeNull();
+    expect(map.getTerrainBrushBlock(31, 31, 3, 'raise')).toBeNull();
+
+    // Preview calls alone never mutate or bump the revision.
+    expect(map.revision).toBe(rev);
+    expect(map.getCornerHeights()).toEqual(corners);
+    expect(map.getTiles().map((t) => t.surface)).toEqual(surfaces);
+
+    // The allowed 3x3 raise commits the exact 4×4 corner union once.
+    expectTrue(map.applyTerrainBrush(10, 10, 3, 'raise'));
+    expect(map.revision).toBe(rev + 1);
+    for (let cz = 10; cz <= 13; cz++) {
+      for (let cx = 10; cx <= 13; cx++) {
+        expect(map.getCornerHeight(cx, cz)).toBe(4);
+      }
+    }
+  });
+
+  it('rejects occupied footprint corners directly', () => {
+    const map = new WorldMap();
+    expectTrue(map.placePath(16, 1));
+    const rev = map.revision;
+    const corners = map.getCornerHeights();
+    const occupancy = map.getTiles().map((t) => t.occupancy);
+
+    // 2x2 footprint (15,1) shares corners with path tile (16,1).
+    expect(map.getTerrainBrushBlock(15, 1, 2, 'raise')).toBe('occupied');
+    expect(map.getTerrainBrushBlock(15, 1, 2, 'lower')).toBe('occupied');
+    // The fixed entrance is protected too.
+    expect(map.getTerrainBrushBlock(14, 0, 3, 'raise')).toBe('occupied');
+
+    expect(map.applyTerrainBrush(15, 1, 2, 'raise')).toBe(false);
+    expect(map.revision).toBe(rev);
+    expect(map.getCornerHeights()).toEqual(corners);
+    expect(map.getTiles().map((t) => t.occupancy)).toEqual(occupancy);
+  });
+
+  it('rejects neighboring occupied support corners reached only through slope propagation', () => {
+    // Lattice: flat level 3, one corner at (13,10) lowered to 2. Raising a
+    // brush whose seed union ends at lattice x=12 (sizes 1x1, 2x2 and 3x3)
+    // propagates 2→3 into (13,10), which supports occupied path tile (13,10).
+    const raiseMap = new WorldMap();
+    expectTrue(raiseMap.applyScenarioTerrain(flatLatticeWithCorner(13, 10, 2)));
+    expectTrue(raiseMap.placePath(13, 10));
+    const raiseRev = raiseMap.revision;
+    const raiseCorners = raiseMap.getCornerHeights();
+    const raiseOccupancy = raiseMap.getTiles().map((t) => t.occupancy);
+
+    // Sanity: the seed corners themselves do not belong to the path tile.
+    expect(raiseMap.getTerrainBrushTiles(11, 9, 1)).toEqual([{ x: 11, z: 9 }]);
+    expect(raiseMap.getTerrainBrushBlock(11, 9, 1, 'raise')).toBe('occupied');
+    expect(raiseMap.getTerrainBrushBlock(10, 9, 2, 'raise')).toBe('occupied');
+    expect(raiseMap.getTerrainBrushBlock(9, 8, 3, 'raise')).toBe('occupied');
+    // Control region away from the path is still allowed.
+    expect(raiseMap.getTerrainBrushBlock(2, 2, 3, 'raise')).toBeNull();
+    expect(raiseMap.applyTerrainBrush(10, 9, 2, 'raise')).toBe(false);
+    expect(raiseMap.revision).toBe(raiseRev);
+    expect(raiseMap.getCornerHeights()).toEqual(raiseCorners);
+    expect(raiseMap.getTiles().map((t) => t.occupancy)).toEqual(raiseOccupancy);
+
+    // Symmetric lowering case: flat level 3 with (13,10) raised to 4. A lower
+    // brush ending at seed x=12 drops (13,10) 4→3 and must be refused.
+    const lowerMap = new WorldMap();
+    expectTrue(lowerMap.applyScenarioTerrain(flatLatticeWithCorner(13, 10, 4)));
+    expectTrue(lowerMap.placePath(13, 10));
+    const lowerRev = lowerMap.revision;
+    const lowerCorners = lowerMap.getCornerHeights();
+    expect(lowerMap.getTerrainBrushBlock(11, 9, 1, 'lower')).toBe('occupied');
+    expect(lowerMap.getTerrainBrushBlock(10, 9, 2, 'lower')).toBe('occupied');
+    expect(lowerMap.getTerrainBrushBlock(9, 8, 3, 'lower')).toBe('occupied');
+    expect(lowerMap.applyTerrainBrush(9, 8, 3, 'lower')).toBe(false);
+    expect(lowerMap.revision).toBe(lowerRev);
+    expect(lowerMap.getCornerHeights()).toEqual(lowerCorners);
+  });
+
+  it('reports height-limit at elevation bounds and leaves the map untouched', () => {
+    const allMax = new WorldMap();
+    const flatMax = new Array(GRID_SIZE + 1)
+      .fill(0)
+      .flatMap(() => new Array(GRID_SIZE + 1).fill(12));
+    expectTrue(allMax.applyScenarioTerrain(flatMax));
+    const maxRev = allMax.revision;
+    const maxCorners = allMax.getCornerHeights();
+
+    for (const size of [1, 2, 3] as const) {
+      expect(allMax.getTerrainBrushBlock(5, 5, size, 'raise')).toBe('height-limit');
+      expect(allMax.getTerrainBrushBlock(5, 5, size, 'lower')).toBeNull();
+    }
+    // Clipped edge at full size has the same limit.
+    expect(allMax.getTerrainBrushBlock(31, 31, 3, 'raise')).toBe('height-limit');
+    expect(allMax.applyTerrainBrush(5, 5, 3, 'raise')).toBe(false);
+    expect(allMax.revision).toBe(maxRev);
+    expect(allMax.getCornerHeights()).toEqual(maxCorners);
+
+    const allMin = new WorldMap();
+    const flatMin = new Array(GRID_SIZE + 1)
+      .fill(0)
+      .flatMap(() => new Array(GRID_SIZE + 1).fill(0));
+    expectTrue(allMin.applyScenarioTerrain(flatMin));
+    const minRev = allMin.revision;
+    const minCorners = allMin.getCornerHeights();
+
+    for (const size of [1, 2, 3] as const) {
+      expect(allMin.getTerrainBrushBlock(5, 5, size, 'lower')).toBe('height-limit');
+      expect(allMin.getTerrainBrushBlock(5, 5, size, 'raise')).toBeNull();
+    }
+    expect(allMin.applyTerrainBrush(5, 5, 3, 'lower')).toBe(false);
+    expect(allMin.revision).toBe(minRev);
+    expect(allMin.getCornerHeights()).toEqual(minCorners);
+  });
+
+  it('reports outside-park / invalid-brush and never mutates any map state', () => {
+    const map = new WorldMap();
+    expectTrue(map.placePath(16, 1));
+    expectTrue(map.applyTerrainBrush(5, 5, 2, 'raise'));
+    const rev = map.revision;
+    const corners = map.getCornerHeights();
+    const tiles = map.getTiles().map((t) => ({
+      corners: [...t.corners],
+      surface: t.surface,
+      occupancy: t.occupancy,
+    }));
+    const nodes = map.getPathNodes().map((n) => n.key);
+    const stalls = map.getStalls().length;
+
+    const expected: Array<[number, number, TerrainBrushSize, 'raise' | 'lower' | 'inspect', TerrainBrushBlock | null]> = [
+      [-1, 10, 2, 'raise', 'outside-park'],
+      [32, 0, 1, 'raise', 'outside-park'],
+      [10, -1, 2, 'lower', 'outside-park'],
+      [10, 32, 3, 'lower', 'outside-park'],
+      [10.5, 10, 1, 'raise', 'invalid-brush'],
+      [Number.NaN, 10, 1, 'raise', 'invalid-brush'],
+      [10, 10, 0 as TerrainBrushSize, 'raise', 'invalid-brush'],
+      [10, 10, 4 as TerrainBrushSize, 'raise', 'invalid-brush'],
+      [10, 10, 1.5 as TerrainBrushSize, 'lower', 'invalid-brush'],
+      [10, 10, 2, 'inspect', 'invalid-brush'],
+      // Allowed, occupied and outside-park branches all leave state intact.
+      [10, 10, 3, 'raise', null],
+      [15, 1, 2, 'raise', 'occupied'],
+      [14, 0, 3, 'raise', 'occupied'],
+    ];
+
+    for (const [x, z, size, mode, reason] of expected) {
+      expect(map.getTerrainBrushBlock(x, z, size, mode)).toBe(reason);
+    }
+
+    expect(map.revision).toBe(rev);
+    expect(map.getCornerHeights()).toEqual(corners);
+    expect(map.getTiles().map((t) => ({
+      corners: [...t.corners],
+      surface: t.surface,
+      occupancy: t.occupancy,
+    }))).toEqual(tiles);
+    expect(map.getPathNodes().map((n) => n.key)).toEqual(nodes);
+    expect(map.getStalls().length).toBe(stalls);
   });
 });
 

@@ -241,6 +241,7 @@ import {
   checkStallPlacement,
 } from './core/grid/PlacementFeedback';
 import type { PlacementCheck, PlacementBlock } from './core/grid/PlacementFeedback';
+import type { TerrainBrushBlock } from './core/grid/WorldMap';
 import type { InspectorSelectionTarget, PlacementPreviewView } from './render/SceneManager';
 import {
   BuildGuidance,
@@ -2621,12 +2622,7 @@ function bootstrap(): void {
         syncAudioControls();
       },
       // --- M10 T10.3: terrain brush + path deck + guide controls --------------
-      onTerrainBrushSizeSelected: (size) => {
-        selection.terrainBrushSize = size;
-        announceAfterHud(
-          `Terrain brush ${size}×${size} selected — $${TERRAIN_EDIT_COST} per edit at any size.`,
-        );
-      },
+      onTerrainBrushSizeSelected: selectTerrainBrush,
       onPathElevationDelta: (delta) => {
         adjustPathElevation(delta);
       },
@@ -3446,6 +3442,46 @@ function bootstrap(): void {
   // reports success, per the shared contract in src/core/types.ts. M3 track
   // placement and test runs are free (no economy calls).
 
+  function selectTerrainBrush(size: TerrainBrushSize): void {
+    selection.terrainBrushSize = size;
+    if (selection.coasterActive || booth.active ||
+        (selection.toolMode !== 'raise' && selection.toolMode !== 'lower')) {
+      selectTool(selection.toolMode === 'lower' ? 'lower' : 'raise');
+    }
+    announceAfterHud(
+      `${selection.toolMode === 'lower' ? 'Lower' : 'Raise'} terrain with the ${size}×${size} brush — $${TERRAIN_EDIT_COST} per edit.`,
+    );
+  }
+
+  let terrainBrushCheck: { key: string; reason: TerrainBrushBlock | null } | null = null;
+
+  function terrainBlockText(reason: TerrainBrushBlock): string {
+    if (reason === 'occupied') return 'Too close to a path or object. Move the brush or use a smaller size.';
+    if (reason === 'height-limit') return 'Part of the brush is already at the height limit. Try a different spot or size.';
+    return 'Choose a square inside the park.';
+  }
+
+  function terrainCoachText(): HudCoasterState['terrainCoach'] {
+    const mode = selection.toolMode;
+    if ((mode !== 'raise' && mode !== 'lower') || selection.coasterActive || booth.active || isRidePovActive()) return null;
+    const size = selection.terrainBrushSize;
+    const name = mode === 'raise' ? 'Raise' : 'Lower';
+    if (!economy.canAfford(TERRAIN_EDIT_COST)) {
+      return { text: `${name} ${size}×${size} — not enough cash ($${TERRAIN_EDIT_COST} per edit).`, blocked: true };
+    }
+    if (hoverTile !== null) {
+      const { x, z } = hoverTile;
+      const key = `${x},${z}:${size}:${mode}:${world.revision}`;
+      if (terrainBrushCheck?.key !== key) {
+        terrainBrushCheck = { key, reason: world.getTerrainBrushBlock(x, z, size, mode) };
+      }
+      if (terrainBrushCheck.reason !== null) {
+        return { text: `${name} ${size}×${size} blocked — ${terrainBlockText(terrainBrushCheck.reason)}`, blocked: true };
+      }
+    }
+    return { text: `${name} ${size}×${size} — click the highlighted ground to change it for $${TERRAIN_EDIT_COST}.`, blocked: false };
+  }
+
   function dispatchTerrainTool(
     x: number,
     z: number,
@@ -3465,7 +3501,8 @@ function bootstrap(): void {
         ? brush.applyTerrainBrush(x, z, selection.terrainBrushSize, mode)
         : world.applyTool(x, z, mode);
     if (!changed) {
-      hud.announce('Terrain edit refused there.');
+      const reason = world.getTerrainBrushBlock(x, z, selection.terrainBrushSize, mode);
+      announceAfterHud(reason === null ? 'Terrain edit refused there.' : terrainBlockText(reason));
       return;
     }
     if (
@@ -4212,13 +4249,7 @@ function bootstrap(): void {
               : null;
       if (digitBrush !== null && !event.repeat) {
         if (selection.coasterActive || booth.active) return;
-        selection.terrainBrushSize = digitBrush;
-        if (selection.toolMode !== 'raise' && selection.toolMode !== 'lower') {
-          selectTool('raise');
-        }
-        announceAfterHud(
-          `Terrain brush ${digitBrush}×${digitBrush} selected — $${TERRAIN_EDIT_COST} per edit at any size.`,
-        );
+        selectTerrainBrush(digitBrush);
         return;
       }
       // PageUp/PageDown raise/lower the Path tool's deck target (the dock's
@@ -4822,6 +4853,7 @@ function bootstrap(): void {
     }
     const hudState: HudCoasterState = {
       pathCoach: pathCoachText(),
+      terrainCoach: terrainCoachText(),
       cash: economy.cash,
       guests: guests.guestCount,
       simSpeed: selection.simSpeed,

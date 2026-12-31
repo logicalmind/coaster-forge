@@ -143,6 +143,7 @@ export interface HudCoasterState
   } | null;
   /** Contextual instructions for the free path tool, separate from detours. */
   readonly pathCoach: string | null;
+  readonly terrainCoach: { readonly text: string; readonly blocked: boolean } | null;
   /** Current invalid-placement reason (hover preview or last refused click), or null. */
   readonly placementError: TrackPlacementError | null;
   /**
@@ -709,6 +710,7 @@ export class HudOverlay {
   private lastScenarioKey: string | null = null;
   private lastTool: ExpansionBuildToolMode | null = null;
   private readonly pathCoach = document.createElement('p');
+  private readonly terrainCoach = document.createElement('p');
   // M10 T10.3 change caches (brush size / deck level / group visibility /
   // admission-fee tooltip).
   private lastTerrainBrush: TerrainBrushSize | null = null;
@@ -1418,7 +1420,10 @@ export class HudOverlay {
 
     this.pathCoach.className = 'hud-path-coach';
     this.pathCoach.hidden = true;
-    bottom.replaceChildren(bar, this.pathCoach, hint);
+    this.terrainCoach.className = 'hud-terrain-coach';
+    this.terrainCoach.dataset.hud = 'terrain-coach';
+    this.terrainCoach.hidden = true;
+    bottom.replaceChildren(bar, this.pathCoach, this.terrainCoach, hint);
     return {
       toolButtons: buttons,
       rotationValue,
@@ -1894,6 +1899,10 @@ export class HudOverlay {
     const coachText = state.pathCoach ?? '';
     this.pathCoach.hidden = coachText === '';
     if (this.pathCoach.textContent !== coachText) this.pathCoach.textContent = coachText;
+    const terrainCoachText = state.terrainCoach?.text ?? '';
+    this.terrainCoach.hidden = terrainCoachText === '';
+    if (this.terrainCoach.textContent !== terrainCoachText) this.terrainCoach.textContent = terrainCoachText;
+    this.terrainCoach.toggleAttribute('data-blocked', state.terrainCoach?.blocked === true);
     if (state.cash !== this.lastCash) {
       this.lastCash = state.cash;
       this.cashValue.textContent = formatCash(state.cash);

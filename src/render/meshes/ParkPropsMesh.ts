@@ -54,6 +54,15 @@
  *    lower tools, and a green/red ghost deck slab at `view.pathElevation * ELEVATION_UNIT` for the path tool (validity via the read-only
  *    `canPlacePathAt`/`canPlacePath` checks). Cursor only for raise/lower/
  *    path tools; nothing renders when no view is wired (exact M9 scene).
+ *  - BLOCKED terrain footprints (T10.4): when the concrete map exposes the
+ *    read-only `getTerrainBrushBlock(x, z, size, mode): string | null`
+ *    (Lane 1's WorldMap; consumed via STRUCTURAL narrowing only — `null` =
+ *    allowed, any string = block reason), the raise/lower cursor tints RED
+ *    and overlays an X across the footprint. The HUD reads the same map
+ *    check to show the reason. The consult runs only inside
+ *    the existing cursor-signature gate (hover/brush/tool/revision), so a
+ *    steady hover never re-runs it, and maps without the method keep the
+ *    exact prior valid-look cursor.
  *  - elevated path tiles skip the M2 ground curbs (railings replace them);
  *    litter decals ride the deck height ONLY on actually elevated nodes
  *    (`node.elevation > getGroundPathElevation`); ground tiles — including
@@ -75,8 +84,10 @@ import type {
   LitterView,
   ParkMap as ParkMapContract,
   StallType,
+  TerrainBrushSize,
   TerrainToolView,
   TileCoord,
+  ToolMode,
 } from '../../core/types.ts';
 import {
   ELEVATION_UNIT,
@@ -105,6 +116,11 @@ const COLOR_CURSOR_RAISE = 0x38bdf8;
 const COLOR_CURSOR_LOWER = 0xfbbf24;
 const COLOR_PATH_VALID = 0x4ade80;
 const COLOR_PATH_INVALID = 0xef4444;
+// T10.4 blocked terrain-footprint cursor (red fill + dark-red X cross).
+const COLOR_CURSOR_BLOCKED = 0xef4444;
+const COLOR_BLOCK_MARK = 0xb91c1c;
+/** X-cross hover epsilon above the blocked fill (anti z-fight). */
+const BLOCK_MARK_EPSILON = 0.012;
 
 /** Per-stall-kind distinct trim (body band) and roof colors. */
 const STALL_COLORS: Readonly<
@@ -183,6 +199,33 @@ function asElevatedMap(map: ParkMapContract): ElevatedPathMap | null {
     : null;
 }
 
+/**
+ * T10.4 read-only terrain-brush block probe (added to the concrete `WorldMap`
+ * by Lane 1; deliberately NOT part of the locked `types.ts` surface, so the
+ * renderer consumes it ONLY through this local structural shape and never
+ * assumes it exists). `getTerrainBrushBlock(x, z, size, mode)` returns `null`
+ * when the brush edit would be allowed, or a short human-readable reason
+ * string when a footprint tile / propagation corner is blocked (occupied
+ * terrain, waterline rules, clamped elevations…). The renderer only READS
+ * it — it never calls map mutators.
+ */
+interface TerrainBrushBlockProbe {
+  getTerrainBrushBlock(
+    x: number,
+    z: number,
+    size: TerrainBrushSize,
+    mode: ToolMode,
+  ): string | null;
+}
+
+/** Structural narrowing for the optional T10.4 block probe (absent → null). */
+function asTerrainBrushBlockProbe(map: ParkMapContract): TerrainBrushBlockProbe | null {
+  const candidate = map as Partial<TerrainBrushBlockProbe>;
+  return typeof candidate.getTerrainBrushBlock === 'function'
+    ? (map as unknown as TerrainBrushBlockProbe)
+    : null;
+}
+
 export class ParkPropsMesh {
   readonly group = new THREE.Group();
 
@@ -227,6 +270,9 @@ export class ParkPropsMesh {
   /** Ghost deck slab preview at `view.pathElevation` (path tool). */
   private readonly cursorGhost: THREE.Mesh;
   private readonly cursorGhostMaterial: THREE.MeshBasicMaterial;
+  /** T10.4 blocked-footprint X cross (shape affordance over the red fill). */
+  private readonly cursorBlockMark: THREE.LineSegments;
+  private readonly cursorBlockMarkMaterial: THREE.LineBasicMaterial;
   /** Signature of the last cursor state (forces first pass via NaN). */
   private cursorSignature = Number.NaN;
 
@@ -396,6 +442,22 @@ export class ParkPropsMesh {
     this.cursorGhost.visible = false;
     this.cursorGhost.renderOrder = 2;
     this.cursorGhost.name = 'parkProps.cursorGhost';
+    // T10.4: blocked-footprint X cross (rebuilt inside the cursor-signature
+    // gate only; geometry disposed/replaced like the grounded fill).
+    this.cursorBlockMarkMaterial = new THREE.LineBasicMaterial({
+      color: COLOR_BLOCK_MARK,
+      transparent: true,
+      opacity: 0.95,
+      depthWrite: false,
+    });
+    this.cursorBlockMark = new THREE.LineSegments(
+      new THREE.BufferGeometry(),
+      this.cursorBlockMarkMaterial,
+    );
+    this.cursorBlockMark.visible = false;
+    this.cursorBlockMark.frustumCulled = false;
+    this.cursorBlockMark.renderOrder = 3;
+    this.cursorBlockMark.name = 'parkProps.cursorBlockMark';
 
     // --- Entrance arch ---------------------------------------------------------
     this.archPillarWest = new THREE.Mesh(pillar, pillarMaterial);
@@ -422,7 +484,7 @@ export class ParkPropsMesh {
       this.curbs, this.arch, this.stallGroup,
       this.litterTrash, this.litterVomit,
       this.decks, this.ramps, this.railBars, this.railPosts, this.supports,
-      this.cursorGround, this.cursorGhost,
+      this.cursorGround, this.cursorGhost, this.cursorBlockMark,
     );
     this.rebuild(map);
   }
@@ -590,12 +652,14 @@ export class ParkPropsMesh {
     if (!show || !hover) {
       this.cursorGround.visible = false;
       this.cursorGhost.visible = false;
+      this.cursorBlockMark.visible = false;
       return true;
     }
 
     if (isPath) {
       // Ghost deck slab at the selected path elevation (single tile).
       this.cursorGround.visible = false;
+      this.cursorBlockMark.visible = false;
       const y = view.pathElevation * ELEVATION_UNIT;
       const em = this.elevatedMap;
       const valid = em
@@ -610,10 +674,26 @@ export class ParkPropsMesh {
 
     // raise / lower: grounded footprint highlight.
     this.cursorGhost.visible = false;
-    this.cursorGroundMaterial.color.setHex(isRaise ? COLOR_CURSOR_RAISE : COLOR_CURSOR_LOWER);
     const tiles = this.elevatedMap
       ? this.elevatedMap.getTerrainBrushTiles(hover.x, hover.z, view.brushSize)
       : [hover];
+    // T10.4 blocked-footprint consult (ONLY inside the signature gate above,
+    // so a steady hover never re-runs the check): structural narrowing on the
+    // concrete map; absent probe or a `null` result = allowed → exact prior
+    // blue/amber cursor. Any string = blocked reason → red fill + X cross.
+    const probe = asTerrainBrushBlockProbe(map);
+    const mode: ToolMode = isRaise ? 'raise' : 'lower';
+    const blockResult = probe
+      ? probe.getTerrainBrushBlock(hover.x, hover.z, view.brushSize, mode)
+      : null;
+    const blocked = typeof blockResult === 'string';
+    this.cursorGroundMaterial.color.setHex(
+      blocked
+        ? COLOR_CURSOR_BLOCKED
+        : isRaise
+          ? COLOR_CURSOR_RAISE
+          : COLOR_CURSOR_LOWER,
+    );
     const lattice = map.getCornerHeights();
     const stride = map.width + 1;
     const cornerY = (cx: number, cz: number): number =>
@@ -639,6 +719,73 @@ export class ParkPropsMesh {
     this.cursorGround.geometry.dispose();
     this.cursorGround.geometry = geometry;
     this.cursorGround.visible = tiles.length > 0;
+
+    // Blocked shape affordance: a bold X across the footprint bounding box,
+    // terrain-hugging (bilinear corner heights + small epsilon). VALID
+    // footprints never build it (stays hidden) → unchanged visuals.
+    if (!blocked || tiles.length === 0) {
+      this.cursorBlockMark.visible = false;
+      return true;
+    }
+    let minX = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxZ = -Infinity;
+    for (const tile of tiles) {
+      if (tile.x < minX) minX = tile.x;
+      if (tile.z < minZ) minZ = tile.z;
+      if (tile.x + 1 > maxX) maxX = tile.x + 1;
+      if (tile.z + 1 > maxZ) maxZ = tile.z + 1;
+    }
+    // Bilinear ground height (world Y) at fractional world (x, z) over the
+    // corner lattice — same heights the grounded fill uses, so the X hugs
+    // slopes exactly.
+    const groundY = (fx: number, fz: number): number => {
+      const cx = Math.floor(fx);
+      const cz = Math.floor(fz);
+      const tx = fx - cx;
+      const tz = fz - cz;
+      const h = (x: number, z: number): number => lattice[z * stride + x] ?? 0;
+      const north = h(cx, cz) + (h(cx + 1, cz) - h(cx, cz)) * tx;
+      const south = h(cx, cz + 1) + (h(cx + 1, cz + 1) - h(cx, cz + 1)) * tx;
+      return (north + (south - north) * tz) * ELEVATION_UNIT;
+    };
+    const span = Math.max(maxX - minX, maxZ - minZ);
+    const steps = Math.max(4, Math.round(span * 4));
+    const cornerPoints: ReadonlyArray<readonly [number, number]> = [
+      [minX, minZ],
+      [maxX, maxZ],
+      [maxX, minZ],
+      [minX, maxZ],
+    ];
+    const markPositions = new Float32Array(steps * 2 * 2 * 3);
+    let m = 0;
+    for (const cross of [[0, 1], [2, 3]] as const) {
+      const [ax, az] = cornerPoints[cross[0]];
+      const [bx, bz] = cornerPoints[cross[1]];
+      for (let s = 0; s < steps; s++) {
+        const t0 = s / steps;
+        const t1 = (s + 1) / steps;
+        const x0 = ax + (bx - ax) * t0;
+        const z0 = az + (bz - az) * t0;
+        const x1 = ax + (bx - ax) * t1;
+        const z1 = az + (bz - az) * t1;
+        markPositions[m++] = x0;
+        markPositions[m++] = groundY(x0, z0) + CURSOR_EPSILON + BLOCK_MARK_EPSILON;
+        markPositions[m++] = z0;
+        markPositions[m++] = x1;
+        markPositions[m++] = groundY(x1, z1) + CURSOR_EPSILON + BLOCK_MARK_EPSILON;
+        markPositions[m++] = z1;
+      }
+    }
+    const markGeometry = new THREE.BufferGeometry();
+    markGeometry.setAttribute(
+      'position',
+      new THREE.BufferAttribute(markPositions.subarray(0, m), 3),
+    );
+    this.cursorBlockMark.geometry.dispose();
+    this.cursorBlockMark.geometry = markGeometry;
+    this.cursorBlockMark.visible = true;
     return true;
   }
 
@@ -777,8 +924,10 @@ export class ParkPropsMesh {
     this.railPosts.dispose();
     this.supports.dispose();
     this.cursorGround.geometry.dispose();
+    this.cursorBlockMark.geometry.dispose();
     this.cursorGroundMaterial.dispose();
     this.cursorGhostMaterial.dispose();
+    this.cursorBlockMarkMaterial.dispose();
     for (const geometry of this.geometries) geometry.dispose();
     for (const material of this.materials) material.dispose();
   }

@@ -122,6 +122,39 @@ const BASIN_BAND_SHORE = 3;
 /** A lattice point coordinate pair used as an edit seed. */
 type CornerSeed = readonly [number, number];
 
+/**
+ * Why a terrain brush gesture would be refused (or `null` when it would
+ * commit a change). Returned by `WorldMap.getTerrainBrushBlock`.
+ *
+ *  - `outside-park`: integer anchor outside the 32 × 32 tile grid (or an empty
+ *    clipped footprint).
+ *  - `height-limit`: a footprint seed corner would leave
+ *    [MIN_ELEVATION, MAX_ELEVATION] (±1 beyond 0..12).
+ *  - `occupied`: any corner that would change, including slope-propagated
+ *    neighbours, supports an occupied tile.
+ *  - `invalid-brush`: malformed arguments (mode other than raise/lower, size
+ *    outside 1/2/3, non-integer or non-finite anchor coordinates).
+ */
+export type TerrainBrushBlock =
+  | 'outside-park'
+  | 'height-limit'
+  | 'occupied'
+  | 'invalid-brush';
+
+/** Result of the pure scratch-corner/slope planning phase for one edit. */
+type CornerPlan =
+  | {
+      readonly status: 'ok';
+      readonly work: Int8Array;
+      readonly changed: readonly number[];
+    }
+  | { readonly status: 'noop' | 'invalid-seed' | 'height-limit' | 'occupied' };
+
+/** Result of dry-run brush validation, reusable for both preview and commit. */
+type BrushPlan =
+  | { readonly block: TerrainBrushBlock }
+  | ({ readonly block: null } & Extract<CornerPlan, { readonly status: 'ok' }>);
+
 /** Shared immutable empty results. */
 const EMPTY_PATH_NODES: readonly PathNode[] = Object.freeze([]);
 const EMPTY_GRID_POSITIONS: readonly GridPos[] = Object.freeze([]);
@@ -576,23 +609,30 @@ export class WorldMap implements ElevatedPathMap {
     size: TerrainBrushSize,
     mode: ToolMode,
   ): boolean {
-    if (mode !== 'raise' && mode !== 'lower') return false;
-    if (size !== 1 && size !== 2 && size !== 3) return false;
-    if (!this.isInBounds(x, z)) return false;
-    const footprint = this.getTerrainBrushTiles(x, z, size);
-    if (footprint.length === 0) return false;
+    const plan = this.planTerrainBrush(x, z, size, mode);
+    if (plan.block !== null) return false;
+    this.commitCornerPlan(plan.work, plan.changed);
+    return true;
+  }
 
-    const seen = new Set<number>();
-    const seeds: CornerSeed[] = [];
-    for (const tile of footprint) {
-      for (const [cx, cz] of this.tileCornerSeeds(tile.x, tile.z)) {
-        const key = cz * LATTICE + cx;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        seeds.push([cx, cz]);
-      }
-    }
-    return this.applyCornerDelta(seeds, mode === 'raise' ? 1 : -1);
+  /**
+   * Pure dry-run diagnostics for `applyTerrainBrush`: returns the reason a
+   * brush gesture at `(x, z, size, mode)` would be refused, or `null` when
+   * the exact same atomic validation would commit a terrain change.
+   *
+   * Shares the scratch-corner/slope planning with `applyTerrainBrush` /
+   * `applyCornerDelta` (same seed validation order, same maximal ±1 slope
+   * propagation, same occupied-corner check including propagated support
+   * corners) and NEVER mutates heights, surfaces, occupancy, objects or
+   * `revision`.
+   */
+  getTerrainBrushBlock(
+    x: number,
+    z: number,
+    size: TerrainBrushSize,
+    mode: ToolMode,
+  ): TerrainBrushBlock | null {
+    return this.planTerrainBrush(x, z, size, mode).block;
   }
 
   /**
@@ -1392,13 +1432,26 @@ export class WorldMap implements ElevatedPathMap {
    * the method returns `false` and the map is left completely untouched.
    */
   private applyCornerDelta(seeds: readonly CornerSeed[], delta: 1 | -1): boolean {
-    if (seeds.length === 0) return false;
+    const plan = this.planCornerDelta(seeds, delta);
+    if (plan.status !== 'ok') return false;
+    this.commitCornerPlan(plan.work, plan.changed);
+    return true;
+  }
+
+  /**
+   * Pure scratch-corner validation + slope propagation shared by every
+   * terrain edit (tile/corner tools and multi-tile brushes). Performs the
+   * exact all-or-nothing seed checks, maximal ±1 relaxation and occupied
+   * support-corner check on a scratch copy without touching the live map.
+   */
+  private planCornerDelta(seeds: readonly CornerSeed[], delta: 1 | -1): CornerPlan {
+    if (seeds.length === 0) return { status: 'noop' };
 
     // 1. Validate every seed up front (atomic all-or-nothing semantics).
     for (const [cx, cz] of seeds) {
-      if (!this.isCornerInBounds(cx, cz)) return false;
+      if (!this.isCornerInBounds(cx, cz)) return { status: 'invalid-seed' };
       const next = this.heights[cz * LATTICE + cx] + delta;
-      if (next < MIN_ELEVATION || next > MAX_ELEVATION) return false;
+      if (next < MIN_ELEVATION || next > MAX_ELEVATION) return { status: 'height-limit' };
     }
 
     // 2. Relax the slope constraint on a scratch copy.
@@ -1426,23 +1479,89 @@ export class WorldMap implements ElevatedPathMap {
       if (cz < LATTICE_MAX) this.relaxNeighbor(work, queue, index + LATTICE, value, delta);
     }
 
-    // 3. Collect the changed lattice points; report a no-op as `false`.
+    // 3. Collect the changed lattice points; report a no-op as `noop`.
     const changed: number[] = [];
     for (let i = 0; i < work.length; i++) {
       if (work[i] !== this.heights[i]) changed.push(i);
     }
-    if (changed.length === 0) return false;
+    if (changed.length === 0) return { status: 'noop' };
 
     // 4. Occupied-corner protection: refuse atomically if ANY changed corner
     //    (including slope-propagation changes) supports an occupied tile.
     for (const index of changed) {
       const cx = index % LATTICE;
       const cz = (index - cx) / LATTICE;
-      if (this.isCornerOccupied(cx, cz)) return false;
+      if (this.isCornerOccupied(cx, cz)) return { status: 'occupied' };
     }
 
-    // 5. Commit atomically, mirror into tile views, re-derive surfaces and bump
-    //    the revision once.
+    return { status: 'ok', work, changed };
+  }
+
+  /**
+   * Shared dry-run validation for multi-tile brushes; `applyTerrainBrush`
+   * commits the returned scratch plan and `getTerrainBrushBlock` reports its
+   * block reason, guaranteeing preview and commit cannot drift.
+   */
+  private planTerrainBrush(
+    x: number,
+    z: number,
+    size: TerrainBrushSize,
+    mode: ToolMode,
+  ): BrushPlan {
+    if (mode !== 'raise' && mode !== 'lower') return { block: 'invalid-brush' };
+    if (size !== 1 && size !== 2 && size !== 3) return { block: 'invalid-brush' };
+    if (
+      typeof x !== 'number' ||
+      typeof z !== 'number' ||
+      !Number.isInteger(x) ||
+      !Number.isInteger(z)
+    ) {
+      return { block: 'invalid-brush' };
+    }
+    if (x < 0 || x >= this.width || z < 0 || z >= this.height) {
+      return { block: 'outside-park' };
+    }
+    const footprint = this.getTerrainBrushTiles(x, z, size);
+    if (footprint.length === 0) return { block: 'outside-park' };
+
+    const plan = this.planCornerDelta(
+      this.brushCornerSeeds(footprint),
+      mode === 'raise' ? 1 : -1,
+    );
+    switch (plan.status) {
+      case 'ok':
+        return { block: null, ...plan };
+      case 'height-limit':
+        return { block: 'height-limit' };
+      case 'occupied':
+        return { block: 'occupied' };
+      case 'invalid-seed':
+      case 'noop':
+      default:
+        return { block: 'invalid-brush' };
+    }
+  }
+
+  /** Unique lattice corner seeds of a clipped brush footprint (row-major). */
+  private brushCornerSeeds(footprint: readonly GridPos[]): CornerSeed[] {
+    const seen = new Set<number>();
+    const seeds: CornerSeed[] = [];
+    for (const tile of footprint) {
+      for (const [cx, cz] of this.tileCornerSeeds(tile.x, tile.z)) {
+        const key = cz * LATTICE + cx;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        seeds.push([cx, cz]);
+      }
+    }
+    return seeds;
+  }
+
+  /**
+   * Commit a planned scratch-corner change atomically: mirror into tile views,
+   * re-derive surfaces and bump the revision once.
+   */
+  private commitCornerPlan(work: Int8Array, changed: readonly number[]): void {
     this.heights.set(work);
     for (const index of changed) {
       const cx = index % LATTICE;
@@ -1451,7 +1570,6 @@ export class WorldMap implements ElevatedPathMap {
     }
     this.reclassifySurfaces();
     this.rev += 1;
-    return true;
   }
 
   /**

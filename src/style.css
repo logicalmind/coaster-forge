@@ -607,7 +607,8 @@ body {
 /* --- Control hints (informational, never blocks input) -------------------- */
 
 .hud-hint,
-.hud-path-coach {
+.hud-path-coach,
+.hud-terrain-coach {
   pointer-events: none;
   margin: 0;
   padding: 4px 10px;
@@ -618,13 +619,19 @@ body {
   text-align: center;
 }
 
-.hud-path-coach {
+.hud-path-coach,
+.hud-terrain-coach {
   background: rgba(15, 23, 42, 0.9);
   color: var(--text-primary);
   font-size: 13px;
 }
 
-.hud-path-coach:not([hidden]) + .hud-hint {
+.hud-terrain-coach[data-blocked] {
+  color: #fda4af;
+}
+
+.hud-path-coach:not([hidden]) ~ .hud-hint,
+.hud-terrain-coach:not([hidden]) ~ .hud-hint {
   display: none;
 }
 

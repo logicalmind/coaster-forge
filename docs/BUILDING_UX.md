@@ -25,7 +25,7 @@ Flat-ride rejection currently goes to a visually hidden screen-reader status reg
 | Coaster blueprints (4 layouts) | Full-layout rail and footprint ghost. |
 | Paths, including elevated paths | Ghost slab at the selected deck height. |
 
-Raise and Lower are terrain edits rather than placeable objects; they show the terrain brush footprint. Inspect places nothing.
+Raise and Lower are terrain edits rather than placeable objects. Choose 1×1, 2×2, or 3×3 to set the brush footprint. A size button activates Raise unless the terrain tool is already set to Raise or Lower. All sizes cost $20 per successful edit. A blocked footprint is marked and explained before clicking: the edit can’t change terrain supporting a path or object, including changes propagated to neighboring corners. Inspect places nothing.
 
 ### Custom coaster rideability
 

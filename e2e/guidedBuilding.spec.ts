@@ -319,6 +319,54 @@ test('the free path coach shows where to start and warns about gaps without bloc
   await expect(coach).toBeHidden();
 });
 
+test('larger terrain brushes edit the full area and explain blocked ground', async ({ page }) => {
+  await boot(page);
+  const raise = page.locator('button[data-tool="raise"]');
+  const coach = page.locator('[data-hud="terrain-coach"]');
+  const status = page.locator('#hud-status');
+  const brush = (size: number) => page.locator(`button[data-brush="${size}"]`);
+  await expect(page.locator('button[data-tool="inspect"]')).toHaveAttribute('aria-pressed', 'true');
+
+  for (const [size, x, z] of [[2, 9, 8], [3, 15, 8]]) {
+    await brush(size).click();
+    await expect(raise).toHaveAttribute('aria-pressed', 'true');
+    await expect(coach).toContainText(`Raise ${size}×${size}`);
+    const edgeX = x + size - 1;
+    const edgeZ = z + size - 1;
+    const before = await projectTile(page, edgeX, edgeZ);
+    await clickTile(page, x, z);
+    const after = await projectTile(page, edgeX, edgeZ);
+    expect(before).not.toBeNull();
+    expect(after).not.toBeNull();
+    expect(after!.y).toBeLessThan(before!.y - 3);
+    await expect(status).toContainText(`Raised ${size}×${size} brush at ${x}, ${z} for $20`);
+  }
+
+  await page.locator('button[data-tool="path"]').click();
+  await clickTile(page, 16, 3);
+  await brush(3).click(); // Choosing a size from another tool activates Raise.
+  const before = await projectTile(page, 14, 1);
+  const cashBefore = await cashText(page);
+  await hoverTile(page, 14, 1);
+  await expect(coach).toContainText('Raise 3×3 blocked');
+  await expect(coach).toContainText('Too close to a path or object');
+  await clickTile(page, 14, 1);
+  await expect(status).toContainText('Move the brush or use a smaller size');
+  expect(await projectTile(page, 14, 1)).toEqual(before);
+  expect(await cashText(page)).toBe(cashBefore);
+
+  const lower = page.locator('button[data-tool="lower"]');
+  await lower.click();
+  await brush(2).click();
+  await expect(lower).toHaveAttribute('aria-pressed', 'true');
+  await expect(coach).toContainText('Lower 2×2');
+  const raised = await projectTile(page, 10, 9);
+  await clickTile(page, 9, 8);
+  await expect(status).toContainText('Lowered 2×2 brush at 9, 8 for $20');
+  const lowered = await projectTile(page, 10, 9);
+  expect(lowered!.y).toBeGreaterThan(raised!.y + 3);
+});
+
 test('manual track is available and resumes on the marked next square', async ({ page }) => {
   await boot(page);
   await page.setViewportSize({ width: 1600, height: 1000 });
